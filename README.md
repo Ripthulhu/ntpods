@@ -43,13 +43,13 @@ https://github.com/user-attachments/assets/44b47894-22f6-49f1-a891-99ce0b7346bc
 
 ## Features
 
-These features describe the direct Bluetooth path. The experimental Pico 2 W
-dongle uses Windows' standard USB audio and HID drivers, with its own pairing,
-reconnect, battery and ANC/transparency controls in NTPods. Its USB interface also
-supports hearing assistance, profile edits, saved diagnostics, read-only hearing
-metadata and guarded in-case checks. Sensors and companion switching are not yet
-available through the dongle.
-Dongle hardware validation is pending.
+For a Pico 2 W USB dongle, use the portable dongle edition. It uses the standard
+Windows USB drivers. On AirPods Pro 3, hardware tests confirmed head-tracked
+7.1 playback and automatic return to playing PC audio after phone media pauses.
+[Dongle setup](https://github.com/Ripthulhu/ntpods/tree/dongle-only) ·
+[Windows x64 dongle download](https://github.com/Ripthulhu/ntpods/releases/download/dongle-nightly/NTPods-Dongle-Windows-x64.zip)
+
+The features below use the PC’s own Bluetooth connection.
 
 - Listening-mode controls with an adjustable Adaptive slider.
 - Earbud and case battery levels, including nearby charging updates.
