@@ -188,6 +188,7 @@ struct Hardware {
     capabilities: u16,
     usb_playback: bool,
     input: u8,
+    game_requested: bool,
     audio_error: bool,
     stop_status_error: bool,
     ears: [u8; 2],
@@ -237,6 +238,7 @@ impl Hardware {
             capabilities: 56,
             usb_playback: true,
             input: 1,
+            game_requested: false,
             audio_error: false,
             stop_status_error: false,
             ears: [0, 0],
@@ -386,9 +388,15 @@ impl Hardware {
                 self.finder = false;
                 Vec::new()
             }
-            9 => {
+            4 | 9 => {
+                if feature == 4 {
+                    assert!(matches!(self.request.as_slice(), [4, 0 | 1]));
+                    self.game_requested = self.request[1] == 1;
+                }
                 let mut bytes = vec![0; 20];
                 bytes[0] = 1;
+                bytes[12] = u8::from(self.game_requested);
+                bytes[13] = bytes[12]; // Firmware accepts On before the AirPods confirm it.
                 bytes[14] = self.input;
                 bytes[16..18].copy_from_slice(&u16::MAX.to_le_bytes());
                 bytes[18..20].copy_from_slice(&100u16.to_le_bytes());
@@ -653,6 +661,38 @@ fn control_only_board_reads_and_changes_its_reconnect_policy_without_airpods() {
     until(|| fixture.ctx.state.lock().unwrap().dongle.health.reconnect_automatically == Some(true));
     assert!(fixture.hardware.lock().unwrap().reconnect_automatically);
     assert!(!fixture.ctx.state.lock().unwrap().dongle.connected);
+}
+
+#[test]
+fn game_mode_toggle_reaches_the_connected_pair_when_metadata_is_unreadable() {
+    use ntpods_ipc::Command;
+    let fixture = Fixture::start_config(false, |h| h.metadata = Some(Vec::new()));
+    until(|| fixture.ctx.state.lock().unwrap().dongle.controls_ready);
+    let d = fixture.ctx.state.lock().unwrap().dongle.clone();
+    let toggle = |enabled| Command::DongleHealth {
+        session: d.session,
+        generation: d.generation,
+        command: Box::new(Command::SetPlaybackGameMode { enabled }),
+    };
+    let wait_for_receipt = |enabled, phase: &str| {
+        until(|| {
+            let state = fixture.ctx.state.lock().unwrap();
+            let health = &state.dongle.health;
+            !health.device_settings_pending
+                && health.audio.as_ref().is_some_and(|audio| {
+                    audio.game_mode_requested == enabled && audio.game_mode_state == phase
+                })
+        });
+    };
+    assert!(dongle_health::apply(&fixture.ctx, &toggle(true)));
+    dongle_health::start(fixture.ctx.clone());
+    wait_for_receipt(true, "pending");
+    assert_eq!(
+        fixture.hardware.lock().unwrap().commits.first(),
+        Some(&(7, vec![4, 1]))
+    );
+    assert!(dongle_health::apply(&fixture.ctx, &toggle(false)));
+    wait_for_receipt(false, "off");
 }
 
 #[test]

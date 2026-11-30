@@ -926,6 +926,9 @@ impl Worker {
                 self.health.audio = Some(crate::dongle_features::audio(
                     &rpc.feature(&[feature::SET_GAME_MODE, u8::from(*enabled)])?,
                 )?);
+                self.health
+                    .device_settings_error
+                    .clone_from(&self.settings.device_settings_error);
             }
             Command::GetDonglePerformance => {
                 self.health.performance = Some(crate::dongle_features::performance(
@@ -1451,7 +1454,8 @@ impl Worker {
         command: &Command,
     ) -> Result<(), String> {
         guard.check()?;
-        if local_request(command) {
+        // The Game Mode receipt contains the audio profile. Keep the peer guard, skip unrelated reads.
+        if local_request(command) || matches!(command, Command::SetPlaybackGameMode { .. }) {
             return self.run_feature(rpc, guard, command);
         }
         if !is_settings(command) {
