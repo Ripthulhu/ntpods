@@ -74,6 +74,11 @@ automatically. If it needs calibration, the room names the bud and continues
 tracking horizontal turns during playback.
 
 Set Steam Streaming Speakers to 5.1 or 7.1 and route the game or player there.
+While the listening room runs, NTPods links the Steam master volume and mute
+to the selected dongle. Opening the room adopts the current headphone level.
+You can then adjust it with a stem, the Windows volume slider or NTPods.
+This link supports Steam Streaming Speakers driver 17.56.13.764. At very low
+settings (below about 10%), the renderer keeps some of Steam's attenuation.
 Keep the dongle microphone idle. Start and stop playback in NTPods.
 The Spatial audio page guides calibration and previews the bundled ear profiles.
 Pause other audio before comparing profiles. Use **Windows sound settings**

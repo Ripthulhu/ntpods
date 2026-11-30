@@ -177,6 +177,9 @@ fn publish(ctx: &Ctx, mut value: DongleState, pending: bool, error: &Option<Stri
             && state.dongle.generation == value.generation
         {
             value.health = state.dongle.health.clone();
+            if value.has_usb_volume_endpoint() && value.serial == state.dongle.serial {
+                value.output_volume = state.dongle.output_volume;
+            }
         } else if value.pair_token != 0
             && state.dongle.session == value.session
             && state.dongle.pair_token == value.pair_token

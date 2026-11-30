@@ -186,7 +186,6 @@ public sealed partial class DevicePage : UserControl
             BatteryCard.Visibility = VolumeSections.Visibility = Visibility.Visible;
         }
         bool on = health.Connected;
-        VolumeCard.IsEnabled = on;
         NoiseControlCard.IsEnabled = on;
         // The microphone permission is local; it must remain possible to turn
         // it off after the AirPods disconnect or the capture driver disappears.

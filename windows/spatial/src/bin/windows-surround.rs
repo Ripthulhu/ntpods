@@ -44,6 +44,8 @@ mod soak;
 mod timeline;
 #[path = "windows-surround/transport.rs"]
 mod transport;
+#[path = "windows-surround/volume_link.rs"]
+mod volume_link;
 #[path = "windows-surround/trial.rs"]
 mod trial;
 use playout::Playout;
@@ -215,7 +217,7 @@ fn describe(device: &Device) -> Result<String> {
     ))
 }
 
-fn check_ingress(device: &Device) -> Result<()> {
+fn measure_ingress(device: &Device) -> Result<(Vec<(f64, f64)>, u32)> {
     let mut input = device.get_iaudioclient()?;
     let mut output = device.get_iaudioclient()?;
     let format = input.get_mixformat()?;
@@ -305,6 +307,7 @@ fn check_ingress(device: &Device) -> Result<()> {
     if received < RATE / 2 {
         return Err(format!("Only {received} frames returned through loopback").into());
     }
+    let mut measurements = Vec::with_capacity(channels);
     for (i, bands) in components[..channels].iter().enumerate() {
         let levels: Vec<_> = bands[..channels]
             .iter()
@@ -317,11 +320,20 @@ fn check_ingress(device: &Device) -> Result<()> {
             .map(|(_, amp)| *amp)
             .fold(0.0, f64::max);
         let separation = 20.0 * (levels[i] / leak.max(1e-12)).log10();
+        measurements.push((levels[i], separation));
+    }
+    Ok((measurements, received))
+}
+
+fn check_ingress(device: &Device) -> Result<()> {
+    let (measurements, received) = measure_ingress(device)?;
+    let channels = measurements.len();
+    for (i, &(amplitude, separation)) in measurements.iter().enumerate() {
         println!(
             "Loopback channel {i}: {} Hz, {:.1} dB over other markers",
             TONES[i], separation
         );
-        if levels[i] < 1e-5 || !separation.is_finite() || separation < 20.0 {
+        if amplitude < 1e-5 || !separation.is_finite() || separation < 20.0 {
             return Err(format!("Channel {i} failed the separation check").into());
         }
     }
@@ -519,12 +531,23 @@ fn bridge(
     let capture_frames = input.get_buffer_size()? as usize;
     let output_frames = output.get_buffer_size()? as usize;
     let period_frames = |hns: i64| (hns as u64 * u64::from(RATE)).div_ceil(10_000_000) as usize;
+    let sink_period = output.get_device_period()?.0;
     let (prime, capacity) = bridge_queue_limits(
         period_frames(source_period),
-        period_frames(output.get_device_period()?.0),
+        period_frames(sink_period),
         capture_frames,
         output_frames,
     );
+    let mut volume = if live.is_some() && endpoint::measured_steam_driver(source) {
+        let buffered = capture_frames + capacity + output_frames + BLOCK;
+        let engine_hns = input.get_stream_latency().unwrap_or(source_period).max(0)
+            + output.get_stream_latency().unwrap_or(sink_period).max(0);
+        let guard = Duration::from_secs_f64(buffered as f64 / f64::from(RATE))
+            + Duration::from_nanos(engine_hns as u64 * 100);
+        Some(volume_link::Link::start(source, sink, guard.max(Duration::from_millis(80)))?)
+    } else {
+        None
+    };
     println!(
         "Buffer: starting at {prime} frames, capacity {capacity}, capture {capture_frames}, output {output_frames}"
     );
@@ -576,6 +599,12 @@ fn bridge(
         let event_result = event.wait_for_event(200);
         if !poll_transport() {
             break;
+        }
+        if let Some(link) = &mut volume && link.update(Instant::now())? {
+            // Muted Steam loopback can contain full-scale audio. Retire its queued tail.
+            bed.filled = 0;
+            bed.renderer.reset();
+            playout.reset();
         }
         if let Some(room) = live
             && let Some(new) = room.layout.try_lock().ok().and_then(|g| *g)
@@ -652,7 +681,10 @@ fn bridge(
                 }
                 next_clocks = now + Duration::from_secs(1);
             }
-            let bytes = &capture_bytes[skip as usize * frame_bytes..frames as usize * frame_bytes];
+            let bytes = &mut capture_bytes[skip as usize * frame_bytes..frames as usize * frame_bytes];
+            if let Some(link) = &volume {
+                link.correct(bytes, now, info.timestamp, info.flags.timestamp_error);
+            }
             let mask = bed.push(bytes, pad as usize, &orientation, &mut playout)?;
             all_channels |= mask;
             recent_channels |= mask;
@@ -669,6 +701,9 @@ fn bridge(
                 last_input = None;
             }
             playout.pull(&mut stereo[..frames]);
+            if volume.as_ref().is_some_and(|link| link.gated(Instant::now())) {
+                stereo[..frames].fill([0.; 2]);
+            }
             let packet = &mut output_bytes[..frames * OUT_FRAME_BYTES];
             for (pair, bytes) in stereo[..frames]
                 .iter()

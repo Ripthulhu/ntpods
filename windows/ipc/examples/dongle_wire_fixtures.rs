@@ -11,6 +11,7 @@ fn state() -> DongleState {
         available_devices: vec![DongleDevice { serial: "BOARD-A".into(), usb_audio_available: true },
             DongleDevice { serial: "BOARD-B".into(), usb_audio_available: false }],
         usb_audio_available: true,
+        output_volume: Some(ntpods_ipc::DongleVolume { percent: 41, muted: false }),
         session: u64::MAX,
         generation: u32::MAX,
         pair_token: u64::MAX - 2,
@@ -180,7 +181,7 @@ fn main() {
         "check" => {
             let text = std::fs::read_to_string(&args[2]).unwrap();
             let lines: Vec<_> = text.lines().collect();
-            assert_eq!(lines.len(), 10);
+            assert_eq!(lines.len(), 12);
             for (line, expected) in lines[..2].iter().zip([state(), DongleState::default()]) {
                 let Some(Event::State(snapshot)) = from_line::<Event>(line) else {
                     panic!("wrong event")
@@ -238,6 +239,12 @@ fn main() {
             }
             assert!(matches!(from_line::<Command>(lines[9]),
                 Some(Command::SelectDongle { serial }) if serial == "BOARD-B"));
+            for (line, expected) in lines[10..].iter().zip([(Some(59), None), (None, Some(false))]) {
+                let Some(Command::SetDongleVolume { session: u64::MAX, generation: u32::MAX, pair_token,
+                    percent, muted }) = from_line(line) else { panic!("volume command lost its target") };
+                assert_eq!(pair_token, u64::MAX - 2);
+                assert_eq!((percent, muted), expected);
+            }
             println!(
                 "Rust/C#: USB dongle state and commands roundtrip without narrowing identifiers"
             );

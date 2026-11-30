@@ -339,11 +339,20 @@ public sealed class DongleDevice
     [JsonIgnore] public bool IsValid => Serial is { Length: > 0 and <= 64 } && Serial.All(c => c is >= '!' and <= '~');
 }
 
+public sealed class DongleVolume
+{
+    [JsonPropertyName("percent")] public required byte Percent { get; init; }
+    [JsonPropertyName("muted")] public required bool Muted { get; init; }
+}
+
 public sealed class DongleState
 {
     [JsonPropertyName("serial")] public string? Serial { get; set; }
     [JsonPropertyName("available_devices")] public DongleDevice[] AvailableDevices { get; set; } = [];
     [JsonPropertyName("usb_audio_available")] public bool UsbAudioAvailable { get; set; }
+    [JsonPropertyName("output_volume")] public DongleVolume? OutputVolume { get; set; }
+    [JsonIgnore] public bool HasOutputVolume => Present && !Ambiguous && Selected && Connected &&
+        UsbAudioAvailable && Session != 0 && Serial is { Length: > 0 } && OutputVolume is { Percent: <= 100 };
     [JsonPropertyName("paired_device_id")] public string? PairedDeviceId { get; set; }
     [JsonPropertyName("present")] public bool Present { get; set; }
     [JsonPropertyName("ambiguous")] public bool Ambiguous { get; set; }
@@ -576,6 +585,20 @@ public sealed class DongleHealthCmd
     [JsonPropertyName("session")] public ulong Session { get; init; }
     [JsonPropertyName("generation")] public uint Generation { get; init; }
     [JsonPropertyName("command")] public required object Command { get; init; }
+}
+
+public sealed class SetDongleVolumeCmd
+{
+    [JsonPropertyName("cmd")] public string Cmd => "set_dongle_volume";
+    [JsonPropertyName("session")] public ulong Session { get; init; }
+    [JsonPropertyName("generation")] public uint Generation { get; init; }
+    [JsonPropertyName("pair_token")] public ulong PairToken { get; init; }
+    [JsonPropertyName("percent")] public byte? Percent { get; init; }
+    [JsonPropertyName("muted")] public bool? Muted { get; init; }
+
+    public static SetDongleVolumeCmd? For(DongleState d, byte? percent = null, bool? muted = null) =>
+        d.HasOutputVolume && percent.HasValue != muted.HasValue && percent is not > 100
+            ? new() { Session = d.Session, Generation = d.Generation, PairToken = d.PairToken, Percent = percent, Muted = muted } : null;
 }
 
 public sealed class PingCmd

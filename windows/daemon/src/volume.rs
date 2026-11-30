@@ -81,15 +81,43 @@ pub(crate) fn player_owns_dongle_output(player: &str) -> bool {
 }
 
 pub(crate) fn default_dongle_output_id(serial: &str) -> Option<String> {
-    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-        CM_Get_Device_IDW, CM_Get_Parent, CM_Locate_DevNodeW, CR_SUCCESS,
-    };
     let output = default_dongle_output().ok()?;
     unsafe {
         let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
         let adapter = adapter_instance(&enumerator, &output).ok()?;
+        adapter_serial(&adapter)?.eq_ignore_ascii_case(serial).then(|| endpoint_id(&output)).flatten()
+    }
+}
+
+/// Resolve the exact physical board even when a different device is the Windows default.
+pub(crate) fn dongle_endpoint(serial: &str) -> Option<IAudioEndpointVolume> {
+    unsafe {
+        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let devices = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).ok()?;
+        let mut selected: Option<IMMDevice> = None;
+        for index in 0..devices.GetCount().ok()? {
+            let device = devices.Item(index).ok()?;
+            let Ok(adapter) = adapter_instance(&enumerator, &device) else { continue; };
+            if dongle_adapter(&adapter) && adapter_serial(&adapter).is_some_and(|id| id.eq_ignore_ascii_case(serial)) {
+                if selected.is_some() { return None; }
+                selected = Some(device);
+            }
+        }
+        let volume: IAudioEndpointVolume = selected?.Activate(CLSCTX_ALL, None).ok()?;
+        let hardware = volume.QueryHardwareSupport().ok()?;
+        let required = windows::Win32::Media::Audio::ENDPOINT_HARDWARE_SUPPORT_VOLUME
+            | windows::Win32::Media::Audio::ENDPOINT_HARDWARE_SUPPORT_MUTE;
+        (hardware & required == required).then_some(volume)
+    }
+}
+
+fn adapter_serial(adapter: &str) -> Option<String> {
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+        CM_Get_Device_IDW, CM_Get_Parent, CM_Locate_DevNodeW, CR_SUCCESS,
+    };
+    unsafe {
         let mut node = 0;
-        if CM_Locate_DevNodeW(&mut node, crate::wide(&adapter).as_ptr(), 0) != CR_SUCCESS { return None; }
+        if CM_Locate_DevNodeW(&mut node, crate::wide(adapter).as_ptr(), 0) != CR_SUCCESS { return None; }
         for _ in 0..4 {
             let mut parent = 0;
             if CM_Get_Parent(&mut parent, node, 0) != CR_SUCCESS || parent == node { return None; }
@@ -99,7 +127,7 @@ pub(crate) fn default_dongle_output_id(serial: &str) -> Option<String> {
             let end = id.iter().position(|c| *c == 0)?;
             let instance = String::from_utf16(&id[..end]).ok()?;
             if let Some(owner) = dongle_parent_serial(&instance) {
-                return owner.eq_ignore_ascii_case(serial).then(|| endpoint_id(&output)).flatten();
+                return Some(owner.to_owned());
             }
         }
     }

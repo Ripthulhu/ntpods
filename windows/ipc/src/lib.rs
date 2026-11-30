@@ -527,6 +527,8 @@ pub struct DongleState {
     pub serial: Option<String>,
     pub available_devices: Vec<DongleDevice>,
     pub usb_audio_available: bool,
+    /// Master level read from this board's active Windows USB render endpoint.
+    pub output_volume: Option<DongleVolume>,
     pub session: u64,
     pub generation: u32,
     /// Opaque selected-pair identity; AACP-only reconnects do not change it.
@@ -552,6 +554,19 @@ pub struct DongleState {
     pub pending: bool,
     pub error: Option<String>,
     pub health: DongleHealthState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DongleVolume {
+    pub percent: u8,
+    pub muted: bool,
+}
+
+impl DongleState {
+    pub fn has_usb_volume_endpoint(&self) -> bool {
+        self.present && !self.ambiguous && self.selected && self.connected && self.usb_audio_available
+            && self.session != 0 && self.serial.as_deref().is_some_and(valid_dongle_serial)
+    }
 }
 
 fn deserialize_battery_mask<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
@@ -1032,6 +1047,14 @@ pub enum Command {
         codec: u8,
         variable: bool,
         bitrate: u32,
+    },
+    /// An explicit volume edit for the selected board. Never replayed on reconnect.
+    SetDongleVolume {
+        session: u64,
+        generation: u32,
+        pair_token: u64,
+        percent: Option<u8>,
+        muted: Option<bool>,
     },
     GetDonglePerformance,
     SetDongleReconnectPolicy { automatic: bool },

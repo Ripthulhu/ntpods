@@ -14,13 +14,14 @@ namespace NTPods.WinUI.Popup;
 public sealed partial class TrayMenuView : UserControl
 {
     public Action<byte, string>? OnAnc;
-    public Action? OnMute;
+    public Action<object>? OnMute;
     public Action? OnOpen;
     public Action? OnBatteries;
     public Action? OnQuit;
     public Action? OnDismiss;
     private string? _imageUri;
     private string _deviceId = "";
+    private object? _muteCommand;
     private readonly DeviceArtworkState _artwork = new();
 
     public TrayMenuView()
@@ -79,7 +80,10 @@ public sealed partial class TrayMenuView : UserControl
         AncNcRow.IsEnabled = ListeningModePolicy.CanSend(s, false, 0x0D, 2);
         AncTransRow.IsEnabled = ListeningModePolicy.CanSend(s, false, 0x0D, 3);
         AncAdaptiveRow.IsEnabled = ListeningModePolicy.CanSend(s, false, 0x0D, 4);
-        MuteRow.IsEnabled = s.Connected;
+        bool dongle = DongleHealthPresentation.UsesDongle(s);
+        bool muted = dongle ? s.Dongle.OutputVolume?.Muted == true : s.Muted;
+        _muteCommand = dongle ? SetDongleVolumeCmd.For(s.Dongle, muted: !muted) : s.Connected ? new ToggleMuteCmd() : null;
+        MuteRow.IsEnabled = _muteCommand is not null;
         AncOffRow.IsChecked = s.Anc == 1;
         AncNcRow.IsChecked = s.Anc == 2;
         AncTransRow.IsChecked = s.Anc == 3;
@@ -89,7 +93,7 @@ public sealed partial class TrayMenuView : UserControl
         AncTransCheck.Visibility = Check(s.Anc == 3);
         AncAdaptiveCheck.Visibility = Check(s.Anc == 4);
 
-        MuteText.Text = Localize.Get(s.Muted ? "Action_Unmute" : "Action_Mute");
+        MuteText.Text = Localize.Get(muted ? "Action_Unmute" : "Action_Mute");
         OpenText.Text = Localize.Get("Action_Open");
         BatteriesText.Text = Localize.Get("Tray.ShowBatteries");
         BatteriesRow.Visibility = OnBatteries is null ? Visibility.Collapsed : Visibility.Visible;
@@ -108,7 +112,10 @@ public sealed partial class TrayMenuView : UserControl
     private void AncNc_Click(object s, RoutedEventArgs e) => Fire(() => OnAnc?.Invoke(2, _deviceId));
     private void AncTrans_Click(object s, RoutedEventArgs e) => Fire(() => OnAnc?.Invoke(3, _deviceId));
     private void AncAdaptive_Click(object s, RoutedEventArgs e) => Fire(() => OnAnc?.Invoke(4, _deviceId));
-    private void Mute_Click(object s, RoutedEventArgs e) => Fire(() => OnMute?.Invoke());
+    private void Mute_Click(object s, RoutedEventArgs e)
+    {
+        if (_muteCommand is { } command) Fire(() => OnMute?.Invoke(command));
+    }
     private void Open_Click(object s, RoutedEventArgs e) => Fire(() => OnOpen?.Invoke());
     private void Batteries_Click(object s, RoutedEventArgs e) => Fire(OnBatteries);
     private void Quit_Click(object s, RoutedEventArgs e) => Fire(() => OnQuit?.Invoke());

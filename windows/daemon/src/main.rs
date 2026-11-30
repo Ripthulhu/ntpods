@@ -24,6 +24,7 @@ mod devnode;
 mod diagnostic_controls;
 mod driver;
 mod dongle;
+mod dongle_volume;
 mod dongle_hid;
 mod dongle_protocol;
 mod dongle_rpc;
@@ -193,6 +194,7 @@ use ipc_server::ClientTx;
 #[derive(Clone)]
 struct Ctx {
     dongle: Arc<dongle::Controller>,
+    dongle_volume: Arc<dongle_volume::Controller>,
     dongle_health: Arc<dongle_health::Controller>,
     companion: Arc<Mutex<companion::State>>,
     companion_preferences: Arc<Mutex<companion_prefs::Store>>,
@@ -3462,6 +3464,7 @@ fn apply_dongle_command(ctx: &Ctx, cmd: Command) {
         std::process::exit(i32::from(!ctx.dongle.stopped.load(Ordering::Acquire)));
     }
     if ctx.shutting_down.load(Ordering::Acquire)
+        || dongle_volume::apply(ctx, &cmd)
         || dongle::apply(ctx, &cmd)
         || dongle_health::apply(ctx, &cmd)
         || companion_prefs::apply_local(ctx, &cmd)
@@ -3671,6 +3674,7 @@ fn apply_prepared_command(
     match cmd {
         Command::SelectDongle { .. } | Command::DongleControl { .. } | Command::DongleHealth { .. } => unreachable!(),
         Command::SetDongleAudioProfile { .. }
+        | Command::SetDongleVolume { .. }
         | Command::SetDongleReconnectPolicy { .. }
         | Command::GetDonglePerformance => {},
         Command::CompanionLink { .. } | Command::CompanionStatus
@@ -6178,6 +6182,7 @@ fn main() {
     let companion_held = companion_state.holds(mac);
     let ctx = Ctx {
         dongle: Arc::new(dongle::Controller::default()),
+        dongle_volume: Arc::new(dongle_volume::Controller::default()),
         dongle_health: Arc::new(dongle_health::Controller::default()),
         companion: Arc::new(Mutex::new(companion_state)),
         companion_preferences: Arc::new(Mutex::new(companion_prefs::Store::load())),
@@ -6273,6 +6278,7 @@ fn main() {
         mac: Arc::new(AtomicU64::new(mac)),
     };
     dongle::start(ctx.clone());
+    dongle_volume::start(ctx.clone());
     dongle_health::start(ctx.clone());
 
     // IPC: two one-directional pipe servers (events out, commands in).

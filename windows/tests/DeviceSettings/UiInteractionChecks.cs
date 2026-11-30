@@ -81,6 +81,25 @@ internal static class UiInteractionChecks
             "Apple settings artwork must retain the same cached-model and unknown-model fallback rules.");
 
         var volume = new VolumeEditState();
+        var board = new DongleState { Present = true, Selected = true, Connected = true,
+            Session = 3, Generation = 7, PairToken = 4, Serial = "pc", UsbAudioAvailable = true };
+        check(!board.HasOutputVolume && SetDongleVolumeCmd.For(board, percent: 42) is null,
+            "Awaiting Core Audio readback must not display zero or accept volume writes.");
+        board.OutputVolume = new() { Percent = 68, Muted = false };
+        check(board.HasOutputVolume && board.OutputVolume.Percent == 68 &&
+            SetDongleVolumeCmd.For(board, percent: 42) is { Session: 3, Generation: 7, PairToken: 4, Percent: 42, Muted: null } &&
+            SetDongleVolumeCmd.For(board, muted: true) is { Percent: null, Muted: true },
+            "The connected USB volume and mute commands target the displayed board and session.");
+        board.OutputVolume = new() { Percent = 55, Muted = true };
+        check(board.OutputVolume.Muted && SetDongleVolumeCmd.For(board, muted: false) is { Muted: false },
+            "A muted physical output preserves its level and can be unmuted explicitly.");
+        board.Connected = false;
+        check(!board.HasOutputVolume && SetDongleVolumeCmd.For(board, percent: 33) is null,
+            "Disconnect disables controls even when a previous endpoint reading is retained.");
+        board.Connected = true;
+        board.Ambiguous = true;
+        check(SetDongleVolumeCmd.For(board, muted: true) is null,
+            "Multiple unselected USB boards must never receive a default-endpoint volume change.");
         volume.Update(20, true);
         volume.BeginInteraction();
         volume.Request(40);

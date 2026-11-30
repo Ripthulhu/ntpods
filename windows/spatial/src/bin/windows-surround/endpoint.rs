@@ -17,7 +17,10 @@ fn usb_serial(instance_id: &str) -> Option<&str> {
     .then_some(serial)
 }
 
-pub fn dongle_serial(sink: &Device) -> Result<String, Box<dyn Error>> {
+fn ancestor<T>(
+    sink: &Device,
+    mut visit: impl FnMut(u32, &str) -> Option<T>,
+) -> Result<Option<T>, Box<dyn Error>> {
     // The endpoint's PnP ancestry identifies the right unit even with two identical dongles.
     let endpoint: Vec<u16> = format!("SWD\\MMDEVAPI\\{}\0", sink.get_id()?)
         .encode_utf16()
@@ -41,11 +44,55 @@ pub fn dongle_serial(sink: &Device) -> Result<String, Box<dyn Error>> {
             .position(|&unit| unit == 0)
             .ok_or("Invalid PnP device ID")?;
         let instance_id = String::from_utf16(&id[..end])?;
-        if let Some(serial) = usb_serial(&instance_id) {
-            return Ok(serial.to_owned());
+        if let Some(value) = visit(node, &instance_id) {
+            return Ok(Some(value));
         }
     }
-    Err("The selected output does not belong to an AirPods USB dongle with a serial number".into())
+    Ok(None)
+}
+
+pub fn dongle_serial(sink: &Device) -> Result<String, Box<dyn Error>> {
+    ancestor(sink, |_, id| usb_serial(id).map(str::to_owned))?.ok_or_else(|| {
+        "The selected output does not belong to an AirPods USB dongle with a serial number".into()
+    })
+}
+
+pub(super) fn measured_steam_driver(source: &Device) -> bool {
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::CM_Get_DevNode_PropertyW;
+    use windows_sys::Win32::Devices::Properties::{
+        DEVPKEY_Device_DriverVersion, DEVPROP_TYPE_STRING,
+    };
+    ancestor(source, |node, id| {
+        let (hardware, _) = id.rsplit_once('\\')?;
+        if !hardware.eq_ignore_ascii_case(r"ROOT\SteamStreamingSpeakers") {
+            return None;
+        }
+        let mut version = [0u16; 64];
+        let mut size = size_of_val(&version) as u32;
+        let mut kind = 0;
+        let status = unsafe {
+            CM_Get_DevNode_PropertyW(
+                node,
+                &DEVPKEY_Device_DriverVersion,
+                &mut kind,
+                version.as_mut_ptr().cast(),
+                &mut size,
+                0,
+            )
+        };
+        let end = version.iter().position(|&c| c == 0)?;
+        Some(
+            status == CR_SUCCESS
+                && kind == DEVPROP_TYPE_STRING
+                && version[..end]
+                    .iter()
+                    .copied()
+                    .eq("17.56.13.764".encode_utf16()),
+        )
+    })
+    .ok()
+    .flatten()
+        == Some(true)
 }
 
 #[cfg(test)]

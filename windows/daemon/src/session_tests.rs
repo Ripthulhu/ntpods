@@ -5,6 +5,7 @@ impl Ctx {
     pub(crate) fn for_test() -> Self {
         Self {
             dongle: Arc::default(),
+            dongle_volume: Arc::default(),
             dongle_health: Arc::default(),
             companion: Arc::default(),
             companion_preferences: Arc::new(Mutex::new(companion_prefs::Store::for_test())),

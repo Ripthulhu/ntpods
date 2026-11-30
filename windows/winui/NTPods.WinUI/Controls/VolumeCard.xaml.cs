@@ -15,6 +15,8 @@ public sealed partial class VolumeCard : UserControl
 
     private bool _applying;
     private bool _muted;
+    private bool _waitForRelease;
+    private DongleState? _dongle;
     private string _deviceId = "";
     private readonly VolumeEditState _edit = new();
     private readonly DispatcherTimer _timeout = new() { Interval = TimeSpan.FromSeconds(5) };
@@ -35,15 +37,24 @@ public sealed partial class VolumeCard : UserControl
             Render();
             Client?.RequestState();
         };
-        Unloaded += (_, _) => { _timeout.Stop(); _edit.Cancel(); };
+        Unloaded += (_, _) => { _timeout.Stop(); _waitForRelease = false; _edit.Cancel(); };
     }
 
     /// Render the slider / mute state from a daemon Snapshot.
     public void Update(Snapshot s)
     {
-        if (_deviceId != s.DeviceId) { _deviceId = s.DeviceId; _edit.Cancel(); }
-        _muted = s.Muted;
-        _edit.Update(s.Volume, s.Connected && Client?.IsReady == true);
+        _dongle = DongleHealthPresentation.UsesDongle(s) ? s.Dongle : null;
+        string id = _dongle is { } d ? $"dongle:{d.Session}:{d.Generation}:{d.PairToken}" : s.DeviceId;
+        if (_deviceId != id)
+        {
+            _waitForRelease |= _edit.Interacting;
+            _deviceId = id;
+            _edit.Cancel();
+        }
+        IsEnabled = Client?.IsReady == true && (_dongle?.HasOutputVolume ?? s.Connected);
+        _waitForRelease |= !IsEnabled && _edit.Interacting;
+        _muted = _dongle is null ? s.Muted : _dongle.OutputVolume?.Muted == true;
+        _edit.Update(_dongle is null ? s.Volume : _dongle.OutputVolume?.Percent ?? 0, IsEnabled);
         if (_edit.Requested is null) _timeout.Stop();
         Render();
     }
@@ -54,7 +65,7 @@ public sealed partial class VolumeCard : UserControl
         try
         {
             VolumeSlider.Value = _edit.Displayed;
-            VolumeText.Text = _muted ? Localize.Get("Volume_Muted") : $"{_edit.Displayed}%";
+            VolumeText.Text = !IsEnabled ? "—" : _muted ? Localize.Get("Volume_Muted") : $"{_edit.Displayed}%";
             MuteToggle.IsChecked = _muted;
         }
         finally
@@ -65,10 +76,12 @@ public sealed partial class VolumeCard : UserControl
 
     private void Volume_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
     {
-        if (_applying) return;
+        if (_applying || !IsEnabled) return;
+        if (_waitForRelease) { Render(); return; }
         byte value = (byte)Math.Clamp(Math.Round(e.NewValue), 0, 100);
         _edit.Request(value);
-        if (Client?.Send(new SetVolumeCmd { Percent = value }) != true) _edit.Cancel();
+        object? command = _dongle is null ? new SetVolumeCmd { Percent = value } : SetDongleVolumeCmd.For(_dongle, percent: value);
+        if (command is null || Client?.Send(command) != true) _edit.Cancel();
         ArmTimeout();
         Render();
     }
@@ -77,6 +90,7 @@ public sealed partial class VolumeCard : UserControl
 
     private void EndInteraction()
     {
+        _waitForRelease = false;
         _edit.EndInteraction();
         ArmTimeout();
         Render();
@@ -91,5 +105,9 @@ public sealed partial class VolumeCard : UserControl
     private static bool IsVolumeKey(VirtualKey key) => key is VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down
         or VirtualKey.Home or VirtualKey.End or VirtualKey.PageUp or VirtualKey.PageDown;
 
-    private void Mute_Click(object sender, RoutedEventArgs e) => Client?.ToggleMute();
+    private void Mute_Click(object sender, RoutedEventArgs e)
+    {
+        object? command = _dongle is null ? new ToggleMuteCmd() : SetDongleVolumeCmd.For(_dongle, muted: MuteToggle.IsChecked == true);
+        if (command is null || Client?.Send(command) != true) Render();
+    }
 }

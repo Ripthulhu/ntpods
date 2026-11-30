@@ -81,6 +81,11 @@ internal static class DongleChecks
         foreach (object command in healthCommands)
             result.Add(Wire.ToLine(new DongleHealthCmd { Session = ulong.MaxValue, Generation = uint.MaxValue, Command = command }).TrimEnd('\n'));
         result.Add(Wire.ToLine(new SelectDongleCmd { Serial = "BOARD-B" }).TrimEnd('\n'));
+        var volumeBoard = ((DaemonEvent.State)Wire.ParseEvent(lines[0])!).Snapshot.Dongle;
+        if (!volumeBoard.HasOutputVolume || volumeBoard.OutputVolume is not { Percent: 41, Muted: false })
+            throw new InvalidOperationException("The selected USB endpoint must report its actual volume.");
+        result.Add(Wire.ToLine(SetDongleVolumeCmd.For(volumeBoard, percent: 59)!).TrimEnd('\n'));
+        result.Add(Wire.ToLine(SetDongleVolumeCmd.For(volumeBoard, muted: false)!).TrimEnd('\n'));
         foreach (string field in new[] { "health", "hearing_aid_settings", "hardware_diagnostics", "hearing_metadata", "transparency" })
         {
             var broken = JsonNode.Parse(lines[0])!.AsObject();

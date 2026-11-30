@@ -35,7 +35,7 @@ public sealed class TrayMenuWindow : Window
         Title = "NTPods menu";
 
         _view.OnAnc = (mode, deviceId) => _client.SetAnc(mode, deviceId);
-        _view.OnMute = () => _client.ToggleMute();
+        _view.OnMute = command => _client.Send(command);
         _view.OnOpen = () => _onOpen();
         _view.OnBatteries = onBatteries;
         _view.OnQuit = () => _onQuit();
