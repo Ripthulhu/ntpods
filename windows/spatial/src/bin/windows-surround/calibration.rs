@@ -12,7 +12,11 @@ pub(crate) struct CalibrationSample {
 
 impl CalibrationSample {
     pub(crate) fn source(report: &[u8]) -> Option<([u8; 4], u32)> {
-        if report.len() != 51 || report[..2] != [1, 1] || report[2] & !1 != 0 {
+        if report.len() != 51
+            || !matches!(report[0], 1 | 4)
+            || report[1] != 1
+            || report[2] & !1 != 0
+        {
             return None;
         }
         Some((

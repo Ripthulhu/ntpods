@@ -43,9 +43,14 @@ pub(super) fn calibrate(
 const REQUEST_HZ: u8 = 100;
 const TTL: Duration = Duration::from_secs(3);
 
-fn requested_rate(device: &HidDevice) -> Result<u8> {
-    let mut report = [2, 0];
-    if device.get_feature_report(&mut report)? != 2 || report[0] != 2 {
+fn requested_rate(device: &HidDevice, rate_report: u8) -> Result<u8> {
+    let mut report = [0; 64];
+    report[0] = rate_report;
+    let length = if rate_report == 5 { 64 } else { 2 };
+    if device.get_feature_report(&mut report[..length])? < 2
+        || report[0] != rate_report
+        || !matches!(report[1], 0 | 30 | 50 | 100)
+    {
         return Err("Invalid motion lease response".into());
     }
     Ok(report[1])
@@ -53,6 +58,7 @@ fn requested_rate(device: &HidDevice) -> Result<u8> {
 
 struct Lease {
     device: HidDevice,
+    rate_report: u8,
     renewed: Instant,
     release_on_drop: bool,
 }
@@ -77,13 +83,25 @@ fn open_collection(serial: &str, usage: u16) -> Result<HidDevice> {
 
 impl Lease {
     fn open(serial: &str) -> Result<Self> {
-        let device = open_collection(serial, 3)?;
-        if requested_rate(&device)? != 0 {
+        let shared = open_collection(serial, 1).and_then(|device| {
+            let rate = requested_rate(&device, 5)?;
+            Ok((device, 5, rate))
+        });
+        let (device, rate_report, rate) = match shared {
+            Ok(shared) => shared,
+            Err(_) => {
+                let device = open_collection(serial, 3)?;
+                let rate = requested_rate(&device, 2)?;
+                (device, 2, rate)
+            }
+        };
+        if rate != 0 {
             return Err("A motion reader already holds this dongle".into());
         }
-        device.send_feature_report(&[2, REQUEST_HZ])?;
+        device.send_feature_report(&[rate_report, REQUEST_HZ])?;
         Ok(Self {
             device,
+            rate_report,
             renewed: Instant::now(),
             release_on_drop: true,
         })
@@ -91,10 +109,13 @@ impl Lease {
 
     fn renew(&mut self) -> Result<()> {
         if self.renewed.elapsed() >= Duration::from_secs(1) {
-            if self.renewed.elapsed() >= TTL || requested_rate(&self.device)? != REQUEST_HZ {
+            if self.renewed.elapsed() >= TTL
+                || requested_rate(&self.device, self.rate_report)? != REQUEST_HZ
+            {
                 return Err("Dongle motion lease expired or changed owners".into());
             }
-            self.device.send_feature_report(&[2, REQUEST_HZ])?;
+            self.device
+                .send_feature_report(&[self.rate_report, REQUEST_HZ])?;
             self.renewed = Instant::now();
         }
         Ok(())
@@ -134,9 +155,9 @@ impl Drop for Lease {
     fn drop(&mut self) {
         if self.release_on_drop
             && self.renewed.elapsed() < TTL
-            && requested_rate(&self.device).ok() == Some(REQUEST_HZ)
+            && requested_rate(&self.device, self.rate_report).ok() == Some(REQUEST_HZ)
         {
-            let _ = self.device.send_feature_report(&[2, 0]);
+            let _ = self.device.send_feature_report(&[self.rate_report, 0]);
         }
     }
 }
@@ -486,6 +507,17 @@ mod tests {
         report[31..33].copy_from_slice(&z.to_le_bytes());
         report[49..51].copy_from_slice(&(-4096i16).to_le_bytes());
         report
+    }
+
+    #[test]
+    fn pose_accepts_shared_and_legacy_motion_report_ids() {
+        let mut frame = report(30., 1);
+        let now = Instant::now();
+        assert!(Pose::default().update(&frame, now));
+        frame[0] = 4;
+        assert!(Pose::default().update(&frame, now));
+        frame[0] = 2;
+        assert!(!Pose::default().update(&frame, now));
     }
 
     #[test]
