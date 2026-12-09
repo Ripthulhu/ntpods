@@ -182,6 +182,9 @@ static USB: Mutex<Option<Arc<Mutex<Hardware>>>> = Mutex::new(None);
 
 struct Hardware {
     path: u16,
+    basic_peer: [u8; 6],
+    basic_receipt: (u32, u8),
+    basic_writes: Vec<(u32, u8)>,
     usb_audio_available: bool,
     connected: bool,
     generation: u32,
@@ -194,10 +197,12 @@ struct Hardware {
     ears: [u8; 2],
     revision: u32,
     ear_reads: usize,
+    ear_age_ms: u32,
     features: Vec<u8>,
     reconnect_automatically: bool,
     finder: bool,
     reply: [u8; 64],
+    legacy_replies: std::collections::VecDeque<[u8; 64]>,
     request: Vec<u8>,
     response: Vec<u8>,
     metadata: Option<Vec<u8>>,
@@ -232,6 +237,9 @@ impl Hardware {
         reply[8..12].copy_from_slice(&1u32.to_le_bytes());
         Self {
             path: 1,
+            basic_peer: [1, 2, 3, 4, 5, 6],
+            basic_receipt: (0, 0),
+            basic_writes: Vec::new(),
             usb_audio_available: true,
             connected: true,
             generation: 1,
@@ -244,10 +252,12 @@ impl Hardware {
             ears: [0, 0],
             revision: 1,
             ear_reads: 0,
+            ear_age_ms: 0,
             features: Vec::new(),
             reconnect_automatically: false,
             finder: false,
             reply,
+            legacy_replies: Default::default(),
             request: Vec::new(),
             response: Vec::new(),
             metadata: None,
@@ -325,7 +335,7 @@ impl Hardware {
             if self.request == [5] {
                 self.ear_reads += 1;
                 return [
-                    0u32.to_le_bytes().as_slice(),
+                    self.ear_age_ms.to_le_bytes().as_slice(),
                     self.revision.to_le_bytes().as_slice(),
                     &[4, 0, 4, 0, 6, 0, self.ears[0], self.ears[1]],
                 ]
@@ -459,15 +469,19 @@ mod dongle_hid {
                     capabilities: h.capabilities,
                     ..Default::default()
                 },
-                address: [1, 2, 3, 4, 5, 6],
-                sequence: 0,
-                opcode: 0,
-                result: 0,
+                address: h.basic_peer,
+                sequence: h.basic_receipt.0,
+                opcode: h.basic_receipt.1,
+                result: u8::from(h.basic_receipt.0 != 0),
             })
         }
         pub fn read_feature(&self, id: u8) -> std::io::Result<[u8; 64]> {
             assert_eq!(id, 3);
             let mut h = self.hardware.lock().unwrap();
+            if let Some(reply) = h.legacy_replies.pop_front() {
+                h.reply = reply;
+                return Ok(reply);
+            }
             if h.cancel_pending {
                 if h.cancel_delay == 0 {
                     h.cancelled();
@@ -492,6 +506,13 @@ mod dongle_hid {
         }
         pub fn write(&self, bytes: [u8; 64]) -> std::io::Result<()> {
             let mut h = self.hardware.lock().unwrap();
+            if bytes[0] == 2 {
+                let sequence = u32::from_le_bytes(bytes[18..22].try_into().unwrap());
+                if sequence != h.basic_receipt.0 {
+                    h.basic_writes.push((sequence, bytes[7]));
+                }
+                return Ok(());
+            }
             assert_eq!(bytes[0], 3);
             let op = bytes[7];
             assert!(
@@ -610,6 +631,7 @@ impl Fixture {
     fn wear(&self, statuses: [u8; 2]) {
         let mut h = self.hardware.lock().unwrap();
         h.ears = statuses;
+        h.ear_age_ms = 0;
         h.revision += 1;
     }
     fn audio_queries(&self) -> usize {
@@ -622,6 +644,39 @@ impl Fixture {
             .count()
     }
 }
+#[test]
+fn basic_command_uses_the_last_receipt_under_the_shared_board_lock() {
+    let fixture = Fixture::start_config(false, |h| {
+        h.capabilities |= 4;
+        h.basic_receipt = (40, 4);
+    });
+    let state = fixture.ctx.state.lock().unwrap().dongle.clone();
+    let command = ntpods_ipc::Command::DongleControl {
+        session: state.session, generation: state.generation, opcode: 4, argument: 0,
+    };
+    // Independent context with its own local mutex, just like a CLI on the same board.
+    let other = Ctx::for_test();
+    let lock = dongle_rpc::lock_transaction(&other, "test-board", None).unwrap();
+    assert!(dongle::apply(&fixture.ctx, &command));
+    fixture.hardware.lock().unwrap().basic_receipt = (41, 4);
+    drop(lock);
+    until(|| !fixture.hardware.lock().unwrap().basic_writes.is_empty());
+    assert_eq!(fixture.hardware.lock().unwrap().basic_writes, [(42, 4)]);
+    assert!(dongle_rpc::lock_transaction(&other, "test-board", Some(Instant::now())).is_err());
+    fixture.hardware.lock().unwrap().basic_receipt = (42, 4);
+    until(|| !fixture.ctx.state.lock().unwrap().dongle.pending);
+    assert!(fixture.ctx.state.lock().unwrap().dongle.error.is_none());
+
+    // A replacement peer can appear while a command waits, even before generation changes.
+    let lock = dongle_rpc::lock_transaction(&other, "test-board", None).unwrap();
+    assert!(dongle::apply(&fixture.ctx, &command));
+    fixture.hardware.lock().unwrap().basic_peer[0] = 9;
+    drop(lock);
+    until(|| !fixture.ctx.state.lock().unwrap().dongle.pending);
+    assert_eq!(fixture.ctx.state.lock().unwrap().dongle.error.as_deref(), Some("stale"));
+    assert_eq!(fixture.hardware.lock().unwrap().basic_writes, [(42, 4)]);
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.ctx.shutting_down.store(true, Ordering::Release);
@@ -630,8 +685,11 @@ impl Drop for Fixture {
         *USB.lock().unwrap() = None;
     }
 }
-fn until(mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(2);
+fn until(condition: impl FnMut() -> bool) {
+    until_within(Duration::from_secs(2), condition);
+}
+fn until_within(timeout: Duration, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
     while !condition() {
         assert!(
             Instant::now() < deadline,
@@ -661,6 +719,10 @@ fn control_only_board_reads_and_changes_its_reconnect_policy_without_airpods() {
     until(|| fixture.ctx.state.lock().unwrap().dongle.health.reconnect_automatically == Some(true));
     assert!(fixture.hardware.lock().unwrap().reconnect_automatically);
     assert!(!fixture.ctx.state.lock().unwrap().dongle.connected);
+    fixture.hardware.lock().unwrap().reconnect_automatically = false;
+    until_within(Duration::from_secs(5), || {
+        fixture.ctx.state.lock().unwrap().dongle.health.reconnect_automatically == Some(false)
+    });
 }
 
 #[test]
@@ -693,6 +755,59 @@ fn game_mode_toggle_reaches_the_connected_pair_when_metadata_is_unreadable() {
     );
     assert!(dongle_health::apply(&fixture.ctx, &toggle(false)));
     wait_for_receipt(false, "off");
+}
+
+#[test]
+fn game_off_waits_for_a_legacy_reader_to_finish_before_claiming_the_next_sequence() {
+    let fixture = Fixture::start_config(false, |h| h.game_requested = true);
+    until(|| fixture.ctx.state.lock().unwrap().dongle.controls_ready);
+    let d = fixture.ctx.state.lock().unwrap().dongle.clone();
+    {
+        let mut h = fixture.hardware.lock().unwrap();
+        let mut report = h.reply;
+        report[7] = 7;
+        report[12..16].copy_from_slice(&99u32.to_le_bytes());
+        report[21] = 2;
+        h.reply = report; // Already busy when the app opens its session.
+        h.legacy_replies.push_back(report);
+        report[21] = 3;
+        report[16] = 120;
+        report[20] = 42;
+        h.legacy_replies.push_back(report);
+        report[18] = 42;
+        h.legacy_replies.push_back(report);
+        report[18] = 84;
+        report[20] = 36;
+        h.legacy_replies.push_back(report);
+    }
+    let mut rpc = dongle_rpc::Session::open(fixture.ctx.clone(), d.session, d.generation).unwrap();
+    let result = rpc.feature(&[4, 0]).unwrap();
+    assert!(!dongle_features::audio(&result).unwrap().game_mode_requested);
+    let h = fixture.hardware.lock().unwrap();
+    assert!(h.legacy_replies.is_empty());
+    assert_eq!(h.commits, [(7, vec![4, 0])]);
+    assert_eq!(h.sequences, [100]);
+}
+
+#[test]
+fn game_off_rechecks_generation_while_waiting_and_keeps_foreign_work_intact() {
+    let fixture = Fixture::start(false);
+    until(|| fixture.ctx.state.lock().unwrap().dongle.controls_ready);
+    let d = fixture.ctx.state.lock().unwrap().dongle.clone();
+    {
+        let mut h = fixture.hardware.lock().unwrap();
+        let mut report = h.reply;
+        report[21] = 1;
+        h.legacy_replies.push_back(report);
+        report[8..12].copy_from_slice(&d.generation.wrapping_add(1).to_le_bytes());
+        h.legacy_replies.push_back(report);
+    }
+    let mut rpc = dongle_rpc::Session::open(fixture.ctx.clone(), d.session, d.generation).unwrap();
+    assert!(rpc.feature(&[4, 0]).unwrap_err().contains("connection changed"));
+    let h = fixture.hardware.lock().unwrap();
+    assert!(h.commits.is_empty());
+    assert!(h.request.is_empty());
+    assert!(!h.cancel_pending);
 }
 
 #[test]
@@ -884,6 +999,23 @@ fn regression_async_resume_rechecks_ownership_after_it_was_queued() {
     let before = fixture.audio_queries();
     assert!(!permission());
     assert!(fixture.audio_queries() > before);
+}
+
+#[test]
+fn unchanged_ear_report_preserves_the_pause_until_a_fresh_reinsertion() {
+    let fixture = Fixture::new();
+    fixture.pause();
+    let reads = {
+        let mut h = fixture.hardware.lock().unwrap();
+        h.ear_age_ms = 60_000;
+        h.ear_reads
+    };
+    until(|| fixture.hardware.lock().unwrap().ear_reads >= reads + 2);
+    assert!(PLAYER.lock().unwrap().resumes.is_empty());
+    fixture.reinsert();
+    until(|| !PLAYER.lock().unwrap().resumes.is_empty());
+    let (_, permission) = PLAYER.lock().unwrap().resumes.pop().unwrap();
+    assert!(permission());
 }
 
 #[test]

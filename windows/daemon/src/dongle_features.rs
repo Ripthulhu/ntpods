@@ -282,7 +282,6 @@ impl Ears {
         if self.revision == Some(packet.revision) {
             if packet.age_ms > 1500 {
                 self.wearing = self.wearing.map(without_case);
-                return Err(());
             }
             return Ok(None);
         }
@@ -686,7 +685,7 @@ mod tests {
             Ok(Some(EarAction::Pause))
         );
         assert_eq!(ears.observe(Some(&report(2, 0, 1, 0))), Ok(None));
-        assert_eq!(ears.observe(Some(&report(2, 60000, 1, 0))), Err(()));
+        assert_eq!(ears.observe(Some(&report(2, 60000, 1, 0))), Ok(None));
         assert_eq!(ears.observe(Some(&report(1, 0, 0, 0))), Ok(None));
         assert_eq!(ears.observe(Some(&report(3, 0, 4, 0))), Ok(None));
         assert_eq!(
@@ -705,7 +704,7 @@ mod tests {
         );
         assert_eq!(
             after_microphone.observe(Some(&report(10, 61000, 0, 0))),
-            Err(())
+            Ok(None)
         );
         assert_eq!(
             after_microphone.observe(Some(&report(11, 0, 1, 0))),
@@ -757,7 +756,7 @@ mod tests {
             ears.observe(Some(&report(2, 0, 2, 1))),
             Ok(Some(EarAction::Pause))
         );
-        assert_eq!(ears.observe(Some(&report(2, 1501, 2, 1))), Err(()));
+        assert_eq!(ears.observe(Some(&report(2, 1501, 2, 1))), Ok(None));
         assert_eq!(ears.observe(Some(&report(3, 0, 4, 0))), Ok(None));
         assert_eq!(
             ears.wearing,

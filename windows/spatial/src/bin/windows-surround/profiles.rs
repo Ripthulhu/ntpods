@@ -4,8 +4,13 @@ use std::{
     collections::hash_map::RandomState,
     fmt, fs,
     hash::BuildHasher,
-    io::{self, Read, Write},
+    io::{self, BufRead, Read, Write},
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
 };
 
 // Limit saved filter compensation to ±6 dB, including when a custom test clip is used.
@@ -277,7 +282,39 @@ fn match_levels(scene: &Scene) -> Result<([Profile; 3], f32)> {
     Ok((profiles, (0.08 / peak).min(1.0)))
 }
 
+struct ProfileInput {
+    choices: mpsc::Receiver<String>,
+    closed: Arc<AtomicBool>,
+}
+
+impl ProfileInput {
+    fn open(input: impl Read + Send + 'static) -> io::Result<Self> {
+        let (send, choices) = mpsc::sync_channel(1);
+        let closed = Arc::new(AtomicBool::new(false));
+        let stop = closed.clone();
+        std::thread::Builder::new()
+            .name("spatial-profile-input".into())
+            .spawn(move || {
+                for line in io::BufReader::new(input).lines().map_while(io::Result::ok) {
+                    // WinUI sends one choice per ready prompt. EOF or an empty line cancels.
+                    if line.trim().is_empty() || send.try_send(line).is_err() {
+                        break;
+                    }
+                }
+                stop.store(true, Ordering::Release);
+            })?;
+        Ok(Self { choices, closed })
+    }
+
+    fn cancelled(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+}
+
 pub(super) fn compare(sink: &Device, motion: &Motion, speech: &Path, managed: bool) -> Result<()> {
+    let input = managed
+        .then(|| ProfileInput::open(io::stdin()))
+        .transpose()?;
     let random = RandomState::new();
     let scene = Scene::new(room::load_voice(speech)?, random.hash_one("directions"));
     let (all, trim) = match_levels(&scene)?;
@@ -285,7 +322,7 @@ pub(super) fn compare(sink: &Device, motion: &Motion, speech: &Path, managed: bo
     println!(
         "Face the screen. Each option plays the same front voice and three footsteps. Listen for a natural voice and judge each step's direction. Turn your head during each option."
     );
-    let audition = |slot: usize| -> Result<()> {
+    let chosen = choose_profile(input.as_ref(), |slot, cancelled| {
         println!("Playing {}.", char::from(b'A' + slot as u8));
         if managed {
             println!("PROFILE_PLAYING");
@@ -293,7 +330,7 @@ pub(super) fn compare(sink: &Device, motion: &Motion, speech: &Path, managed: bo
         let mut renderer = Surround::with_profile(8, 0x63f, profiles[slot])?;
         let mut input = [0.0; BLOCK * 8];
         let mut start = 0;
-        front::play_blocks(sink, scene.frames(), |block, _| {
+        front::play_blocks(sink, scene.frames(), cancelled, |block, _| {
             scene.fill(start, &mut input);
             renderer.render(&input, motion.orientation(), block)?;
             for sample in block.iter_mut().flatten() {
@@ -302,45 +339,16 @@ pub(super) fn compare(sink: &Device, motion: &Motion, speech: &Path, managed: bo
             start += BLOCK;
             Ok(())
         })
-    };
-    if !managed {
-        for i in 0..3 {
-            audition(i)?;
-        }
+    })?;
+    if input.as_ref().is_some_and(ProfileInput::cancelled) {
+        return Ok(());
     }
-    loop {
+    if let Some(slot) = chosen {
+        profiles[slot].set_selected()?;
         if managed {
-            println!("PROFILE_READY");
-        } else {
-            print!(
-                "A/B/C to replay, save A/B/C to use a favorite, or Enter to keep your current profile: "
-            );
+            println!("PROFILE_SAVED");
         }
-        io::stdout().flush()?;
-        let mut answer = String::new();
-        io::stdin().read_line(&mut answer)?;
-        let answer = answer.trim().to_ascii_lowercase();
-        if answer.is_empty() {
-            break;
-        }
-        let (save, label) = answer
-            .strip_prefix("save ")
-            .map_or((false, answer.as_str()), |s| (true, s.trim()));
-        let slot = match label {
-            "a" => 0,
-            "b" => 1,
-            "c" => 2,
-            _ => continue,
-        };
-        if save {
-            profiles[slot].set_selected()?;
-            if managed {
-                println!("PROFILE_SAVED");
-            }
-            println!("Selected {} for future playback.", profiles[slot]);
-            break;
-        }
-        audition(slot)?;
+        println!("Selected {} for future playback.", profiles[slot]);
     }
     println!(
         "A was {}, B was {}, C was {}.",
@@ -363,9 +371,98 @@ pub(super) fn compare(sink: &Device, motion: &Motion, speech: &Path, managed: bo
     Ok(())
 }
 
+fn choose_profile(
+    input: Option<&ProfileInput>,
+    mut audition: impl FnMut(usize, &dyn Fn() -> bool) -> Result<()>,
+) -> Result<Option<usize>> {
+    let cancelled = || input.is_some_and(ProfileInput::cancelled);
+    if input.is_none() {
+        for i in 0..3 {
+            audition(i, &cancelled)?;
+        }
+    }
+    loop {
+        let mut answer = String::new();
+        if let Some(input) = input {
+            if input.cancelled() {
+                return Ok(None);
+            }
+            println!("PROFILE_READY");
+            io::stdout().flush()?;
+            let Ok(choice) = input.choices.recv() else {
+                return Ok(None);
+            };
+            if input.cancelled() {
+                return Ok(None);
+            }
+            answer = choice;
+        } else {
+            print!(
+                "A/B/C to replay, save A/B/C to use a favorite, or Enter to keep your current profile: "
+            );
+            io::stdout().flush()?;
+            io::stdin().read_line(&mut answer)?;
+        }
+        let answer = answer.trim().to_ascii_lowercase();
+        if answer.is_empty() {
+            return Ok(None);
+        }
+        let (save, label) = answer
+            .strip_prefix("save ")
+            .map_or((false, answer.as_str()), |s| (true, s.trim()));
+        let slot = match label {
+            "a" => 0,
+            "b" => 1,
+            "c" => 2,
+            _ => continue,
+        };
+        if save {
+            return Ok(Some(slot));
+        }
+        audition(slot, &cancelled)?;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn closing_parent_during_a_profile_sample_stops_without_a_selection() -> Result<()> {
+        let (read, mut write) = io::pipe()?;
+        let input = ProfileInput::open(read)?;
+        writeln!(write, "b")?;
+        let mut parent = Some(write);
+        let selected = choose_profile(Some(&input), |slot, cancelled| {
+            assert_eq!(slot, 1);
+            assert!(!cancelled());
+            drop(parent.take().unwrap());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !cancelled() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "sample did not receive Cancel"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Ok(())
+        })?;
+        assert!(parent.is_none());
+        assert_eq!(selected, None);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_managed_save_returns_its_slot_without_playing() -> Result<()> {
+        let (read, mut write) = io::pipe()?;
+        let input = ProfileInput::open(read)?;
+        writeln!(write, "save c")?;
+        assert_eq!(
+            choose_profile(Some(&input), |_, _| panic!("unexpected playback"))?,
+            Some(2)
+        );
+        Ok(())
+    }
+
     #[test]
     fn preference_rejects_unknown_or_unbounded_values() {
         for s in [

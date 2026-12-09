@@ -2,7 +2,7 @@ use super::super::{
     Result,
     pose::{Calibration, CalibrationSample},
 };
-use super::{Lease, NO_PAIRED_MOTION, PrimaryBud, open_collection};
+use super::{Lease, MotionOwner, NO_PAIRED_MOTION, PrimaryBud, open_collection};
 use hidapi::HidDevice;
 use std::{
     fs::{self, File},
@@ -228,6 +228,7 @@ pub(super) fn calibrate(
     cancel: impl Fn() -> bool,
 ) -> Result<Option<PrimaryBud>> {
     let root = directory().ok_or("Windows local application data is unavailable")?;
+    let owner = MotionOwner::claim(serial)?;
     let control = open_collection(serial, 1)?;
     println!(
         "Close the head-tracking player first. Wear the AirPods and face the center of your screen. Follow three short prompts without turning sideways."
@@ -235,7 +236,7 @@ pub(super) fn calibrate(
     println!(
         "Waiting for motion. If needed, press the dongle button once for audio ownership, or play briefly to its headphone output."
     );
-    let mut lease = Lease::open(serial)?;
+    let mut lease = Lease::open(&owner)?;
     let mut report = [0; 64];
     let deadline = Instant::now() + Duration::from_secs(18);
     let (pair, origin) = loop {

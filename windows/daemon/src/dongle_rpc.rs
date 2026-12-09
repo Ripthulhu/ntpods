@@ -11,12 +11,58 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
+};
 
 const HEADER: [u8; spec::frame::HEADER_SIZE] = rpc::HEADER;
 const LIMIT: usize = rpc::MAXIMUM_PAYLOAD_LENGTH;
 const CHUNK: usize = rpc::MAXIMUM_FRAGMENT_LENGTH;
 const LEASE_CAPABILITY: u16 = capability::SETTINGS_WORKFLOW_LEASE;
 pub const UNSUPPORTED_FEATURE: &str = "The dongle does not support this feature.";
+const ADMISSION_WAIT: Duration = Duration::from_secs(2);
+pub(super) const CONTROL_BUSY: &str = "Waiting for the other dongle settings request timed out.";
+
+// This mutex is shared with the CLI. Its raw handle also keeps the guard on its owning thread.
+pub(super) struct BusTransaction(HANDLE);
+impl BusTransaction {
+    fn acquire(serial: &str, deadline: Instant) -> Result<Self, String> {
+        let name: Vec<_> = format!("Local\\NTPods.DongleRpc.{}\0", serial.to_ascii_uppercase())
+            .encode_utf16()
+            .collect();
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            return Err(format!(
+                "Could not open the dongle control lock: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let wait_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u32;
+        match unsafe { WaitForSingleObject(handle, wait_ms) } {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Self(handle)),
+            result => {
+                let error = std::io::Error::last_os_error();
+                unsafe { CloseHandle(handle) };
+                Err(if result == WAIT_TIMEOUT {
+                    CONTROL_BUSY.to_owned()
+                } else {
+                    format!("Could not acquire the dongle control lock: {error}")
+                })
+            }
+        }
+    }
+}
+impl Drop for BusTransaction {
+    fn drop(&mut self) {
+        unsafe {
+            ReleaseMutex(self.0);
+            CloseHandle(self.0);
+        }
+    }
+}
 
 fn lease_request(action: u8, token: u32) -> [u8; 6] {
     let mut request = [feature::SETTINGS_WORKFLOW_LEASE, action, 0, 0, 0, 0];
@@ -35,25 +81,23 @@ fn lease_token(reply: &[u8]) -> Result<u32, String> {
     Ok(token)
 }
 
-fn lock_transaction(
-    ctx: &Ctx,
+pub(super) fn lock_transaction<'a>(
+    ctx: &'a Ctx,
+    serial: &str,
     deadline: Option<Instant>,
-) -> Result<std::sync::MutexGuard<'_, ()>, String> {
-    if let Some(deadline) = deadline {
-        loop {
-            match ctx.dongle.rpc.try_lock() {
-                Ok(transaction) => return Ok(transaction),
-                Err(std::sync::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(std::sync::TryLockError::WouldBlock) => {
-                    return Err("Dongle shutdown cleanup timed out.".into());
-                }
-                Err(error) => panic!("Dongle transaction lock poisoned: {error}"),
+) -> Result<(std::sync::MutexGuard<'a, ()>, BusTransaction), String> {
+    let end = Instant::now() + ADMISSION_WAIT;
+    let end = deadline.map_or(end, |d| d.min(end));
+    loop {
+        match ctx.dongle.rpc.try_lock() {
+            Ok(transaction) => return Ok((transaction, BusTransaction::acquire(serial, end)?)),
+            Err(std::sync::TryLockError::WouldBlock) if Instant::now() < end => {
+                thread::sleep(Duration::from_millis(5));
             }
+            Err(std::sync::TryLockError::WouldBlock) => return Err(CONTROL_BUSY.into()),
+            Err(error) => panic!("Dongle transaction lock poisoned: {error}"),
         }
     }
-    Ok(ctx.dongle.rpc.lock().unwrap())
 }
 
 pub struct Cached {
@@ -231,21 +275,12 @@ impl Session {
         {
             return Err("Dongle connection changed. Read the settings again.".into());
         }
-        let initial = parse(
-            &usb.read_feature(rpc::REPORT_ID)
-                .map_err(|_| "Dongle settings firmware is unavailable.")?,
-        )?;
-        if initial.generation != generation
-            || matches!(initial.phase, phase::ASSEMBLING | phase::RUNNING)
-        {
-            return Err("Dongle settings are busy or the connection changed.".into());
-        }
         let result = Self {
             ctx,
             usb,
             session,
             generation,
-            sequence: initial.sequence,
+            sequence: 0,
             peer: report.address,
             active: false,
             local,
@@ -355,7 +390,9 @@ impl Session {
             if reply.sequence == self.sequence && reply.op == op {
                 if reply.phase == phase::FAILED {
                     return Err(match reply.data.first().copied() {
-                        Some(error::UNSUPPORTED) if op == rpc::operation::TYPED_FEATURE_REQUEST => UNSUPPORTED_FEATURE,
+                        Some(error::UNSUPPORTED) if op == rpc::operation::TYPED_FEATURE_REQUEST => {
+                            UNSUPPORTED_FEATURE
+                        }
                         Some(error::STALE) => "Dongle connection changed.",
                         Some(error::TIMEOUT) => {
                             "AirPods settings timed out. Reconnect, then read settings again."
@@ -377,7 +414,7 @@ impl Session {
             return Err("Invalid dongle settings payload length.".into());
         }
         let ctx = self.ctx.clone();
-        let _transaction = lock_transaction(&ctx, self.cleanup_deadline)?;
+        let _transaction = lock_transaction(&ctx, &self.usb.serial, self.cleanup_deadline)?;
         self.ensure_lease(matches!(op, op::SEND_ATT_REQUEST | op::SEND_AACP_PACKET))?;
         self.transact_locked(op, payload)
     }
@@ -415,7 +452,7 @@ impl Session {
     }
     pub fn acquire_settings_lease(&mut self) -> Result<(), String> {
         let ctx = self.ctx.clone();
-        let _transaction = lock_transaction(&ctx, self.cleanup_deadline)?;
+        let _transaction = lock_transaction(&ctx, &self.usb.serial, self.cleanup_deadline)?;
         self.ensure_lease(true)
     }
     fn transact_locked(&mut self, op: u8, payload: &[u8]) -> Result<Vec<u8>, String> {
@@ -425,19 +462,42 @@ impl Session {
         if self.active {
             return Err("The previous dongle request has not finished cancelling.".into());
         }
-        // Media permission checks share this endpoint with the health worker.
-        let initial = parse(
-            &self
-                .usb
-                .read_feature(rpc::REPORT_ID)
-                .map_err(|_| "Could not read dongle settings response.")?,
-        )?;
-        if initial.generation != self.generation
-            || matches!(initial.phase, phase::ASSEMBLING | phase::RUNNING)
-        {
-            return Err("Dongle settings are busy or the connection changed.".into());
+        // Older clients may already be staging a request or paging a completed reply.
+        let mut first_page = None;
+        let mut since = None;
+        loop {
+            let initial = parse(
+                &self
+                    .usb
+                    .read_feature(rpc::REPORT_ID)
+                    .map_err(|_| "Could not read dongle settings response.")?,
+            )?;
+            if initial.generation != self.generation || !self.current() {
+                return Err("Dongle connection changed.".into());
+            }
+            let partial = (initial.phase == phase::COMPLETE
+                && initial.offset + initial.data.len() < initial.total)
+                .then_some((initial.sequence, initial.offset, initial.total));
+            if partial.is_none() && !matches!(initial.phase, phase::ASSEMBLING | phase::RUNNING) {
+                self.sequence = initial.sequence.wrapping_add(1).max(1);
+                break;
+            }
+            if since.is_none() {
+                first_page = partial;
+            }
+            if partial != first_page {
+                first_page = None;
+            }
+            if since.get_or_insert_with(Instant::now).elapsed() >= ADMISSION_WAIT {
+                if first_page.is_none() {
+                    return Err(CONTROL_BUSY.into());
+                }
+                // A finished reply left on precisely this page for the whole interval was abandoned.
+                self.sequence = initial.sequence.wrapping_add(1).max(1);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
         }
-        self.sequence = initial.sequence.wrapping_add(1).max(1);
         self.active = true;
         let result = (|| {
             let deadline = Instant::now() + Duration::from_secs(4);
@@ -482,7 +542,14 @@ impl Session {
     }
     fn release_lease(&mut self) {
         let Some(token) = self.lease_token.take() else {
-            self.cancel();
+            if self.active {
+                let ctx = self.ctx.clone();
+                if let Ok(_transaction) =
+                    lock_transaction(&ctx, &self.usb.serial, self.cleanup_deadline)
+                {
+                    self.cancel();
+                };
+            }
             return;
         };
         self.lease_failed = true;
@@ -491,7 +558,7 @@ impl Session {
             Some(previous.unwrap_or_else(|| Instant::now() + Duration::from_secs(1)));
         let ctx = self.ctx.clone();
         let _ = (|| -> Result<(), String> {
-            let _transaction = lock_transaction(&ctx, self.cleanup_deadline)?;
+            let _transaction = lock_transaction(&ctx, &self.usb.serial, self.cleanup_deadline)?;
             self.cancel();
             // Cancel is queued; wait for its receipt before staging the release.
             while self.current() {
@@ -545,7 +612,7 @@ impl Session {
         }
         cached_report(&self.transact(op::READ_CACHED_REPORT, &[slot])?)
     }
-    pub fn cancel(&mut self) {
+    fn cancel(&mut self) {
         if self.active && self.current() && self.send(op::CANCEL_TRANSACTION, 0, 0, &[]).is_ok() {
             // SetFeature only queues Cancel. Its receipt must precede cleanup traffic.
             let deadline = Instant::now() + Duration::from_secs(1);
@@ -663,8 +730,32 @@ mod tests {
         let ctx = Ctx::for_test();
         let _busy = ctx.dongle.rpc.lock().unwrap();
         let start = Instant::now();
-        assert!(lock_transaction(&ctx, Some(start + Duration::from_millis(20))).is_err());
+        assert!(
+            lock_transaction(&ctx, "test-board", Some(start + Duration::from_millis(20))).is_err()
+        );
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+    #[test]
+    fn named_control_lock_serializes_the_same_serial_in_both_cases() {
+        let serial = format!("rpc-test-{}", std::process::id());
+        let deadline = Instant::now() + ADMISSION_WAIT;
+        let owner = BusTransaction::acquire(&serial, deadline).unwrap();
+        thread::scope(|s| {
+            s.spawn(|| {
+                assert!(BusTransaction::acquire(
+                    &serial.to_uppercase(),
+                    Instant::now() + Duration::from_millis(25)
+                )
+                .is_err());
+                assert!(BusTransaction::acquire(&format!("{serial}-other"), deadline).is_ok());
+            })
+            .join()
+            .unwrap();
+        });
+        drop(owner);
+        thread::spawn(move || drop(BusTransaction::acquire(&serial, deadline).unwrap()))
+            .join()
+            .unwrap();
     }
     #[test]
     fn cache_envelope_keeps_report_age_and_revision_separate() {

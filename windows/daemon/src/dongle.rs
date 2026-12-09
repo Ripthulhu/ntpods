@@ -14,6 +14,7 @@ use std::{
 struct Request {
     session: u64,
     generation: u32,
+    pair_token: u64,
     opcode: u8,
     argument: u8,
 }
@@ -146,6 +147,7 @@ pub fn apply(ctx: &Ctx, command: &Command) -> bool {
         *queued = Some(Request {
             session: *session,
             generation: *generation,
+            pair_token: d.pair_token,
             opcode: *opcode,
             argument: *argument,
         });
@@ -236,10 +238,8 @@ pub fn start(ctx: Ctx) {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos() as u64;
-        let mut sequence = 0u32;
         let mut pair = PairIdentity::default();
-        let mut seed_sequence = true;
-        let mut pending: Option<protocol::Pending> = None;
+        let mut pending: Option<(protocol::Pending, _)> = None;
         let mut error = None;
         let mut state = DongleState::default();
         let mut last_discovery = Instant::now() - Duration::from_secs(2);
@@ -278,7 +278,6 @@ pub fn start(ctx: Ctx) {
                             known_path = Some(next.path.clone());
                             if device.as_ref().map(|d| &d.path) != Some(&next.path) {
                                 session = session.wrapping_add(1).max(1);
-                                seed_sequence = true;
                                 pending = None;
                                 error = None;
                                 device = Some(Arc::new(next));
@@ -311,12 +310,27 @@ pub fn start(ctx: Ctx) {
             }
             let request = ctx.dongle.queued.lock().unwrap().take();
             if let Some(usb) = device.as_ref() {
+                // Both host clients share the device's last receipt. Reserve the board
+                // before reading its sequence and keep it through the matching receipt.
+                let admitted = request.and_then(|request| {
+                    if request.session != session {
+                        error = Some("stale".into());
+                    } else if pending.is_some() || super::dongle_health::busy(&ctx) {
+                        error = Some("busy".into());
+                    } else {
+                        match super::dongle_rpc::lock_transaction(&ctx, &usb.serial, None) {
+                            Ok(lock) => return Some((request, lock)),
+                            Err(reason) => error = Some(if reason == super::dongle_rpc::CONTROL_BUSY {
+                                "busy".into()
+                            } else {
+                                "io".into()
+                            }),
+                        }
+                    }
+                    None
+                });
                 match usb.read() {
                     Ok(report) => {
-                        if seed_sequence {
-                            sequence = report.sequence;
-                            seed_sequence = false;
-                        }
                         state = report.state.clone();
                         state.session = session;
                         state.serial = Some(usb.serial.clone());
@@ -324,7 +338,7 @@ pub fn start(ctx: Ctx) {
                         last_observation = Instant::now();
                         state.pair_token = pair.observe(session, report.address);
                         state.paired_device_id = protocol::paired_device_id(report.address);
-                        if let Some(waiting) = pending.as_ref() {
+                        if let Some((waiting, _lock)) = pending.as_ref() {
                             if let Some(result) =
                                 waiting.poll(Some(&report), session, Instant::now())
                             {
@@ -332,13 +346,11 @@ pub fn start(ctx: Ctx) {
                                 pending = None;
                             }
                         }
-                        if let Some(request) = request {
-                            if request.session != session {
+                        if let Some((request, lock)) = admitted {
+                            if request.pair_token != state.pair_token {
                                 error = Some("stale".into());
-                            } else if pending.is_some() || super::dongle_health::busy(&ctx) {
-                                error = Some("busy".into());
                             } else {
-                                sequence = sequence.wrapping_add(1).max(1);
+                                let sequence = report.sequence.wrapping_add(1).max(1);
                                 match protocol::command(
                                     &report,
                                     request.generation,
@@ -350,12 +362,12 @@ pub fn start(ctx: Ctx) {
                                     Ok(bytes) => {
                                         let since = Instant::now();
                                         if usb.write(bytes).is_ok() {
-                                            pending = Some(protocol::Pending {
+                                            pending = Some((protocol::Pending {
                                                 sequence,
                                                 opcode: request.opcode,
                                                 session,
                                                 since,
-                                            });
+                                            }, lock));
                                             error = None;
                                         } else {
                                             error = Some("io".into());
@@ -400,6 +412,7 @@ pub fn start(ctx: Ctx) {
                 500
             }));
         }
+        drop(pending);
         if let Some(usb) = device {
             let _ = crate::dongle_rpc::Session::stop_finder_at_shutdown(
                 ctx.clone(),

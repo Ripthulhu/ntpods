@@ -758,17 +758,20 @@ impl Worker {
         Ok(())
     }
     fn probe_reconnect_policy(&mut self, rpc: &mut Session) {
-        if self.health.reconnect_automatically.is_some() || self.reconnect_policy_unsupported {
+        if self.reconnect_policy_unsupported {
             return;
         }
         match rpc.feature(&[feature::RECONNECT_POLICY]) {
             Ok(bytes) => {
-                self.health.reconnect_automatically =
-                    crate::dongle_features::reconnect_policy(&bytes).ok();
-                self.reconnect_policy_unsupported = self.health.reconnect_automatically.is_none();
+                if let Ok(automatic) = crate::dongle_features::reconnect_policy(&bytes) {
+                    self.health.reconnect_automatically = Some(automatic);
+                }
             }
             Err(error) => {
-                self.reconnect_policy_unsupported = error == crate::dongle_rpc::UNSUPPORTED_FEATURE;
+                if error == crate::dongle_rpc::UNSUPPORTED_FEATURE {
+                    self.reconnect_policy_unsupported = true;
+                    self.health.reconnect_automatically = None;
+                }
             }
         }
     }

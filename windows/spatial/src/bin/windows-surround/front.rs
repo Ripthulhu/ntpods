@@ -35,26 +35,31 @@ pub(super) fn listen(sink: &Device, seconds: u64, motion: &Motion) -> Result<()>
     let total = seconds as usize * RATE as usize;
     let mut energy = [[0.0f64; 2]; 3];
     let mut counts = [0usize; 3];
-    play_blocks(sink, total, |block, remaining| {
-        cue.fill(&mut input, total);
-        let orientation = motion.orientation();
-        let yaw = orientation.yaw_degrees();
-        let bin = if yaw < -15.0 {
-            0
-        } else if yaw > 15.0 {
-            2
-        } else {
-            1
-        };
-        surround.render(&input, orientation, block)?;
-        for pair in &block[..remaining.min(BLOCK)] {
-            for (ch, sample) in pair.iter().enumerate() {
-                energy[bin][ch] += f64::from(*sample).powi(2);
+    play_blocks(
+        sink,
+        total,
+        || false,
+        |block, remaining| {
+            cue.fill(&mut input, total);
+            let orientation = motion.orientation();
+            let yaw = orientation.yaw_degrees();
+            let bin = if yaw < -15.0 {
+                0
+            } else if yaw > 15.0 {
+                2
+            } else {
+                1
+            };
+            surround.render(&input, orientation, block)?;
+            for pair in &block[..remaining.min(BLOCK)] {
+                for (ch, sample) in pair.iter().enumerate() {
+                    energy[bin][ch] += f64::from(*sample).powi(2);
+                }
+                counts[bin] += 1;
             }
-            counts[bin] += 1;
-        }
-        Ok(())
-    })?;
+            Ok(())
+        },
+    )?;
     for ((name, samples), [left, right]) in ["left", "center", "right"]
         .into_iter()
         .zip(counts)
@@ -73,8 +78,12 @@ pub(super) fn listen(sink: &Device, seconds: u64, motion: &Motion) -> Result<()>
 pub(super) fn play_blocks(
     sink: &Device,
     total: usize,
+    cancelled: impl Fn() -> bool,
     mut fill: impl FnMut(&mut [[f32; 2]; BLOCK], usize) -> Result<()>,
 ) -> Result<()> {
+    if cancelled() {
+        return Ok(());
+    }
     let output = stereo_output(sink)?;
     let render = output.get_audiorenderclient()?;
     let event = output.set_get_eventhandle()?;
@@ -85,8 +94,12 @@ pub(super) fn play_blocks(
     let mut written = 0;
     render.write_to_device(&bytes, None)?;
     output.start_stream()?;
-    while written < total {
-        event.wait_for_event(250)?;
+    while written < total && !cancelled() {
+        let ready = event.wait_for_event(250);
+        if cancelled() {
+            break;
+        }
+        ready?;
         let frames = (output.get_available_space_in_frames()? as usize).min(total - written);
         if frames == 0 {
             continue;
@@ -105,9 +118,11 @@ pub(super) fn play_blocks(
         }
         render.write_to_device(packet, None)?;
     }
-    std::thread::sleep(std::time::Duration::from_secs_f64(
-        size as f64 / f64::from(RATE),
-    ));
+    if !cancelled() {
+        std::thread::sleep(std::time::Duration::from_secs_f64(
+            size as f64 / f64::from(RATE),
+        ));
+    }
     output.stop_stream()?;
     Ok(())
 }

@@ -4,12 +4,17 @@ use hidapi::{HidApi, HidDevice};
 use std::{
     cell::Cell,
     fmt,
+    os::windows::io::{FromRawHandle, OwnedHandle},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+    System::Threading::CreateEventW,
 };
 
 #[path = "mounts.rs"]
@@ -63,6 +68,37 @@ struct Lease {
     release_on_drop: bool,
 }
 
+struct MotionOwner {
+    serial: String,
+    _handle: OwnedHandle,
+}
+
+impl MotionOwner {
+    fn claim(serial: &str) -> Result<Self> {
+        let name: Vec<_> = format!(
+            r"Global\NTPods.DongleMotion.{}",
+            serial.to_ascii_uppercase()
+        )
+        .encode_utf16()
+        .chain([0])
+        .collect();
+        // The named object's lifetime is the lock. Its handle can move to the HID reader thread.
+        let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let already_owned = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        if already_owned {
+            return Err("A motion reader already holds this dongle".into());
+        }
+        Ok(Self {
+            serial: serial.to_owned(),
+            _handle: handle,
+        })
+    }
+}
+
 fn open_collection(serial: &str, usage: u16) -> Result<HidDevice> {
     let api = HidApi::new()?;
     let mut found = api.device_list().filter(|d| {
@@ -70,7 +106,8 @@ fn open_collection(serial: &str, usage: u16) -> Result<HidDevice> {
             && d.product_id() == 0x4015
             && d.usage_page() == 0xff31
             && d.usage() == usage
-            && d.serial_number() == Some(serial)
+            && d.serial_number()
+                .is_some_and(|s| s.eq_ignore_ascii_case(serial))
     });
     let info = found
         .next()
@@ -82,15 +119,15 @@ fn open_collection(serial: &str, usage: u16) -> Result<HidDevice> {
 }
 
 impl Lease {
-    fn open(serial: &str) -> Result<Self> {
-        let shared = open_collection(serial, 1).and_then(|device| {
+    fn open(owner: &MotionOwner) -> Result<Self> {
+        let shared = open_collection(&owner.serial, 1).and_then(|device| {
             let rate = requested_rate(&device, 5)?;
             Ok((device, 5, rate))
         });
         let (device, rate_report, rate) = match shared {
             Ok(shared) => shared,
             Err(_) => {
-                let device = open_collection(serial, 3)?;
+                let device = open_collection(&owner.serial, 3)?;
                 let rate = requested_rate(&device, 2)?;
                 (device, 2, rate)
             }
@@ -330,12 +367,12 @@ pub(super) struct Motion {
 
 impl Motion {
     pub(super) fn open(serial: &str, managed: bool) -> Result<Self> {
+        let owner = MotionOwner::claim(serial)?;
         let mut initial = if managed {
             None
         } else {
-            Some(Lease::open(serial)?)
+            Some(Lease::open(&owner)?)
         };
-        let serial = serial.to_owned();
         let shared = Arc::new(Shared {
             managed,
             ..Shared::default()
@@ -347,13 +384,15 @@ impl Motion {
                 retry_reader(&state, || {
                     let mut lease = match initial.take() {
                         Some(lease) => lease,
-                        None => Lease::open(&serial)?,
+                        None => Lease::open(&owner)?,
                     };
-                    let result = lease.read_motion(&serial, &state);
+                    let result = lease.read_motion(&owner.serial, &state);
                     // After an I/O error the owner is uncertain. Let the old lease expire.
                     lease.release_on_drop = result.is_ok();
                     result
                 });
+                drop(initial); // A stop before the first read still releases the device under the lock.
+                drop(owner);
             })?;
         Ok(Self {
             last_read: Cell::new(None),
@@ -498,6 +537,44 @@ fn retry_reader(state: &Shared, mut read: impl FnMut() -> Result<()>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn motion_owner_excludes_other_processes_until_reader_shutdown() {
+        const CHILD_SERIAL: &str = "NTPODS_TEST_BUSY_MOTION_SERIAL";
+        if let Ok(serial) = std::env::var(CHILD_SERIAL) {
+            let busy = MotionOwner::claim(&serial.to_lowercase()).err().unwrap();
+            assert_eq!(
+                busy.to_string(),
+                "A motion reader already holds this dongle"
+            );
+            let _other = MotionOwner::claim(&format!("{serial}B")).unwrap();
+            return;
+        }
+        let serial = format!("TEST{:X}", std::process::id());
+        let owner = MotionOwner::claim(&serial).unwrap();
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            stopped.recv().unwrap();
+            drop(owner);
+        });
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "motion::tests::motion_owner_excludes_other_processes_until_reader_shutdown",
+            ])
+            .env(CHILD_SERIAL, &serial)
+            .output()
+            .unwrap();
+        stop.send(()).unwrap();
+        worker.join().unwrap();
+        assert!(
+            child.status.success(),
+            "{}",
+            String::from_utf8_lossy(&child.stdout)
+        );
+        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+        let _next = MotionOwner::claim(&serial).unwrap();
+    }
 
     fn report(turn: f32, tick: u32) -> [u8; 51] {
         let mut report = [0; 51];
