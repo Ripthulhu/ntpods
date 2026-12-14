@@ -11,6 +11,8 @@ $runDirectory = Join-Path $tempRoot ('ntpods-ipc-tests-' + [Guid]::NewGuid().ToS
 try {
     $rustEvents = Join-Path $runDirectory 'rust-events.ndjson'
     $csharpEvents = Join-Path $runDirectory 'csharp-events.ndjson'
+    & $cargo test --quiet --locked --manifest-path $manifest --lib
+    if ($LASTEXITCODE -ne 0) { throw 'Rust IPC schema checks failed.' }
     & $cargo run --quiet --locked --manifest-path $manifest --example mic_wire_fixtures -- emit $rustEvents
     if ($LASTEXITCODE -ne 0) { throw 'Rust fixture generation failed.' }
     & $dotnet run --project $project --configuration Release -- $rustEvents $csharpEvents

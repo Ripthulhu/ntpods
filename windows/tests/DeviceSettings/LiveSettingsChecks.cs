@@ -22,6 +22,9 @@ internal static class LiveSettingsChecks
         check(LiveDeviceChoices.NoiseCycle(0) is null && LiveDeviceChoices.NoiseCycle(1) is null &&
             LiveDeviceChoices.NoiseCycle(3) == 3 && LiveDeviceChoices.NoiseCycle(6) == 6 && LiveDeviceChoices.NoiseCycle(0x13) is null,
             "Noise cycling requires at least two supported modes, never a partial mask.");
+        check(!LiveDeviceChoices.CanToggleNoiseMode(6, 1) && !LiveDeviceChoices.CanToggleNoiseMode(6, 2) &&
+            LiveDeviceChoices.CanToggleNoiseMode(6, 3) && LiveDeviceChoices.CanToggleNoiseMode(14, 2),
+            "The last two selected modes stay checked until another listening mode is added.");
         live.Update("pair/session1", true, old, null);
         check(live.Take() is null, "Hydration must never produce a write.");
         live.Edit(first);
@@ -56,6 +59,27 @@ internal static class LiveSettingsChecks
         check(live.Take() is null, "An external report during coalescing must invalidate the staged candidate.");
         live.Cancel(); check(live.Take() is null && !live.Busy, "Unloading cancels all local work.");
 
+        var firstRow = new LiveSettingEdit<LiveControlValue>();
+        var nextRow = new LiveSettingEdit<LiveControlValue>();
+        var rows = new[] { firstRow, nextRow };
+        var board = new Snapshot { Connected = true, Dongle = new() { Present = true } };
+        foreach (var row in rows) row.Update("board", true, old, null);
+        firstRow.Edit(first);
+        nextRow.Edit(first);
+        check(LiveSettingScope.CanSubmit(board, rows, false) && firstRow.Take() == first &&
+            !LiveSettingScope.CanSubmit(board, rows, false),
+            "Only one row can be submitted before the first daemon acknowledgement.");
+        nextRow.Edit(final);
+        firstRow.Update("board", true, first, null);
+        board.Dongle.Health.DeviceSettingsPending = true;
+        check(!LiveSettingScope.CanSubmit(board, rows, false), "A radio echo alone does not release the command queue.");
+        board.Dongle.Health.DeviceSettingsPending = false;
+        check(!LiveSettingScope.CanSubmit(board, rows, true), "A local playback request also owns the queue.");
+        board.Dongle.Health.HearingAidPending = true;
+        check(!LiveSettingScope.CanSubmit(board, rows, false), "Other health commands share the same queue.");
+        board.Dongle.Health.HearingAidPending = false;
+        check(LiveSettingScope.CanSubmit(board, rows, false) && nextRow.Take() == final,
+            "The newest unsent value follows completion without a second gesture.");
         var slow = new LiveSettingEdit<LiveControlValue>();
         var recent = new LiveSettingEdit<LiveControlValue>();
         slow.Update("pair", true, old, null, "Repeated error");

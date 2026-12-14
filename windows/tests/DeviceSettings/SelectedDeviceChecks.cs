@@ -1,4 +1,5 @@
 using NTPods.WinUI.Controls;
+using NTPods.WinUI.Tray;
 using NTPods.WinUI.Ipc;
 using NTPods.WinUI.Services;
 
@@ -34,7 +35,29 @@ internal static class SelectedDeviceChecks
             "Projection preserves original observation ages rather than refreshing cached readings.");
         check(selected.BatteryFreshness?.Case.Present == false && selected.BatteryFreshness.Left.Present == true,
             "Explicit component availability survives the shared hero projection.");
+        dongle.Health.DeviceControls[0x0D] = 2;
+        var tray = new TrayPresentation(native, now);
+        check(tray.Tooltip().StartsWith("Status_Connected · Battery_Charging\n") && tray.Controls.Anc == 2 && tray.Tooltip().Length <= 127 &&
+            !tray.Tooltip().Contains("Native pair") && tray.Badge == 100 && tray.Device.DeviceId == selected.DeviceId,
+            "The tooltip, badge and battery popup use the selected dongle, even when native Bluetooth is disconnected.");
+        check(tray.Device.PreferenceDeviceId == "AABBCCDDEEFF" && tray.Device.PreferenceDeviceId != tray.Device.DeviceId,
+            "The popup and cache honor the pair's settings without sharing artwork between boards.");
+        check(tray.AncCommand(3) is DongleHealthCmd { Session: 8, Generation: 3, Command: SetAncCmd { Mode: 3 } },
+            "Tray noise controls target the current dongle session.");
+        dongle.ControlsReady = false;
+        var waiting = new TrayPresentation(native, now);
+        check(waiting.Tooltip().StartsWith("Status_Connected · Battery_Charging\n") && waiting.NoiseMode is null &&
+            waiting.AncCommand(3) is null, "Pending controls cannot hide live audio or advertise stale modes.");
+        dongle.ControlsReady = true;
         dongle.Generation++; dongle.Session++;
+        check(tray.AncCommand(3) is null, "A menu from the old control generation cannot change the new one.");
+        var shortTip = new TrayPresentation(new Snapshot { Connected = true, AudioOutputReady = true, Anc = 2 }, now);
+        check(shortTip.Tooltip().EndsWith("Anc_NoiseCancellation"), "A live control mode is appended when it fits.");
+        var lost = new TrayPresentation(new Snapshot(), now);
+        var boardOnly = new TrayPresentation(new Snapshot { Dongle = new() { Present = true } }, now);
+        check(boardOnly.Tooltip() == "Status_Disconnected\nDongle_Title", "A board with no known model uses the localized dongle name.");
+        check(lost.Tooltip() == "Status_Disconnected" && lost.Badge is null && lost.AncCommand(3) is null,
+            "A lost daemon session clears the tray status, badge and actions.");
         check(SelectedDevicePresentation.Project(native, now).DeviceId == selected.DeviceId,
             "Control reconnects retain artwork for the same selected board and AirPods pair.");
         dongle.Serial = "BOARD-B";

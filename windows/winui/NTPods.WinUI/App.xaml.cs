@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using NTPods.WinUI.Ipc;
+using NTPods.WinUI.Controls;
 using NTPods.WinUI.Popup;
 using NTPods.WinUI.Services;
 using NTPods.WinUI.Tray;
@@ -28,7 +29,8 @@ public partial class App : Application
     private readonly MicrophoneNotifications _micNotifications = new();
     internal GlobalHotkey? MicHotkey { get; private set; }
     internal int MicHotkeyError { get; private set; }
-    private Snapshot? _latestSnapshot;
+    private TrayPresentation? _latestTray;
+    private Snapshot? _latestSnapshot => _latestTray?.Device;
     // Retain artwork identity for messages that arrive without a snapshot.
     private string _lastModel = "";
     private bool _quitting;
@@ -87,10 +89,10 @@ public partial class App : Application
                     preferences.Boolean("connection_popup_enabled") is not { } enabled) return;
                 if (AppSettings.ConnectionPopupEnabled(deviceId) != enabled)
                     AppSettings.SetConnectionPopupEnabled(deviceId, enabled);
-                if (_latestSnapshot is { } snapshot)
+                if (_latestTray is { } tray)
                 {
-                    _tray?.UpdateSnapshot(snapshot);
-                    _island?.UpdateSnapshot(snapshot);
+                    _tray?.UpdateSnapshot(tray);
+                    _island?.UpdateSnapshot(tray.Device);
                 }
             });
         };
@@ -101,7 +103,7 @@ public partial class App : Application
             _window.DispatcherQueue.TryEnqueue(() =>
             {
                 if (epoch == Daemon.SessionEpoch && Daemon.IsReady &&
-                    AppSettings.ConnectionPopupEnabled(_latestSnapshot?.DeviceId ?? "")) ShowIslandMessage(title, body);
+                    AppSettings.ConnectionPopupEnabled(_latestSnapshot?.PreferenceDeviceId ?? "")) ShowIslandMessage(title, body);
             });
         };
         Daemon.PairedLidReceived += lid =>
@@ -120,43 +122,37 @@ public partial class App : Application
             });
         };
 
-        // Daemon callbacks arrive on a background thread; tray updates require the UI thread.
-        Daemon.SnapshotReceived += s =>
-        {
-            ulong epoch = Daemon.SessionEpoch;
-            _window.DispatcherQueue.TryEnqueue(() =>
-            {
-                if (epoch == Daemon.SessionEpoch && Daemon.IsReady) _tray?.UpdateSnapshot(s);
-            });
-        };
         Daemon.ConnectionChanged += connected =>
         {
             ulong epoch = Daemon.SessionEpoch;
             if (!connected) _window.DispatcherQueue.TryEnqueue(() =>
             {
                 if (epoch != Daemon.SessionEpoch) return;
-                _latestSnapshot = null;
+                _latestTray = null;
                 _islandTakeover.SessionLost();
                 _islandTimer?.Stop();
                 _micNotifications.Reset();
-                _tray?.UpdateSnapshot(new Snapshot());
+                _tray?.UpdateSnapshot(new TrayPresentation(new Snapshot(), 0));
                 _island?.DismissConnection();
             });
         };
 
         // Track AirPods connection transitions so reopening the daemon pipe does
         // not repeat the connection popup.
-        Daemon.SnapshotReceived += s =>
+        Daemon.SnapshotReceived += source =>
         {
             ulong epoch = Daemon.SessionEpoch;
             bool sessionReady = Daemon.IsReady;
             _window.DispatcherQueue.TryEnqueue(() =>
             {
                 if (!sessionReady || !Daemon.IsReady || epoch != Daemon.SessionEpoch) return;
+                var tray = new TrayPresentation(source, (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                var s = tray.Device;
                 bool changedDevice = _latestSnapshot is { DeviceId: { Length: > 0 } previousId } &&
                     !string.Equals(previousId, s.DeviceId, StringComparison.OrdinalIgnoreCase);
                 if (changedDevice) _island?.DismissConnection();
-                _latestSnapshot = s;
+                _latestTray = tray;
+                _tray?.UpdateSnapshot(tray);
                 _islandTakeover.ObserveSnapshot(s, _islandClock.ElapsedMilliseconds);
                 if (!string.IsNullOrEmpty(s.Model))
                 {
@@ -164,9 +160,9 @@ public partial class App : Application
                     AppSettings.SetLastModel(s.Model, s.DeviceId); // survive restarts for this device's connect island
                 }
                 bool connectionMessage = _islandPresence.Update(s, sessionReady, _islandTakeover.MayShow(s));
-                string? micMessage = _micNotifications.Update(s, sessionReady);
+                string? micMessage = _micNotifications.Update(tray.Controls, sessionReady);
                 if (micMessage is not null) ShowIslandMessage(s.DevName, Localize.Get(micMessage));
-                else if (connectionMessage && _islandTakeover.MayShow(s) && AppSettings.ConnectionPopupEnabled(s.DeviceId)) ShowIsland(s);
+                else if (connectionMessage && _islandTakeover.MayShow(s) && AppSettings.ConnectionPopupEnabled(s.PreferenceDeviceId)) ShowIsland(s);
                 else _island?.UpdateSnapshot(s);
                 RefreshIslandAction();
             });
@@ -250,13 +246,16 @@ public partial class App : Application
 
     private void ConnectFromIsland()
     {
-        if (_latestSnapshot is not { } snapshot || !Daemon.IsReady ||
-            !_islandTakeover.BeginConnect(snapshot, _islandClock.ElapsedMilliseconds))
+        if (_latestTray is not { } tray || !Daemon.IsReady ||
+            !_islandTakeover.BeginConnect(tray.Device, _islandClock.ElapsedMilliseconds))
         {
             RefreshIslandAction();
             return;
         }
-        if (!Daemon.Send(new ConnectCmd { DeviceId = snapshot.DeviceId })) _islandTakeover.ConnectSendFailed();
+        object? command = DongleHealthPresentation.UsesDongle(tray.Source)
+            ? SelectedDevicePresentation.ConnectCommand(tray.Source)
+            : new ConnectCmd { DeviceId = tray.Device.DeviceId };
+        if (command is null || !Daemon.Send(command)) _islandTakeover.ConnectSendFailed();
         RefreshIslandAction();
     }
 

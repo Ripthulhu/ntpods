@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Runtime.InteropServices;
 
 namespace NTPods.WinUI.Ipc;
 
@@ -256,6 +257,34 @@ public sealed class DongleAudioState
         GameModeState is "off" or "pending" or "unconfirmed" or "confirmed" or "failed" or "unsupported" or "restoring";
 }
 
+public sealed class DongleMotionStatus
+{
+    [JsonPropertyName("primary")] public required byte Primary { get; init; }
+    [JsonPropertyName("applied_hz")] public required byte AppliedHz { get; init; }
+    [JsonPropertyName("advertised")] public byte? Advertised { get; init; }
+    [JsonPropertyName("generation")] public required uint Generation { get; init; }
+    [JsonPropertyName("envelopes")] public required uint Envelopes { get; init; }
+    [JsonPropertyName("accepted")] public required uint Accepted { get; init; }
+    [JsonPropertyName("published")] public required uint Published { get; init; }
+    [JsonPropertyName("withheld")] public required uint Withheld { get; init; }
+    [JsonPropertyName("control_session")] public required uint ControlSession { get; init; }
+}
+
+public sealed class DongleReportRow
+{
+    [JsonPropertyName("event")] public required uint Event { get; init; }
+    [JsonPropertyName("fields")] public required Dictionary<string, long> Fields { get; init; }
+}
+
+public sealed class DongleReport
+{
+    [JsonPropertyName("rows")] public required DongleReportRow[] Rows { get; init; }
+    [JsonPropertyName("skipped")] public required uint Skipped { get; init; }
+    [JsonPropertyName("completion_unconfirmed")] public bool CompletionUnconfirmed { get; init; }
+    internal bool Valid(int limit) => Rows is not null && Skipped <= limit && Rows.Length + Skipped <= limit &&
+        Rows.All(row => row is { Fields.Count: > 0 and <= 48 } && row.Fields.Keys.All(k => k.Length is > 0 and <= 64));
+}
+
 public sealed class DonglePerformanceState
 {
     [JsonPropertyName("input")] public byte Input { get; init; }
@@ -298,10 +327,12 @@ public sealed class DongleHealthState
     [JsonPropertyName("allow_off_requested")] public bool? AllowOffRequested { get; set; }
     [JsonPropertyName("adaptive_strength_requested")] public uint? AdaptiveStrengthRequested { get; set; }
     [JsonPropertyName("anc_unconfirmed")] public bool AncUnconfirmed { get; set; }
+    [JsonPropertyName("firmware_auto_pause")] public bool FirmwareAutoPause { get; set; }
     [JsonPropertyName("reconnect_automatically")] public bool? ReconnectAutomatically { get; set; }
     [JsonPropertyName("reconnect_policy_error")] public bool ReconnectPolicyError { get; set; }
     [JsonPropertyName("audio")] public DongleAudioState? Audio { get; set; }
     [JsonPropertyName("performance")] public DonglePerformanceState? Performance { get; set; }
+    [JsonPropertyName("motion_status")] public DongleMotionStatus? MotionStatus { get; set; }
     [JsonPropertyName("nearby_finder")] public NearbyFinderState NearbyFinder { get; set; } = new();
     [JsonPropertyName("hearing_aid_enabled")] public bool? HearingAidEnabled { get; set; }
     [JsonPropertyName("hearing_aid_revision")] public ulong HearingAidRevision { get; set; }
@@ -326,7 +357,8 @@ public sealed class DongleHealthState
         NearbyFinder.Rssi is null or (>= -126 and <= 20) &&
         NearbyFinder.Trend is "unknown" or "stronger" or "steady" or "weaker" &&
         (!NearbyFinder.Active || NearbyFinder.AvailableIdentity) &&
-        Audio is not { IsValid: false } && Performance is not { IsValid: false } && Transparency is not { IsValid: false } &&
+        Audio is not { IsValid: false } && Performance is not { IsValid: false } && MotionStatus is not { Primary: > 2 } &&
+        Transparency is not { IsValid: false } &&
         HearingAidSettings is not { IsValid: false } && HardwareDiagnostics is not { IsValid: false } &&
         HearingMetadata is not { IsValid: false } && HeadphoneAccommodations is not { IsValid: false } && HardwareCheck is not { IsValid: false };
 }
@@ -394,8 +426,12 @@ public sealed class DongleState
 
 public sealed class Snapshot
 {
+    [JsonIgnore] internal bool VolumeOnly { get; set; }
     [JsonPropertyName("dongle")] public DongleState Dongle { get; set; } = new();
     [JsonPropertyName("device_id")] public string DeviceId { get; set; } = "";
+    // Artwork is scoped to the board and pair. Local preferences follow the paired AirPods.
+    [JsonIgnore] public string PreferenceDeviceId => Dongle is { Selected: true, Ambiguous: false, PairedDeviceId: { } peer }
+        && (!Connected || DeviceId.StartsWith("dongle:", StringComparison.Ordinal)) ? peer : DeviceId;
     [JsonPropertyName("connected")] public bool Connected { get; set; }
 
     /// The daemon detected a stale AAP session; Connected alone does not imply usable controls.
@@ -690,6 +726,12 @@ public sealed class GetDonglePerformanceCmd
     [JsonPropertyName("cmd")] public string Cmd => "get_dongle_performance";
 }
 
+public sealed class ReadDongleReportCmd
+{
+    [JsonPropertyName("cmd")] public string Cmd => "read_dongle_report";
+    [JsonPropertyName("request_id")] public required ulong RequestId { get; init; }
+}
+
 public sealed class SetPlaybackLinkCmd
 {
     [JsonPropertyName("cmd")] public string Cmd => "set_playback_link";
@@ -746,47 +788,9 @@ public sealed class RefreshDeviceSettingsCmd
     [JsonPropertyName("cmd")] public string Cmd => "refresh_device_settings";
 }
 
-public sealed class CompanionLinkCmd
-{
-    [JsonPropertyName("cmd")] public string Cmd => "companion_link";
-    [JsonPropertyName("peer_address")] public required string PeerAddress { get; init; }
-    [JsonPropertyName("secret_hex")] public required string SecretHex { get; init; }
-    [JsonPropertyName("device_id")] public required string DeviceId { get; init; }
-    [JsonPropertyName("request_id")] public ulong RequestId { get; init; }
-}
-
 public sealed class CompanionStatusCmd
 {
     [JsonPropertyName("cmd")] public string Cmd => "companion_status";
-}
-
-public sealed class CompanionBeginPairingCmd
-{
-    [JsonPropertyName("cmd")] public string Cmd => "companion_begin_pairing";
-    [JsonPropertyName("peer_address")] public required string PeerAddress { get; init; }
-    [JsonPropertyName("device_id")] public required string DeviceId { get; init; }
-    [JsonPropertyName("code")] public required string Code { get; init; }
-    [JsonPropertyName("request_id")] public ulong RequestId { get; init; }
-}
-
-public sealed class CompanionCancelPairingCmd
-{
-    [JsonPropertyName("cmd")] public string Cmd => "companion_cancel_pairing";
-    [JsonPropertyName("request_id")] public ulong RequestId { get; init; }
-}
-
-public sealed class CompanionSwitchCmd
-{
-    [JsonPropertyName("cmd")] public string Cmd => "companion_switch";
-    [JsonPropertyName("target")] public required string Target { get; init; }
-    [JsonPropertyName("device_id")] public required string DeviceId { get; init; }
-    [JsonPropertyName("request_id")] public ulong RequestId { get; init; }
-}
-
-public sealed class CompanionForgetCmd
-{
-    [JsonPropertyName("cmd")] public string Cmd => "companion_forget";
-    [JsonPropertyName("request_id")] public ulong RequestId { get; init; }
 }
 
 public sealed class CompanionSetPreferenceCmd
@@ -795,14 +799,6 @@ public sealed class CompanionSetPreferenceCmd
     [JsonPropertyName("key")] public required string Key { get; init; }
     [JsonPropertyName("value")] public required JsonElement Value { get; init; }
     [JsonPropertyName("device_id")] public string? DeviceId { get; init; }
-    [JsonPropertyName("request_id")] public ulong RequestId { get; init; }
-}
-
-public sealed class CompanionCallConsentCmd
-{
-    [JsonPropertyName("cmd")] public string Cmd => "companion_call_consent";
-    [JsonPropertyName("enabled")] public bool Enabled { get; init; }
-    [JsonPropertyName("device_id")] public required string DeviceId { get; init; }
     [JsonPropertyName("request_id")] public ulong RequestId { get; init; }
 }
 
@@ -886,36 +882,6 @@ public sealed class CompanionPreferences
     public bool? Boolean(string key) => Find(key) is { ValueKind: JsonValueKind.True or JsonValueKind.False } value ? value.GetBoolean() : null;
     [JsonIgnore] public bool LocalCallTakeoverEnabled => LocalCallConsent && Boolean("call_takeover_enabled") == true;
     [JsonIgnore] public ConversationPolicy? Conversation => Find("conversation_policy") is { } value ? value.Deserialize<ConversationPolicy>(Wire.Json) : null;
-}
-
-public sealed class CompanionStatus
-{
-    [JsonPropertyName("linked")] public bool Linked { get; init; }
-    [JsonPropertyName("connected")] public bool Connected { get; init; }
-    [JsonPropertyName("device_id")] public string? DeviceId { get; init; }
-    [JsonPropertyName("peer_address")] public string? PeerAddress { get; init; }
-    [JsonPropertyName("held_away")] public bool HeldAway { get; init; }
-    [JsonPropertyName("phase")] public string Phase { get; init; } = "idle";
-    [JsonPropertyName("error")] public string? Error { get; init; }
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull), JsonPropertyName("pairing")] public CompanionPairingStatus? Pairing { get; init; }
-}
-
-[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-public sealed class CompanionPairingStatus
-{
-    [JsonRequired, JsonPropertyName("request_id")] public ulong RequestId { get; init; }
-    [JsonRequired, JsonPropertyName("device_id")] public string DeviceId { get; init; } = "";
-    [JsonRequired, JsonPropertyName("peer_address")] public string PeerAddress { get; init; } = "";
-    [JsonRequired, JsonPropertyName("phase")] public string Phase { get; init; } = "";
-    [JsonRequired, JsonPropertyName("remaining_ms")] public uint RemainingMs { get; init; }
-    [JsonIgnore] public bool IsValid => RequestId != 0 && DeviceId is { Length: 12 } && DeviceId.All(Uri.IsHexDigit) &&
-        DeviceId.Any(c => c != '0') && !DeviceId.All(c => c is 'f' or 'F') &&
-        !DeviceId.Equals("020000000000", StringComparison.OrdinalIgnoreCase) && PeerAddress is { Length: 17 } &&
-        PeerAddress.Where((_, i) => i % 3 == 2).All(c => c == ':') &&
-        PeerAddress.Replace(":", "").All(Uri.IsHexDigit) && PeerAddress.Any(c => c is not ('0' or ':')) &&
-        !PeerAddress.All(c => c is 'f' or 'F' or ':') && PeerAddress != "02:00:00:00:00:00" &&
-        !DeviceId.Equals(PeerAddress.Replace(":", ""), StringComparison.OrdinalIgnoreCase) && RemainingMs <= 120_000 &&
-        Phase is "waiting" or "authenticating" or "completed" or "failed" or "expired" or "cancelled";
 }
 
 public sealed class SetConversationVolumeCmd
@@ -1124,7 +1090,6 @@ public sealed class MotionReport
 
 public abstract record DaemonEvent
 {
-    public sealed record Companion(CompanionStatus Status) : DaemonEvent;
     public sealed record Preferences(CompanionPreferences Value) : DaemonEvent;
     /// Full state, pushed on connect and whenever it changes.
     public sealed record State(Snapshot Snapshot) : DaemonEvent;
@@ -1137,11 +1102,54 @@ public abstract record DaemonEvent
     public sealed record PairingNearby(ushort Model, bool LidOpen) : DaemonEvent;
     public sealed record PairedLid(string DeviceId, bool LidOpen, ulong Sequence) : DaemonEvent;
     public sealed record CommandResult(string Command, ulong RequestId, bool Ok, string Message) : DaemonEvent;
+    public sealed record ReceiverReport(ulong RequestId, ulong Session, uint Generation, DongleReport Report) : DaemonEvent;
     public sealed record HearingTestModeProbe(ulong RequestId, string DeviceId, bool EnableCheck, HearingTestModeProbeResult Result) : DaemonEvent;
     public sealed record HeadTracking(ulong TimestampMs, short Horizontal, short Vertical, MotionReport? Motion = null) : DaemonEvent
     {
         public void Deconstruct(out ulong timestampMs, out short horizontal, out short vertical) =>
             (timestampMs, horizontal, vertical) = (TimestampMs, Horizontal, Vertical);
+    }
+}
+
+// Per pipe session. Compare the complete state on the reader thread, excluding
+// only the validated volume object. Any other change requires normal dispatch.
+internal sealed class SnapshotChanges
+{
+    private byte[] _previous = [];
+    private int _prefix;
+    private (byte, bool) _volume;
+
+    internal bool VolumeOnly(JsonElement root, Snapshot snapshot)
+    {
+        var dongle = snapshot.Dongle;
+        if (snapshot.Connected || !dongle.HasOutputVolume || dongle.OutputVolume is not { } volume)
+        {
+            _prefix = 0;
+            return false;
+        }
+        var state = JsonMarshal.GetRawUtf8Value(root);
+        var value = JsonMarshal.GetRawUtf8Value(root.GetProperty("dongle").GetProperty("output_volume"));
+        if (!state.Overlaps(value, out int offset))
+        {
+            _prefix = 0;
+            return false;
+        }
+        var before = state[..offset];
+        var after = state[(offset + value.Length)..];
+        var level = (volume.Percent, volume.Muted);
+        bool same = _prefix == offset && before.SequenceEqual(_previous.AsSpan(0, _prefix))
+            && after.SequenceEqual(_previous.AsSpan(_prefix));
+        if (!same)
+        {
+            int length = before.Length + after.Length;
+            if (_previous.Length != length) _previous = new byte[length];
+            before.CopyTo(_previous);
+            after.CopyTo(_previous.AsSpan(offset));
+            _prefix = offset;
+        }
+        bool changed = level != _volume;
+        _volume = level;
+        return same && changed;
     }
 }
 
@@ -1157,7 +1165,9 @@ public static class Wire
         => JsonSerializer.Serialize(command, command.GetType(), Json) + "\n";
 
     /// Parse one NDJSON line into a DaemonEvent, or null if unrecognized.
-    public static DaemonEvent? ParseEvent(string line)
+    public static DaemonEvent? ParseEvent(string line) => ParseEvent(line, null);
+
+    internal static DaemonEvent? ParseEvent(string line, SnapshotChanges? changes)
     {
         line = line.Trim();
         if (line.Length == 0) return null;
@@ -1177,11 +1187,6 @@ public static class Wire
                     if (!root.TryGetProperty("preferences", out var preferences) || preferences.ValueKind != JsonValueKind.Object ||
                         preferences.Deserialize<CompanionPreferences>(Json) is not { IsValid: true } preferenceState) return null;
                     return new DaemonEvent.Preferences(preferenceState);
-                case "companion_status":
-                    if (!root.TryGetProperty("status", out var companion) || companion.ValueKind != JsonValueKind.Object ||
-                        companion.Deserialize<CompanionStatus>(Json) is not { } companionStatus ||
-                        companionStatus.Pairing is { IsValid: false }) return null;
-                    return new DaemonEvent.Companion(companionStatus);
                 case "state":
                     // Serde flattens Snapshot beside the event tag; deserialize the whole object.
                     var snap = root.Deserialize<Snapshot>(Json) ?? new Snapshot();
@@ -1202,6 +1207,7 @@ public static class Wire
                         snap.HardwareDiagnostics is { IsValid: false } || snap.HearingMetadata is { IsValid: false } ||
                         snap.HardwareCheck is { IsValid: false } ||
                         snap.Eq is { IsValid: false } || snap.EqPending is { IsValid: false }) return null;
+                    snap.VolumeOnly = changes?.VolumeOnly(root, snap) == true;
                     return new DaemonEvent.State(snap);
 
                 case "overlay":
@@ -1237,6 +1243,16 @@ public static class Wire
                         probeResult.Deserialize<HearingTestModeProbeResult>(Json) is not { IsValid: true } parsedProbe) return null;
                     return new DaemonEvent.HearingTestModeProbe(probeId, probeDevice, enableCheck.GetBoolean(), parsedProbe);
 
+                case "dongle_report":
+                    if (!root.TryGetProperty("request_id", out var reportId) || reportId.ValueKind != JsonValueKind.Number ||
+                        !reportId.TryGetUInt64(out var rid) || rid == 0 ||
+                        !root.TryGetProperty("session", out var target) || target.ValueKind != JsonValueKind.Number ||
+                        !target.TryGetUInt64(out var reportSession) || reportSession == 0 ||
+                        !root.TryGetProperty("generation", out var gen) || gen.ValueKind != JsonValueKind.Number ||
+                        !gen.TryGetUInt32(out var reportGeneration) || reportGeneration == 0 ||
+                        !root.TryGetProperty("report", out var body) || body.Deserialize<DongleReport>(Json) is not { } parsedReport ||
+                        !parsedReport.Valid(64)) return null;
+                    return new DaemonEvent.ReceiverReport(rid, reportSession, reportGeneration, parsedReport);
                 case "command_result":
                     if (!root.TryGetProperty("ok", out var ok) || ok.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return null;
                     if (!root.TryGetProperty("request_id", out var requestId) || requestId.ValueKind != JsonValueKind.Number || !requestId.TryGetUInt64(out var id)) return null;

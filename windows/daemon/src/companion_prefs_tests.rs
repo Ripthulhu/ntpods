@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn call_preferences_and_local_consent_bind_the_selected_dongle_pair() {
+fn local_settings_follow_the_selected_dongle_and_ignore_retired_phone_commands() {
     use std::sync::atomic::Ordering;
     let fixture = Fixture::new();
     let ctx = Ctx::for_test();
@@ -15,19 +15,21 @@ fn call_preferences_and_local_consent_bind_the_selected_dongle_pair() {
         };
     }
     let address = 0x001122334455;
-    assert_eq!(selected_address(&ctx),Some(address));
-    assert!(apply_local(&ctx,&Command::CompanionSetPreference {
-        key:"call_takeover_enabled".into(), value:json!(true), device_id:Some("001122334455".into()), request_id:1,
+    assert_eq!(selected_address(&ctx), Some(address));
+    assert!(apply_local(&ctx, &Command::CompanionStatus));
+    assert!(apply_local(&ctx, &Command::CompanionSetPreference {
+        key: "cache_disconnected_battery".into(), value: json!(false),
+        device_id: Some("001122334455".into()), request_id: 1,
     }));
-    assert_eq!(value(&ctx,"call_takeover_enabled"),Some(json!(true)));
-    assert!(ctx.companion_preferences.lock().unwrap().get(2,"call_takeover_enabled").is_none());
-    assert!(apply_local(&ctx,&Command::CompanionCallConsent { enabled:true, device_id:"001122334455".into(),request_id:2 }));
-    assert!(ctx.companion_preferences.lock().unwrap().consent());
-    ctx.state.lock().unwrap().dongle.ambiguous=true;
+    assert_eq!(value(&ctx, "cache_disconnected_battery"), Some(json!(false)));
+    assert!(ctx.companion_preferences.lock().unwrap().get(2, "cache_disconnected_battery").is_none());
+    assert!(!apply_local(&ctx, &Command::CompanionSetPreference {
+        key: "call_takeover_enabled".into(), value: json!(true),
+        device_id: Some("001122334455".into()), request_id: 3,
+    }));
+    ctx.state.lock().unwrap().dongle.ambiguous = true;
     assert!(selected_address(&ctx).is_none());
-    apply_local(&ctx,&Command::CompanionCallConsent { enabled:false,device_id:"001122334455".into(),request_id:3 });
-    assert!(ctx.companion_preferences.lock().unwrap().consent());
-    assert_eq!(value(&ctx,"call_takeover_enabled"),None);
+    assert_eq!(value(&ctx, "cache_disconnected_battery"), None);
 }
 
 struct Fixture {
@@ -202,52 +204,6 @@ fn revision_comparison_is_unsigned_and_deterministic_across_platforms() {
 }
 
 #[test]
-fn merge_is_idempotent_has_no_echo_and_rejects_equal_stamp_collisions() {
-    let fixture = Fixture::new();
-    let mut store = fixture.load();
-    store.ensure_device(1).unwrap();
-    let mut incoming = record("host_auto_pause", json!(false));
-    incoming.rev = "0000000000000002".into();
-    incoming.origin = "android".into();
-    assert!(matches!(
-        store.merge(1, incoming.clone()).unwrap(),
-        Merge::Applied
-    ));
-    assert!(store.take_dirty(1).is_empty());
-    assert!(matches!(
-        store.merge(1, incoming.clone()).unwrap(),
-        Merge::Unchanged
-    ));
-    incoming.value = json!(true);
-    assert!(store.merge(1, incoming).is_err());
-    assert_eq!(
-        fixture.load().get(1, "host_auto_pause").unwrap().value,
-        json!(false)
-    );
-}
-
-#[test]
-fn concurrent_edits_choose_pc_on_tie_and_stale_messages_offer_the_winner_once() {
-    let fixture = Fixture::new();
-    let mut store = fixture.load();
-    store.local(1, "host_auto_pause", json!(false)).unwrap();
-    let winner = store.get(1, "host_auto_pause").unwrap().clone();
-    let incoming = CompanionPreference {
-        origin: "android".into(),
-        value: json!(true),
-        ..winner.clone()
-    };
-    let Merge::Stale(offered) = store.merge(1, incoming).unwrap() else {
-        panic!("stale Android tie")
-    };
-    assert_eq!(offered, winner);
-    assert_eq!(store.get(1, "host_auto_pause").unwrap().value, json!(false));
-    let first_offer = store.take_dirty(1);
-    assert_eq!(first_offer.len(), 1);
-    assert!(store.take_dirty(1).is_empty());
-}
-
-#[test]
 fn all_behavior_and_desired_choices_are_pair_scoped_while_theme_is_global() {
     let fixture = Fixture::new();
     let mut store = fixture.load();
@@ -255,23 +211,15 @@ fn all_behavior_and_desired_choices_are_pair_scoped_while_theme_is_global() {
     store.ensure_device(2).unwrap();
     store.local(1, "host_auto_pause", json!(false)).unwrap();
     store
-        .local(1, "call_takeover_enabled", json!(true))
-        .unwrap();
-    store
         .local(1, "desired_microphone_side", json!("left"))
         .unwrap();
     store.local(1, "theme", json!("dark")).unwrap();
     assert_eq!(store.get(2, "host_auto_pause").unwrap().value, json!(true));
     assert_eq!(
-        store.get(2, "call_takeover_enabled").unwrap().value,
-        json!(false)
-    );
-    assert_eq!(
         store.get(2, "desired_microphone_side").unwrap().value,
         json!("unset")
     );
     assert_eq!(store.get(2, "theme").unwrap().value, json!("dark"));
-    assert!(!store.consent());
 }
 
 #[test]
@@ -288,14 +236,6 @@ fn failed_persistence_rolls_back_existing_and_new_records_without_offering_them(
     store.remove(1, "desired_case_volume");
     assert!(store.local(1, "desired_case_volume", json!("50")).is_err());
     assert!(store.get(1, "desired_case_volume").is_none());
-    let mut incoming = record("desired_case_volume", json!("50"));
-    incoming.rev = "0000000000000002".into();
-    incoming.origin = "android".into();
-    assert!(matches!(store.merge(1, incoming).unwrap(), Merge::Failed));
-    assert!(store.get(1, "desired_case_volume").is_none());
-    assert!(store.take_dirty(1).is_empty());
-    assert!(store.set_consent(true).is_err());
-    assert!(!store.consent());
 }
 
 #[test]
@@ -312,71 +252,7 @@ fn seeds_are_durable_and_corruption_does_not_fabricate_revision_one() {
     assert!(broken.records(1).is_empty());
     assert!(broken.ensure_device(1).is_err());
     assert!(broken.local(1, "host_auto_pause", json!(true)).is_err());
-    assert!(broken.set_consent(true).is_err());
     assert_eq!(std::fs::read(&fixture.path).unwrap(), b"{truncated");
-}
-
-#[test]
-fn new_call_defaults_require_opt_in_and_preserve_a_user_disabled_return() {
-    let fixture = Fixture::new();
-    let mut store = fixture.load();
-    store.ensure_device(1).unwrap();
-    assert_eq!(
-        store.get(1, "call_takeover_enabled").unwrap().value,
-        json!(false)
-    );
-    assert_eq!(
-        store.get(1, "call_return_enabled").unwrap().value,
-        json!(true)
-    );
-    assert!(!store.consent());
-    store.local(1, "call_return_enabled", json!(false)).unwrap();
-    let mut reloaded = fixture.load();
-    reloaded.ensure_device(1).unwrap();
-    assert_eq!(
-        reloaded.get(1, "call_return_enabled").unwrap().value,
-        json!(false)
-    );
-    assert!(!reloaded.consent());
-}
-
-#[test]
-fn peer_schema_collisions_and_local_storage_failure_have_distinct_outcomes() {
-    let fixture = Fixture::new();
-    let mut store = fixture.load();
-    store.ensure_device(1).unwrap();
-    let blocked = fixture.directory.join("blocked");
-    std::fs::write(&blocked, b"not a directory").unwrap();
-    store.storage = Some(blocked.join("preferences.json"));
-    let mut desired = record("desired_case_volume", json!("50"));
-    desired.origin = "android".into();
-    desired.rev = "0000000000000002".into();
-    assert!(matches!(
-        store.receive(1, desired, false).unwrap(),
-        Merge::Failed
-    ));
-    assert_eq!(
-        store.get(1, "desired_case_volume").unwrap().value,
-        json!("unset")
-    );
-    let current = store.get(1, "host_auto_pause").unwrap().clone();
-    let collision = CompanionPreference {
-        value: json!(false),
-        ..current
-    };
-    assert!(store.receive(1, collision, true).is_err());
-    std::fs::write(&fixture.path, b"{truncated").unwrap();
-    let mut broken = fixture.load();
-    assert!(matches!(
-        broken
-            .receive(1, record("host_auto_pause", json!(false)), true)
-            .unwrap(),
-        Merge::Failed
-    ));
-    assert_eq!(std::fs::read(&fixture.path).unwrap(), b"{truncated");
-    assert!(broken
-        .receive(1, record("unknown", json!(false)), true)
-        .is_err());
 }
 
 #[test]
@@ -389,13 +265,9 @@ fn overflow_refuses_an_edit_and_preserves_the_winner() {
         origin: "android".into(),
         ..record("host_auto_pause", json!(false))
     };
-    assert!(matches!(
-        store.merge(1, incoming.clone()).unwrap(),
-        Merge::Applied
-    ));
+    store.put(1, incoming.clone());
     assert!(store.local(1, "host_auto_pause", json!(true)).is_err());
     assert_eq!(store.get(1, "host_auto_pause"), Some(&incoming));
-    assert!(store.take_dirty(1).is_empty());
 }
 
 #[test]
@@ -507,7 +379,7 @@ fn synced_allow_off_remains_unconfirmed_and_cannot_override_readback_or_local_wr
 }
 
 #[test]
-fn unsupported_values_preserve_local_state_but_detect_collisions_and_advance_the_next_edit() {
+fn old_phone_preferences_are_readable_but_never_enable_calls_or_overwrite_local_settings() {
     let fixture = Fixture::new();
     let mut store = fixture.load();
     store.ensure_device(1).unwrap();
@@ -517,24 +389,14 @@ fn unsupported_values_preserve_local_state_but_detect_collisions_and_advance_the
         origin: "android".into(),
         ..record("desired_case_volume", json!("50"))
     };
-    store.observe_unsupported(1, &observed).unwrap();
-    assert_eq!(store.get(1, "desired_case_volume"), Some(&old));
-    assert!(store.take_dirty(1).is_empty());
-    let collision = CompanionPreference {
-        value: json!("51"),
-        ..observed.clone()
-    };
-    assert!(store.observe_unsupported(1, &collision).is_err());
-    assert!(store.merge(1, collision).is_err());
-    let stale = CompanionPreference {
-        rev: "0000000000000002".into(),
-        ..observed.clone()
-    };
-    let Merge::Stale(winner) = store.merge(1, stale).unwrap() else {
-        panic!("unsupported winner still fences older messages")
-    };
-    assert_eq!(winner, observed);
+    store.saved.observed.insert("000000000001:desired_case_volume".into(), observed);
+    store.saved.local_call_consent = true;
+    store.put(1, record("call_takeover_enabled", json!(true)));
+    store.persist().unwrap();
     let mut restored = fixture.load();
+    assert_eq!(restored.get(1, "desired_case_volume"), Some(&old));
+    assert!(!restored.status(1).local_call_consent);
+    assert!(!restored.records(1).iter().any(|r| r.key == "call_takeover_enabled"));
     let edited = restored
         .local(1, "desired_case_volume", json!("25"))
         .unwrap();

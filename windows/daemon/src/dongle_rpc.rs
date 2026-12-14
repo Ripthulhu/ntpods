@@ -21,6 +21,7 @@ const LIMIT: usize = rpc::MAXIMUM_PAYLOAD_LENGTH;
 const CHUNK: usize = rpc::MAXIMUM_FRAGMENT_LENGTH;
 const LEASE_CAPABILITY: u16 = capability::SETTINGS_WORKFLOW_LEASE;
 pub const UNSUPPORTED_FEATURE: &str = "The dongle does not support this feature.";
+pub const STALE_REPLY: &str = "Dongle connection changed. The reply is stale.";
 const ADMISSION_WAIT: Duration = Duration::from_secs(2);
 pub(super) const CONTROL_BUSY: &str = "Waiting for the other dongle settings request timed out.";
 
@@ -212,12 +213,14 @@ pub struct Session {
     ctx: Ctx,
     usb: std::sync::Arc<hid::Device>,
     session: u64,
+    pair_token: u64,
     generation: u32,
     sequence: u32,
     peer: [u8; 6],
     active: bool,
     local: bool,
-    cleanup_deadline: Option<Instant>,
+    deadline: Option<Instant>,
+    cleanup: bool,
     lease_supported: bool,
     lease_token: Option<u32>,
     lease_failed: bool,
@@ -263,6 +266,13 @@ impl Session {
         cleanup_deadline: Option<Instant>,
     ) -> Result<Self, String> {
         let report = usb.read().map_err(|_| "Could not read dongle identity.")?;
+        let pair_token = {
+            let state = ctx.state.lock().unwrap();
+            if state.dongle.paired_device_id != crate::dongle_protocol::paired_device_id(report.address) {
+                return Err("Dongle connection changed.".into());
+            }
+            state.dongle.pair_token
+        };
         if report.state.generation != generation
             || report.state.capabilities
                 & if local {
@@ -279,12 +289,14 @@ impl Session {
             ctx,
             usb,
             session,
+            pair_token,
             generation,
             sequence: 0,
             peer: report.address,
             active: false,
             local,
-            cleanup_deadline,
+            deadline: cleanup_deadline,
+            cleanup: cleanup_deadline.is_some(),
             lease_supported: report.state.capabilities & LEASE_CAPABILITY != 0,
             lease_token: None,
             lease_failed: false,
@@ -328,14 +340,9 @@ impl Session {
         if self.permission.as_ref().is_some_and(|allowed| !allowed()) {
             return false;
         }
-        if self.cleanup_deadline.map_or_else(
-            || {
-                self.ctx
-                    .shutting_down
-                    .load(std::sync::atomic::Ordering::Acquire)
-            },
-            |deadline| Instant::now() >= deadline,
-        ) {
+        if self.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            || (!self.cleanup && self.ctx.shutting_down.load(std::sync::atomic::Ordering::Acquire))
+        {
             return false;
         }
         let s = self.ctx.state.lock().unwrap();
@@ -344,6 +351,7 @@ impl Session {
             && !d.ambiguous
             && d.session == self.session
             && d.generation == self.generation
+            && d.pair_token == self.pair_token
             && (self.local || d.controls_ready)
     }
     fn send(&self, op: u8, total: usize, offset: usize, data: &[u8]) -> Result<(), String> {
@@ -371,11 +379,7 @@ impl Session {
             if !self.current() {
                 return Err("Dongle connection changed.".into());
             }
-            if Instant::now() >= deadline
-                || self
-                    .cleanup_deadline
-                    .is_some_and(|end| Instant::now() >= end)
-            {
+            if Instant::now() >= deadline {
                 return Err("Dongle settings timed out; the request was not retried.".into());
             }
             let reply = parse(
@@ -385,7 +389,7 @@ impl Session {
                     .map_err(|_| "Could not read dongle settings response.")?,
             )?;
             if reply.generation != self.generation {
-                return Err("Dongle connection changed.".into());
+                return Err(STALE_REPLY.into());
             }
             if reply.sequence == self.sequence && reply.op == op {
                 if reply.phase == phase::FAILED {
@@ -393,7 +397,7 @@ impl Session {
                         Some(error::UNSUPPORTED) if op == rpc::operation::TYPED_FEATURE_REQUEST => {
                             UNSUPPORTED_FEATURE
                         }
-                        Some(error::STALE) => "Dongle connection changed.",
+                        Some(error::STALE) => STALE_REPLY,
                         Some(error::TIMEOUT) => {
                             "AirPods settings timed out. Reconnect, then read settings again."
                         }
@@ -413,10 +417,26 @@ impl Session {
         if payload.is_empty() || payload.len() > LIMIT {
             return Err("Invalid dongle settings payload length.".into());
         }
+        if !self.ctx.dongle.inventory_ready() {
+            return Err("Dongle connection changed.".into());
+        }
         let ctx = self.ctx.clone();
-        let _transaction = lock_transaction(&ctx, &self.usb.serial, self.cleanup_deadline)?;
+        let _transaction = lock_transaction(&ctx, &self.usb.serial, self.deadline)?;
         self.ensure_lease(matches!(op, op::SEND_ATT_REQUEST | op::SEND_AACP_PACKET))?;
-        self.transact_locked(op, payload)
+        if op == op::TYPED_FEATURE_REQUEST && payload == [feature::STOP_NEARBY_FINDER] {
+            // Hold the board lock across verification and Stop, including at shutdown.
+            let snapshot = self.transact_locked(op, &[feature::READ_NEARBY_FINDER])?;
+            if !crate::dongle_health::finder_reply(&ctx, false, &snapshot) {
+                return Ok(Vec::new());
+            }
+        }
+        let result = self.transact_locked(op, payload)?;
+        if op == op::TYPED_FEATURE_REQUEST && payload == [feature::START_NEARBY_FINDER]
+            && !crate::dongle_health::finder_reply(&ctx, true, &result)
+        {
+            return Err("The dongle did not confirm the search.".into());
+        }
+        Ok(result)
     }
     fn ensure_lease(&mut self, raw: bool) -> Result<(), String> {
         if self.lease_failed {
@@ -452,11 +472,11 @@ impl Session {
     }
     pub fn acquire_settings_lease(&mut self) -> Result<(), String> {
         let ctx = self.ctx.clone();
-        let _transaction = lock_transaction(&ctx, &self.usb.serial, self.cleanup_deadline)?;
+        let _transaction = lock_transaction(&ctx, &self.usb.serial, self.deadline)?;
         self.ensure_lease(true)
     }
     fn transact_locked(&mut self, op: u8, payload: &[u8]) -> Result<Vec<u8>, String> {
-        if !self.current() {
+        if !self.current() || !self.ctx.dongle.inventory_ready() {
             return Err("Dongle connection changed.".into());
         }
         if self.active {
@@ -472,7 +492,10 @@ impl Session {
                     .read_feature(rpc::REPORT_ID)
                     .map_err(|_| "Could not read dongle settings response.")?,
             )?;
-            if initial.generation != self.generation || !self.current() {
+            if initial.generation != self.generation {
+                return Err(STALE_REPLY.into());
+            }
+            if !self.current() {
                 return Err("Dongle connection changed.".into());
             }
             let partial = (initial.phase == phase::COMPLETE
@@ -510,6 +533,14 @@ impl Session {
                         && r.offset == offset + data.len()
                 })?;
             }
+            // Staging may have crossed a new inventory scan. Cancel an uncommitted
+            // request, but preserve receipt collection once Commit has gone out.
+            if !self.ctx.dongle.inventory_ready() || !self.current() {
+                return Err("Dongle connection changed.".into());
+            }
+            if op == op::TYPED_FEATURE_REQUEST && matches!(payload, [feature::START_NEARBY_FINDER] | [feature::STOP_NEARBY_FINDER]) {
+                crate::dongle_health::finder_commit(&self.ctx, payload[0] == feature::START_NEARBY_FINDER)?;
+            }
             self.send(op::COMMIT_TRANSACTION, 0, 0, &[])?;
             let mut reply = self.wait(op, Instant::now() + Duration::from_secs(4), |r| {
                 r.phase == phase::COMPLETE && r.offset == 0
@@ -545,7 +576,7 @@ impl Session {
             if self.active {
                 let ctx = self.ctx.clone();
                 if let Ok(_transaction) =
-                    lock_transaction(&ctx, &self.usb.serial, self.cleanup_deadline)
+                    lock_transaction(&ctx, &self.usb.serial, self.deadline)
                 {
                     self.cancel();
                 };
@@ -553,12 +584,13 @@ impl Session {
             return;
         };
         self.lease_failed = true;
-        let previous = self.cleanup_deadline;
-        self.cleanup_deadline =
+        self.cleanup = true;
+        let previous = self.deadline;
+        self.deadline =
             Some(previous.unwrap_or_else(|| Instant::now() + Duration::from_secs(1)));
         let ctx = self.ctx.clone();
         let _ = (|| -> Result<(), String> {
-            let _transaction = lock_transaction(&ctx, &self.usb.serial, self.cleanup_deadline)?;
+            let _transaction = lock_transaction(&ctx, &self.usb.serial, self.deadline)?;
             self.cancel();
             // Cancel is queued; wait for its receipt before staging the release.
             while self.current() {
@@ -582,7 +614,7 @@ impl Session {
             }
             Ok(())
         })();
-        self.cleanup_deadline = previous;
+        self.deadline = previous;
     }
     pub fn exchange(&mut self, pdu: &[u8]) -> Result<Vec<u8>, String> {
         self.transact(op::SEND_ATT_REQUEST, pdu)
@@ -596,11 +628,26 @@ impl Session {
     pub fn feature(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
         self.transact(op::TYPED_FEATURE_REQUEST, payload)
     }
+    pub fn read_finder(&mut self, revision: u64) -> Result<ntpods_ipc::NearbyFinderState, String> {
+        let snapshot = self.feature(&[feature::READ_NEARBY_FINDER])?;
+        let status = crate::dongle_features::nearby(&snapshot, revision)?;
+        if !crate::dongle_health::finder_reply(&self.ctx, false, &snapshot) && status.active {
+            return Ok(ntpods_ipc::NearbyFinderState {
+                revision,
+                available_identity: status.available_identity,
+                ..Default::default()
+            });
+        }
+        Ok(status)
+    }
     pub fn feature_until(&mut self, payload: &[u8], deadline: Instant) -> Result<Vec<u8>, String> {
-        let previous = self.cleanup_deadline;
-        self.cleanup_deadline = Some(previous.map_or(deadline, |old| old.min(deadline)));
+        let previous = self.deadline;
+        self.deadline = Some(previous.map_or(deadline, |old| old.min(deadline)));
+        // A timeout on an ordinary request must not let it commit during shutdown.
+        self.cleanup = matches!(payload, [feature::MTIC_READ, spec::mtic_status::operation::CLOSE, _, _, _, _]);
         let result = self.transact(op::TYPED_FEATURE_REQUEST, payload);
-        self.cleanup_deadline = previous;
+        self.cleanup = false;
+        self.deadline = previous;
         result
     }
     pub fn restrict(&mut self, allowed: std::sync::Arc<dyn Fn() -> bool + Send + Sync>) {

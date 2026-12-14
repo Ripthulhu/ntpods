@@ -96,6 +96,7 @@ pub mod control {
         pub const USB_HOST_VOLUME_AUTHORITY: u16 = 128;
         pub const ACTIVE_AUDIO_RUNTIME_UPDATE: u16 = 256;
         pub const EXPLICIT_ROUTING_HANDOVER: u16 = 512;
+        pub const AIRPODS_UPDATE_TRANSPORT: u16 = 1024;
     }
 
     pub mod listening_mode {
@@ -220,6 +221,16 @@ pub mod feature {
     pub const RESERVED_OUTPUT_CONTINUITY: u8 = 22;
     pub const RECONNECT_POLICY: u8 = 23;
     pub const READ_FIRMWARE_VERSION: u8 = 24;
+    pub const DIAGNOSTIC_A2DP_PRIORITY: u8 = 25;
+    pub const AIRPODS_UPDATE_TRANSPORT: u8 = 26;
+    pub const RESTART_AUDIO: u8 = 27;
+    pub const READ_BATTERY_STATE: u8 = 28;
+    pub const GAME_BUFFER: u8 = 29;
+    pub const MOTION_STATUS: u8 = 30;
+    pub const MTIC_READ: u8 = 31;
+    pub const MIC_TIMING: u8 = 32;
+    pub const CHARGE_TO_FULL: u8 = 33;
+    pub const PRIMARY_STATUS: u8 = 34;
 }
 
 pub mod settings_lease_action {
@@ -246,6 +257,8 @@ pub mod cached_slot {
     pub const EAR_STATE: u8 = 5;
     pub const SETTINGS_SNAPSHOT: u8 = 6;
     pub const EQUALIZER: u8 = 7;
+    pub const CASE_INFORMATION: u8 = 8;
+    pub const HEARING_SUPPORT: u8 = 9;
 }
 
 pub mod input_ownership {
@@ -438,6 +451,81 @@ pub mod setting {
 
 }
 
+pub mod battery_state {
+    pub const VERSION: u8 = 1;
+    pub const SIZE: usize = 44;
+    pub const VERSION_OFFSET: usize = 0;
+    pub const VERSION_SIZE: usize = 1;
+    pub const LENGTH_OFFSET: usize = 1;
+    pub const LENGTH_SIZE: usize = 1;
+    pub const COMPONENT_COUNT_OFFSET: usize = 2;
+    pub const COMPONENT_COUNT_SIZE: usize = 1;
+    pub const RESERVED_OFFSET: usize = 3;
+    pub const RESERVED_SIZE: usize = 1;
+    pub const CONTROL_SESSION_OFFSET: usize = 4;
+    pub const CONTROL_SESSION_SIZE: usize = 4;
+    pub const LEFT_RAW_LEVEL_OFFSET: usize = 8;
+    pub const LEFT_RAW_LEVEL_SIZE: usize = 1;
+    pub const LEFT_RAW_STATUS_OFFSET: usize = 9;
+    pub const LEFT_RAW_STATUS_SIZE: usize = 1;
+    pub const LEFT_FLAGS_OFFSET: usize = 10;
+    pub const LEFT_FLAGS_SIZE: usize = 1;
+    pub const LEFT_RESERVED_OFFSET: usize = 11;
+    pub const LEFT_RESERVED_SIZE: usize = 1;
+    pub const LEFT_AGE_MILLISECONDS_OFFSET: usize = 12;
+    pub const LEFT_AGE_MILLISECONDS_SIZE: usize = 4;
+    pub const LEFT_REVISION_OFFSET: usize = 16;
+    pub const LEFT_REVISION_SIZE: usize = 4;
+    pub const RIGHT_RAW_LEVEL_OFFSET: usize = 20;
+    pub const RIGHT_RAW_LEVEL_SIZE: usize = 1;
+    pub const RIGHT_RAW_STATUS_OFFSET: usize = 21;
+    pub const RIGHT_RAW_STATUS_SIZE: usize = 1;
+    pub const RIGHT_FLAGS_OFFSET: usize = 22;
+    pub const RIGHT_FLAGS_SIZE: usize = 1;
+    pub const RIGHT_RESERVED_OFFSET: usize = 23;
+    pub const RIGHT_RESERVED_SIZE: usize = 1;
+    pub const RIGHT_AGE_MILLISECONDS_OFFSET: usize = 24;
+    pub const RIGHT_AGE_MILLISECONDS_SIZE: usize = 4;
+    pub const RIGHT_REVISION_OFFSET: usize = 28;
+    pub const RIGHT_REVISION_SIZE: usize = 4;
+    pub const CASE_RAW_LEVEL_OFFSET: usize = 32;
+    pub const CASE_RAW_LEVEL_SIZE: usize = 1;
+    pub const CASE_RAW_STATUS_OFFSET: usize = 33;
+    pub const CASE_RAW_STATUS_SIZE: usize = 1;
+    pub const CASE_FLAGS_OFFSET: usize = 34;
+    pub const CASE_FLAGS_SIZE: usize = 1;
+    pub const CASE_RESERVED_OFFSET: usize = 35;
+    pub const CASE_RESERVED_SIZE: usize = 1;
+    pub const CASE_AGE_MILLISECONDS_OFFSET: usize = 36;
+    pub const CASE_AGE_MILLISECONDS_SIZE: usize = 4;
+    pub const CASE_REVISION_OFFSET: usize = 40;
+    pub const CASE_REVISION_SIZE: usize = 4;
+    pub const COMPONENT_COUNT: u8 = 3;
+    pub const RECORDS_OFFSET: u8 = 8;
+}
+
+pub mod battery_state_record {
+    pub const SIZE: usize = 12;
+    pub const RAW_LEVEL_OFFSET: usize = 0;
+    pub const RAW_LEVEL_SIZE: usize = 1;
+    pub const RAW_STATUS_OFFSET: usize = 1;
+    pub const RAW_STATUS_SIZE: usize = 1;
+    pub const FLAGS_OFFSET: usize = 2;
+    pub const FLAGS_SIZE: usize = 1;
+    pub const RESERVED_OFFSET: usize = 3;
+    pub const RESERVED_SIZE: usize = 1;
+    pub const AGE_MILLISECONDS_OFFSET: usize = 4;
+    pub const AGE_MILLISECONDS_SIZE: usize = 4;
+    pub const REVISION_OFFSET: usize = 8;
+    pub const REVISION_SIZE: usize = 4;
+    pub const RAW_UNKNOWN: u8 = 255;
+    pub mod flag {
+        pub const OBSERVED: u8 = 1;
+        pub const UNDEFINED_BITS: u8 = 254;
+    }
+
+}
+
 pub mod configure_audio_profile {
     pub const REQUEST_SIZE: usize = 7;
     pub const FEATURE_OFFSET: usize = 0;
@@ -457,6 +545,46 @@ pub mod set_game_mode {
     pub const ENABLED_OFFSET: usize = 1;
     pub const ENABLED_SIZE: usize = 1;
     pub const MAXIMUM_ENABLED: u8 = 1;
+}
+
+pub mod restart_audio {
+    pub const REQUEST_SIZE: usize = 6;
+    pub const FEATURE_OFFSET: usize = 0;
+    pub const FEATURE_SIZE: usize = 1;
+    pub const ACTION_OFFSET: usize = 1;
+    pub const ACTION_SIZE: usize = 1;
+    pub const REQUEST_ID_OFFSET: usize = 2;
+    pub const REQUEST_ID_SIZE: usize = 4;
+    pub mod action {
+        pub const QUERY: u8 = 0;
+        pub const START: u8 = 1;
+    }
+
+}
+
+pub mod restart_audio_status {
+    pub const VERSION: u8 = 1;
+    pub const SIZE: usize = 8;
+    pub const VERSION_OFFSET: usize = 0;
+    pub const VERSION_SIZE: usize = 1;
+    pub const PHASE_OFFSET: usize = 1;
+    pub const PHASE_SIZE: usize = 1;
+    pub const SOURCE_OFFSET: usize = 2;
+    pub const SOURCE_SIZE: usize = 1;
+    pub const RESERVED_OFFSET: usize = 3;
+    pub const RESERVED_SIZE: usize = 1;
+    pub const REQUEST_ID_OFFSET: usize = 4;
+    pub const REQUEST_ID_SIZE: usize = 4;
+    pub mod phase {
+        pub const IDLE: u8 = 0;
+        pub const WAITING_SUSPEND: u8 = 1;
+        pub const WAITING_START: u8 = 2;
+        pub const PRIMING: u8 = 3;
+        pub const SUBMITTED: u8 = 4;
+        pub const CANCELLED: u8 = 5;
+        pub const UNCONFIRMED: u8 = 6;
+    }
+
 }
 
 pub mod audio_profile {
@@ -672,6 +800,189 @@ pub mod volume_authority {
 
 }
 
+pub mod game_buffer {
+    pub const VERSION: u8 = 1;
+    pub const SIZE: usize = 2;
+    pub const VERSION_OFFSET: usize = 0;
+    pub const VERSION_SIZE: usize = 1;
+    pub const TARGET_OFFSET: usize = 1;
+    pub const TARGET_SIZE: usize = 1;
+    pub mod target {
+        pub const MS_15: u8 = 15;
+        pub const MS_30: u8 = 30;
+        pub const MS_60: u8 = 60;
+    }
+
+}
+
+pub mod primary_status {
+    pub const VERSION: u8 = 1;
+    pub const SIZE: usize = 12;
+    pub const VERSION_OFFSET: usize = 0;
+    pub const VERSION_SIZE: usize = 1;
+    pub const PRIMARY_OFFSET: usize = 1;
+    pub const PRIMARY_SIZE: usize = 1;
+    pub const RESERVED_OFFSET: usize = 2;
+    pub const RESERVED_SIZE: usize = 2;
+    pub const GENERATION_OFFSET: usize = 4;
+    pub const GENERATION_SIZE: usize = 4;
+    pub const CONTROL_SESSION_OFFSET: usize = 8;
+    pub const CONTROL_SESSION_SIZE: usize = 4;
+}
+
+pub mod motion_status {
+    pub const VERSION: u8 = 1;
+    pub const SIZE: usize = 32;
+    pub const VERSION_OFFSET: usize = 0;
+    pub const VERSION_SIZE: usize = 1;
+    pub const PRIMARY_OFFSET: usize = 1;
+    pub const PRIMARY_SIZE: usize = 1;
+    pub const SERVICE_OFFSET: usize = 2;
+    pub const SERVICE_SIZE: usize = 1;
+    pub const STAGE_OFFSET: usize = 3;
+    pub const STAGE_SIZE: usize = 1;
+    pub const APPLIED_HZ_OFFSET: usize = 4;
+    pub const APPLIED_HZ_SIZE: usize = 1;
+    pub const ADVERTISED_VALID_OFFSET: usize = 5;
+    pub const ADVERTISED_VALID_SIZE: usize = 1;
+    pub const ADVERTISED_OFFSET: usize = 6;
+    pub const ADVERTISED_SIZE: usize = 1;
+    pub const RESERVED_OFFSET: usize = 7;
+    pub const RESERVED_SIZE: usize = 1;
+    pub const GENERATION_OFFSET: usize = 8;
+    pub const GENERATION_SIZE: usize = 4;
+    pub const ENVELOPES_OFFSET: usize = 12;
+    pub const ENVELOPES_SIZE: usize = 4;
+    pub const ACCEPTED_OFFSET: usize = 16;
+    pub const ACCEPTED_SIZE: usize = 4;
+    pub const PUBLISHED_OFFSET: usize = 20;
+    pub const PUBLISHED_SIZE: usize = 4;
+    pub const WITHHELD_NO_ROLE_OFFSET: usize = 24;
+    pub const WITHHELD_NO_ROLE_SIZE: usize = 4;
+    pub const CONTROL_SESSION_OFFSET: usize = 28;
+    pub const CONTROL_SESSION_SIZE: usize = 4;
+}
+
+pub mod mic_timing {
+    pub const VERSION: u8 = 1;
+    pub const SIZE: usize = 144;
+    pub const VERSION_OFFSET: usize = 0;
+    pub const VERSION_SIZE: usize = 1;
+    pub const RUNNING_OFFSET: usize = 1;
+    pub const RUNNING_SIZE: usize = 1;
+    pub const OWNER_OFFSET: usize = 2;
+    pub const OWNER_SIZE: usize = 1;
+    pub const RESERVED_OFFSET: usize = 3;
+    pub const RESERVED_SIZE: usize = 1;
+    pub const CONTROL_SESSION_OFFSET: usize = 4;
+    pub const CONTROL_SESSION_SIZE: usize = 4;
+    pub const MIC_SESSION_OFFSET: usize = 8;
+    pub const MIC_SESSION_SIZE: usize = 4;
+    pub const ELAPSED_MS_OFFSET: usize = 12;
+    pub const ELAPSED_MS_SIZE: usize = 4;
+    pub const PACKETS_OFFSET: usize = 16;
+    pub const PACKETS_SIZE: usize = 4;
+    pub const UNITS_OFFSET: usize = 20;
+    pub const UNITS_SIZE: usize = 4;
+    pub const MALFORMED_OFFSET: usize = 24;
+    pub const MALFORMED_SIZE: usize = 4;
+    pub const IRREGULAR_BATCHES_OFFSET: usize = 28;
+    pub const IRREGULAR_BATCHES_SIZE: usize = 4;
+    pub const ROLE_CHANGES_OFFSET: usize = 32;
+    pub const ROLE_CHANGES_SIZE: usize = 4;
+    pub const PACKET_PAIRS_OFFSET: usize = 36;
+    pub const PACKET_PAIRS_SIZE: usize = 4;
+    pub const ARRIVAL_LAST_MS_OFFSET: usize = 40;
+    pub const ARRIVAL_LAST_MS_SIZE: usize = 4;
+    pub const ARRIVAL_MAX_MS_OFFSET: usize = 44;
+    pub const ARRIVAL_MAX_MS_SIZE: usize = 4;
+    pub const HEADER_LAST_MS_OFFSET: usize = 48;
+    pub const HEADER_LAST_MS_SIZE: usize = 4;
+    pub const HEADER_MAX_MS_OFFSET: usize = 52;
+    pub const HEADER_MAX_MS_SIZE: usize = 4;
+    pub const HEADER_REPEATS_OFFSET: usize = 56;
+    pub const HEADER_REPEATS_SIZE: usize = 4;
+    pub const HEADER_BACKWARDS_OFFSET: usize = 60;
+    pub const HEADER_BACKWARDS_SIZE: usize = 4;
+    pub const MAX_SPACING_DIFFERENCE_MS_OFFSET: usize = 64;
+    pub const MAX_SPACING_DIFFERENCE_MS_SIZE: usize = 4;
+    pub const WITHIN_UNEVEN_OFFSET: usize = 68;
+    pub const WITHIN_UNEVEN_SIZE: usize = 4;
+    pub const ACROSS_UNEVEN_OFFSET: usize = 72;
+    pub const ACROSS_UNEVEN_SIZE: usize = 4;
+    pub const REPEATED_UNITS_OFFSET: usize = 76;
+    pub const REPEATED_UNITS_SIZE: usize = 4;
+    pub const BACKWARD_UNITS_OFFSET: usize = 80;
+    pub const BACKWARD_UNITS_SIZE: usize = 4;
+    pub const WITHIN_MAX_TICKS_OFFSET: usize = 84;
+    pub const WITHIN_MAX_TICKS_SIZE: usize = 4;
+    pub const ACROSS_MAX_TICKS_OFFSET: usize = 88;
+    pub const ACROSS_MAX_TICKS_SIZE: usize = 4;
+    pub const SUBMIT_REJECTED_OFFSET: usize = 92;
+    pub const SUBMIT_REJECTED_SIZE: usize = 4;
+    pub const DECODED_OFFSET: usize = 96;
+    pub const DECODED_SIZE: usize = 4;
+    pub const PUBLISHED_OFFSET: usize = 100;
+    pub const PUBLISHED_SIZE: usize = 4;
+    pub const USB_ZERO_FRAMES_OFFSET: usize = 104;
+    pub const USB_ZERO_FRAMES_SIZE: usize = 4;
+    pub const FIRST_UNEVEN_PACKET_OFFSET: usize = 108;
+    pub const FIRST_UNEVEN_PACKET_SIZE: usize = 4;
+    pub const FIRST_UNEVEN_SLOT_OFFSET: usize = 112;
+    pub const FIRST_UNEVEN_SLOT_SIZE: usize = 4;
+    pub const FIRST_UNEVEN_TICKS_OFFSET: usize = 116;
+    pub const FIRST_UNEVEN_TICKS_SIZE: usize = 4;
+    pub const FIRST_UNEVEN_ARRIVAL_MS_OFFSET: usize = 120;
+    pub const FIRST_UNEVEN_ARRIVAL_MS_SIZE: usize = 4;
+    pub const FIRST_UNEVEN_HEADER_MS_OFFSET: usize = 124;
+    pub const FIRST_UNEVEN_HEADER_MS_SIZE: usize = 4;
+    pub const FIRST_REJECT_PACKET_OFFSET: usize = 128;
+    pub const FIRST_REJECT_PACKET_SIZE: usize = 4;
+    pub const FIRST_REJECT_ELAPSED_MS_OFFSET: usize = 132;
+    pub const FIRST_REJECT_ELAPSED_MS_SIZE: usize = 4;
+    pub const FIRST_REJECT_ARRIVAL_MS_OFFSET: usize = 136;
+    pub const FIRST_REJECT_ARRIVAL_MS_SIZE: usize = 4;
+    pub const FIRST_REJECT_HEADER_MS_OFFSET: usize = 140;
+    pub const FIRST_REJECT_HEADER_MS_SIZE: usize = 4;
+}
+
+pub mod mtic_status {
+    pub const VERSION: u8 = 1;
+    pub const SIZE: usize = 55;
+    pub const VERSION_OFFSET: usize = 0;
+    pub const VERSION_SIZE: usize = 1;
+    pub const STATE_OFFSET: usize = 1;
+    pub const STATE_SIZE: usize = 1;
+    pub const PROTOCOL_OFFSET: usize = 2;
+    pub const PROTOCOL_SIZE: usize = 1;
+    pub const RESERVED_OFFSET: usize = 3;
+    pub const RESERVED_SIZE: usize = 1;
+    pub const MODEL_OFFSET: usize = 4;
+    pub const MODEL_SIZE: usize = 5;
+    pub const ACTIVE_VERSION_OFFSET: usize = 9;
+    pub const ACTIVE_VERSION_SIZE: usize = 16;
+    pub const ANNOUNCEMENT_OFFSET: usize = 25;
+    pub const ANNOUNCEMENT_SIZE: usize = 30;
+    pub const MAX_BYTES: u32 = 131072;
+    pub const MAX_PARTS: u8 = 64;
+    pub const MAX_CHUNK: u32 = 448;
+    pub const SESSION_MS: u32 = 120000;
+    pub mod operation {
+        pub const OPEN: u8 = 1;
+        pub const POLL: u8 = 2;
+        pub const READ: u8 = 3;
+        pub const FINISH: u8 = 4;
+        pub const CLOSE: u8 = 5;
+    }
+
+    pub mod state {
+        pub const WAITING: u8 = 0;
+        pub const READY: u8 = 1;
+        pub const DONE: u8 = 2;
+    }
+
+}
+
 pub mod firmware_version {
     pub const VERSION: u8 = 1;
     pub const SIZE: usize = 6;
@@ -685,6 +996,78 @@ pub mod firmware_version {
     pub const PATCH_SIZE: usize = 2;
     pub const VARIANT_OFFSET: usize = 5;
     pub const VARIANT_SIZE: usize = 1;
+}
+
+pub mod routing_handover {
+    pub const REQUEST_SIZE: usize = 10;
+    pub const FEATURE_OFFSET: usize = 0;
+    pub const FEATURE_SIZE: usize = 1;
+    pub const ACTION_OFFSET: usize = 1;
+    pub const ACTION_SIZE: usize = 1;
+    pub const EXPECTED_REVISION_OFFSET: usize = 2;
+    pub const EXPECTED_REVISION_SIZE: usize = 4;
+    pub const NONCE_OFFSET: usize = 6;
+    pub const NONCE_SIZE: usize = 4;
+    pub const MAXIMUM_ACTION: u8 = 1;
+    pub mod action {
+        pub const RELEASE: u8 = 0;
+        pub const TAKEOVER: u8 = 1;
+    }
+
+}
+
+pub mod routing_status {
+    pub const VERSION: u8 = 1;
+    pub const SIZE: usize = 32;
+    pub const VERSION_OFFSET: usize = 0;
+    pub const VERSION_SIZE: usize = 1;
+    pub const LENGTH_OFFSET: usize = 1;
+    pub const LENGTH_SIZE: usize = 1;
+    pub const FLAGS_OFFSET: usize = 2;
+    pub const FLAGS_SIZE: usize = 1;
+    pub const STAGE_OFFSET: usize = 3;
+    pub const STAGE_SIZE: usize = 1;
+    pub const REVISION_OFFSET: usize = 4;
+    pub const REVISION_SIZE: usize = 4;
+    pub const CONTROL_SESSION_OFFSET: usize = 8;
+    pub const CONTROL_SESSION_SIZE: usize = 4;
+    pub const PEER_ADDRESS_OFFSET: usize = 12;
+    pub const PEER_ADDRESS_SIZE: usize = 6;
+    pub const LAST_ACTION_OFFSET: usize = 18;
+    pub const LAST_ACTION_SIZE: usize = 1;
+    pub const RESERVED_OFFSET: usize = 19;
+    pub const RESERVED_SIZE: usize = 1;
+    pub const UPTIME_MILLISECONDS_OFFSET: usize = 20;
+    pub const UPTIME_MILLISECONDS_SIZE: usize = 4;
+    pub const AGE_MILLISECONDS_OFFSET: usize = 24;
+    pub const AGE_MILLISECONDS_SIZE: usize = 4;
+    pub const NONCE_OFFSET: usize = 28;
+    pub const NONCE_SIZE: usize = 4;
+    pub mod flag {
+        pub const OWNERSHIP_KNOWN: u8 = 1;
+        pub const AUDIO_OWNED: u8 = 2;
+        pub const TAKEOVER_PENDING: u8 = 4;
+        pub const RELEASED: u8 = 8;
+        pub const RELEASE_PENDING: u8 = 16;
+        pub const A2DP_CONNECTED: u8 = 32;
+        pub const CONTROL_READY: u8 = 64;
+        pub const MICROPHONE_OR_CALL_BUSY: u8 = 128;
+        pub const UNDEFINED_BITS: u8 = 0;
+    }
+
+    pub mod stage {
+        pub const IDLE: u8 = 0;
+        pub const OWN: u8 = 1;
+        pub const MEDIA: u8 = 2;
+        pub const READY_FOR_START: u8 = 3;
+    }
+
+    pub mod last_action {
+        pub const NONE: u8 = 0;
+        pub const RELEASE: u8 = 1;
+        pub const TAKEOVER: u8 = 2;
+    }
+
 }
 
 pub mod usb {

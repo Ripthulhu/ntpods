@@ -43,7 +43,8 @@ internal static class DeviceSettingStatus
         s.Connected && !s.LinkStale && DeviceModels.SupportsControl(s, id) &&
         (s.DeviceControls.ContainsKey(id) ? KnownValue(s, id) :
             id == Feature.AllowOff && s.Model is "A3063" or "A3064" or "A3065" ||
-            DeviceModels.Find(s.Model).Known && id is 0x01 or 0x0A or 0x16 or 0x1A or 0x23 or 0x31 or 0x40);
+            DeviceModels.Find(s.Model).Known && (id is 0x01 or 0x0A or 0x1A or 0x23 or 0x31 or 0x40 ||
+                id == 0x16 && s.DeviceControlsRequested.TryGetValue(id, out var saved) && CurrentValue(id, saved).HasValue));
 
     public static uint ToggleValue(byte id, bool on) => id == 0x0A ? (on ? 2u : 1u) : (on ? 1u : 2u);
 

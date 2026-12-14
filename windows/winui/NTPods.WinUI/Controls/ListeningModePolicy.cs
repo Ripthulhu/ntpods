@@ -6,7 +6,7 @@ namespace NTPods.WinUI.Controls;
 internal static class ListeningModePolicy
 {
     public static bool CanContinueGesture(Snapshot state) =>
-        state.Connected && !state.LinkStale && DeviceModels.Listening(state) &&
+        state.Connected && !state.LinkStale && !state.Dongle.MicrophoneActive && DeviceModels.Listening(state) &&
         state.DeviceControls.TryGetValue(0x0D, out var mode) && ModeSupported(state, mode);
 
     public static bool ModeSupported(Snapshot state, uint mode) => DeviceModels.Listening(state) &&
@@ -16,7 +16,7 @@ internal static class ListeningModePolicy
         mode is >= 1 and <= 4 && (mode != 1 || allowOff);
 
     public static bool CanChooseMode(Snapshot state, bool requestOutstanding) =>
-        CanContinueGesture(state) &&
+        CanContinueGesture(state) && !state.Dongle.Health.DeviceSettingsPending &&
         !state.DeviceControlsPending.ContainsKey(0x0D) &&
         !state.DeviceControlsPending.ContainsKey(ControlId.AdaptiveNoiseStrength) && !requestOutstanding;
 

@@ -1,5 +1,5 @@
 use super::Result;
-use super::pose::{Orientation, Pose};
+use super::pose::{Orientation, Pose, STALE};
 use hidapi::{HidApi, HidDevice};
 use std::{
     cell::Cell,
@@ -8,6 +8,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -118,6 +119,15 @@ fn open_collection(serial: &str, usage: u16) -> Result<HidDevice> {
     Ok(info.open_device(&api)?)
 }
 
+// The Pico reports only the requested rate. A slow HID read can return
+// the same rate after a different owner takes the lease.
+fn current_lease(
+    elapsed: impl Fn() -> Duration,
+    rate: impl FnOnce() -> Result<u8>,
+) -> Result<bool> {
+    Ok(elapsed() < TTL && rate()? == REQUEST_HZ && elapsed() < TTL)
+}
+
 impl Lease {
     fn open(owner: &MotionOwner) -> Result<Self> {
         let shared = open_collection(&owner.serial, 1).and_then(|device| {
@@ -135,25 +145,34 @@ impl Lease {
         if rate != 0 {
             return Err("A motion reader already holds this dongle".into());
         }
+        let renewed = Instant::now();
         device.send_feature_report(&[rate_report, REQUEST_HZ])?;
         Ok(Self {
             device,
             rate_report,
-            renewed: Instant::now(),
+            renewed,
             release_on_drop: true,
         })
     }
 
+    fn current(&self) -> Result<bool> {
+        current_lease(
+            || self.renewed.elapsed(),
+            || requested_rate(&self.device, self.rate_report),
+        )
+    }
+
     fn renew(&mut self) -> Result<()> {
         if self.renewed.elapsed() >= Duration::from_secs(1) {
-            if self.renewed.elapsed() >= TTL
-                || requested_rate(&self.device, self.rate_report)? != REQUEST_HZ
-            {
+            self.release_on_drop = false;
+            if !self.current()? {
                 return Err("Dongle motion lease expired or changed owners".into());
             }
+            let renewed = Instant::now();
             self.device
                 .send_feature_report(&[self.rate_report, REQUEST_HZ])?;
-            self.renewed = Instant::now();
+            self.renewed = renewed;
+            self.release_on_drop = true;
         }
         Ok(())
     }
@@ -161,39 +180,50 @@ impl Lease {
     fn read_motion(&mut self, serial: &str, state: &Shared) -> Result<()> {
         let mut profiles = mounts::Mounts::new();
         let mut pose = Pose::default();
-        let mut ticket = 0;
+        let mut ticket = None;
+        let mut last_poll = Instant::now();
         let mut report = [0u8; 64];
         while !state.stop.load(Ordering::Relaxed) {
             self.renew()?;
             let requested = state.requested_center.load(Ordering::Acquire);
-            if requested != ticket {
+            if Some(requested) != ticket {
                 pose.recenter();
-                // Flush Windows' queued pre-resume input before using a new reference.
-                for _ in 0..64 {
-                    if self.device.read_timeout(&mut report, 0)? == 0 {
-                        ticket = requested;
-                        break;
-                    }
-                }
+                ticket = drain_reports(requested, || self.device.read_timeout(&mut report, 0))?;
+                last_poll = Instant::now();
                 continue;
             }
             let count = self.device.read_timeout(&mut report, 25)?;
+            let now = Instant::now();
+            if !state.poll_current(&mut last_poll, now) {
+                ticket = None;
+                continue;
+            }
             if count != 0 {
-                let now = Instant::now();
                 let mount = profiles.for_report(serial, &report[..count], now);
-                state.record(&mut pose, ticket, &report[..count], mount, now);
+                state.record(&mut pose, requested, &report[..count], mount, now);
             }
         }
         Ok(())
     }
 }
 
+// On open, resume or a stalled read, only a report arriving after an empty
+// queue can establish the center. Bound each pass so lease renewal still runs.
+fn drain_reports<E>(
+    ticket: u64,
+    mut poll: impl FnMut() -> std::result::Result<usize, E>,
+) -> std::result::Result<Option<u64>, E> {
+    for _ in 0..64 {
+        if poll()? == 0 {
+            return Ok(Some(ticket));
+        }
+    }
+    Ok(None)
+}
+
 impl Drop for Lease {
     fn drop(&mut self) {
-        if self.release_on_drop
-            && self.renewed.elapsed() < TTL
-            && requested_rate(&self.device, self.rate_report).ok() == Some(REQUEST_HZ)
-        {
+        if self.release_on_drop && self.current().unwrap_or(false) {
             let _ = self.device.send_feature_report(&[self.rate_report, 0]);
         }
     }
@@ -288,6 +318,17 @@ struct Shared {
 }
 
 impl Shared {
+    fn poll_current(&self, last: &mut Instant, now: Instant) -> bool {
+        let gap = now.saturating_duration_since(*last);
+        *last = now;
+        if gap < STALE {
+            return true;
+        }
+        self.applied_center.store(0, Ordering::Release);
+        self.stats.lock().unwrap().ignored += 1;
+        false
+    }
+
     fn record(
         &self,
         pose: &mut Pose,
@@ -354,7 +395,7 @@ impl Shared {
         (*self.latest.lock().unwrap()).filter(|s| {
             s.ticket == ticket
                 && self.applied_center.load(Ordering::Acquire) == ticket.wrapping_add(1)
-                && now.saturating_duration_since(s.arrival) < Duration::from_millis(250)
+                && now.saturating_duration_since(s.arrival) < STALE
         })
     }
 }
@@ -362,7 +403,7 @@ impl Shared {
 pub(super) struct Motion {
     last_read: Cell<Option<Sample>>,
     shared: Arc<Shared>,
-    worker: Option<JoinHandle<()>>,
+    worker: Option<(JoinHandle<()>, mpsc::Receiver<()>)>,
 }
 
 impl Motion {
@@ -378,9 +419,11 @@ impl Motion {
             ..Shared::default()
         });
         let state = Arc::clone(&shared);
+        let (finished, done) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("dongle-head-motion".into())
             .spawn(move || {
+                let _finished = finished;
                 retry_reader(&state, || {
                     let mut lease = match initial.take() {
                         Some(lease) => lease,
@@ -397,7 +440,7 @@ impl Motion {
         Ok(Self {
             last_read: Cell::new(None),
             shared,
-            worker: Some(worker),
+            worker: Some((worker, done)),
         })
     }
 
@@ -431,6 +474,7 @@ impl Motion {
                 let mut fresh = Instant::now();
                 let mut waiting = false;
                 let mut previous = None;
+                let mut last_rate = (fresh, state.stats.lock().unwrap().samples);
                 let mut previous_calibration = None;
                 loop {
                     thread::sleep(Duration::from_millis(100));
@@ -438,7 +482,17 @@ impl Motion {
                         break;
                     }
                     let mask = room.format.load(Ordering::Acquire);
-                    let sample = state.fresh_sample(Instant::now());
+                    // Count unique, validated HID poses on the display worker, even
+                    // when the head is still or no sample arrived this interval.
+                    let now = Instant::now();
+                    let elapsed = now.duration_since(last_rate.0);
+                    if elapsed >= Duration::from_secs(2) {
+                        let count = state.stats.lock().unwrap().samples;
+                        let hz = count.saturating_sub(last_rate.1) as f64 / elapsed.as_secs_f64();
+                        println!("MOTION_RATE {hz:.1}");
+                        last_rate = (now, count);
+                    }
+                    let sample = state.fresh_sample(now);
                     let calibration = Sample::calibration_status(sample);
                     if previous_calibration != Some(calibration) {
                         println!("{calibration}");
@@ -517,9 +571,16 @@ impl Motion {
 impl Drop for Motion {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
-        if let Some(worker) = self.worker.take() {
+        if let Some((worker, done)) = self.worker.take() {
             worker.thread().unpark();
-            let _ = worker.join();
+            // The reader retains the per-dongle lock until its last HID call
+            // returns. A stalled USB driver must not hold up room shutdown.
+            if !matches!(
+                done.recv_timeout(Duration::from_millis(350)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
+                let _ = worker.join();
+            }
         }
     }
 }
@@ -537,6 +598,43 @@ fn retry_reader(state: &Shared, mut read: impl FnMut() -> Result<()>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_lease_cannot_be_renewed_or_released_after_a_slow_read() {
+        let age = Cell::new(Duration::from_secs(1));
+        assert!(current_lease(|| age.get(), || Ok(REQUEST_HZ)).unwrap());
+        assert!(!current_lease(|| age.get(), || Ok(50)).unwrap());
+        let blocked = || {
+            age.set(TTL);
+            Ok(REQUEST_HZ)
+        };
+        assert!(!current_lease(|| age.get(), blocked).unwrap());
+        assert!(!current_lease(|| age.get(), || panic!("already expired")).unwrap());
+    }
+
+    #[test]
+    fn stalled_hid_read_cannot_hold_up_room_shutdown() {
+        let (finish, done) = mpsc::channel();
+        let (release, stalled) = mpsc::channel();
+        let (exited, complete) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let _finish = finish;
+            let _ = stalled.recv_timeout(Duration::from_secs(4));
+            let _ = exited.send(());
+        });
+        let motion = Motion {
+            last_read: Cell::new(None),
+            shared: Arc::default(),
+            worker: Some((worker, done)),
+        };
+        let shared = motion.shared.clone();
+        drop(motion);
+        assert!(shared.stop.load(Ordering::Acquire));
+        release
+            .send(())
+            .expect("shutdown waited for the blocked read");
+        complete.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
 
     #[test]
     fn motion_owner_excludes_other_processes_until_reader_shutdown() {
@@ -584,6 +682,44 @@ mod tests {
         report[31..33].copy_from_slice(&z.to_le_bytes());
         report[49..51].copy_from_slice(&(-4096i16).to_le_bytes());
         report
+    }
+
+    #[test]
+    fn reader_stall_discards_the_in_flight_pose_and_backlog_before_centering() {
+        let state = Shared::default();
+        let mut pose = Pose::default();
+        let start = Instant::now();
+        let mut last = start;
+        for (elapsed, tick) in [(0, 1), (20, 2), (520, 3)] {
+            let now = start + Duration::from_millis(elapsed);
+            if state.poll_current(&mut last, now) {
+                state.record(&mut pose, 0, &report(5. * tick as f32, tick), None, now);
+            }
+        }
+        assert_eq!(state.stats.lock().unwrap().samples, 2);
+        assert_eq!(state.applied_center.load(Ordering::Acquire), 0);
+        let mut backlog = std::iter::repeat_n(Ok::<_, ()>(51), 65).chain([Ok(0)]);
+        assert_eq!(drain_reports(0, || backlog.next().unwrap()), Ok(None));
+        assert_eq!(drain_reports(0, || backlog.next().unwrap()), Ok(Some(0)));
+        assert_eq!(drain_reports(0, || Err("lost")), Err("lost"));
+        let fresh = start + Duration::from_millis(540);
+        assert!(state.poll_current(&mut last, fresh));
+        pose.recenter();
+        state.record(&mut pose, 0, &report(45., 20), None, fresh);
+        assert_eq!(
+            state.fresh_sample(fresh).unwrap().orientation.yaw_degrees(),
+            0.
+        );
+        let mut swapped = report(-45., 1);
+        swapped[3] = 1;
+        state.record(
+            &mut pose,
+            0,
+            &swapped,
+            None,
+            fresh + Duration::from_millis(20),
+        );
+        assert_eq!(pose.role(), Some([1, 0, 0, 0]));
     }
 
     #[test]

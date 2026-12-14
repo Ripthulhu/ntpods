@@ -18,7 +18,7 @@ public sealed class DaemonClient : IDisposable
     public event Action<ushort, bool>? PairingNearbyReceived;
     public event Action<DaemonEvent.PairedLid>? PairedLidReceived;
     public event Action<DaemonEvent.CommandResult>? CommandResultReceived;
-    public event Action<CompanionStatus>? CompanionStatusReceived;
+    public event Action<DaemonEvent.ReceiverReport>? ReportReceived;
     public event Action<CompanionPreferences>? CompanionPreferencesReceived;
     public event Action<DaemonEvent.HeadTracking>? HeadTrackingReceived;
     public event Action<bool>? ConnectionChanged;
@@ -85,7 +85,8 @@ public sealed class DaemonClient : IDisposable
 
     private static byte[] Encode(object command) => Encoding.UTF8.GetBytes(Wire.ToLine(command));
     public void RequestState() => Send(new GetStateCmd());
-    public bool RequestCompanionStatus() => Send(new CompanionStatusCmd());
+    // The local preference store still uses the original IPC query name.
+    public bool RequestPreferences() => Send(new CompanionStatusCmd());
     public bool SetCompanionPreference(string key, object value, string? deviceId = null, ulong requestId = 0)
     {
         var payload = System.Text.Json.JsonSerializer.SerializeToElement(value, Wire.Json);
@@ -210,7 +211,6 @@ public sealed class DaemonClient : IDisposable
                     while (session.Outgoing.Reader.TryRead(out var pending))
                         pending.Delivered?.TrySetException(new IOException("The background service disconnected."));
                     SnapshotReceived?.Invoke(new Snapshot());
-                    CompanionStatusReceived?.Invoke(new CompanionStatus());
                     CompanionPreferencesReceived?.Invoke(new CompanionPreferences());
                     ConnectionChanged?.Invoke(false);
                 }
@@ -225,10 +225,10 @@ public sealed class DaemonClient : IDisposable
     private async Task ReadSessionAsync(Session session)
     {
         using var reader = new StreamReader(session.Events, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, leaveOpen: true);
+        var changes = new SnapshotChanges();
         while (await reader.ReadLineAsync(session.Cancellation.Token).ConfigureAwait(false) is { } line)
         {
-            var parsed = Wire.ParseEvent(line);
-            CompanionUiTrace.Wire(line, parsed, SessionEpoch);
+            var parsed = Wire.ParseEvent(line, changes);
             switch (parsed)
             {
                 case DaemonEvent.State state:
@@ -239,7 +239,7 @@ public sealed class DaemonClient : IDisposable
                         _nextReady.TrySetResult(session);
                     }
                     SnapshotReceived?.Invoke(state.Snapshot);
-                    ConnectionChanged?.Invoke(IsReady);
+                    if (!state.Snapshot.VolumeOnly) ConnectionChanged?.Invoke(IsReady);
                     break;
                 case DaemonEvent.Overlay overlay:
                     OverlayReceived?.Invoke(overlay.Title, Services.OverlayText.Resolve(overlay.Body));
@@ -254,9 +254,10 @@ public sealed class DaemonClient : IDisposable
                     PairedLidReceived?.Invoke(lid);
                     break;
                 case DaemonEvent.CommandResult result:
-                    CompanionUiTrace.Write("typed_result", new { epoch = SessionEpoch,
-                        command = result.Command == "companion_switch" ? "companion_switch" : "other", request_id = result.RequestId });
                     CommandResultReceived?.Invoke(result);
+                    break;
+                case DaemonEvent.ReceiverReport report:
+                    ReportReceived?.Invoke(report);
                     break;
                 case DaemonEvent.HeadTracking movement:
                     HeadTrackingReceived?.Invoke(movement);
@@ -264,10 +265,6 @@ public sealed class DaemonClient : IDisposable
                 case DaemonEvent.Preferences preferences:
                     lock (_gate) { if (!ReferenceEquals(_session, session)) return; }
                     CompanionPreferencesReceived?.Invoke(preferences.Value);
-                    break;
-                case DaemonEvent.Companion companion:
-                    lock (_gate) { if (!ReferenceEquals(_session, session)) return; }
-                    CompanionStatusReceived?.Invoke(companion.Status);
                     break;
             }
         }
@@ -336,7 +333,7 @@ public sealed class DaemonClient : IDisposable
         catch (UnauthorizedAccessException) { return true; }
     }
 
-    private static string? FindDaemon()
+    internal static string? FindDaemon()
     {
         string[] candidates =
         [

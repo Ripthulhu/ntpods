@@ -1,6 +1,10 @@
 # FFmpeg source downloads
 
-`FFmpeg-source.zip` contains the FFmpeg source used by the bundled 7.1 DLLs:
+The USB build uses the Pico for Bluetooth audio. It does not ship FFmpeg DLLs.
+For the optional host codec sources, [fetch-release-sources.ps1](../windows/fetch-release-sources.ps1)
+retrieves the pinned archives below.
+
+`FFmpeg-source.zip` contains the source matching the vendor 7.1 DLLs.
 [`1fdbca85aaea513c9cc6c14d347f76543346d3da`](https://github.com/FFmpeg/FFmpeg/tree/1fdbca85aaea513c9cc6c14d347f76543346d3da).
 `FFmpeg-build-recipes.zip` contains BtbN's build scripts, patches and dependency
 source references at

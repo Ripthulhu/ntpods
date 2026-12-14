@@ -41,6 +41,25 @@ internal static class TransparencyChecks
         check(custom.IsValid && !TransparencyTuning.CanEditCombined(custom) &&
             ReferenceEquals(TransparencyTuning.WithBalance(custom, 0), custom) && ReferenceEquals(TransparencyTuning.WithAmplification(custom, 0), custom),
             "Noncanonical gains must remain untouched rather than being normalized by combined controls.");
+        check(TransparencyTuning.CanEditCombined(custom, true) &&
+            TransparencyTuning.AmplificationLimit(custom) == 1.5f && TransparencyTuning.BalanceLimit(custom) == .75f,
+            "The dongle can adjust the full per-ear range while preserving the other slider.");
+        foreach (float direction in new[] { -1f, 1f })
+        {
+            var edge = TransparencyTuning.WithBalance(custom, .75f * direction, true);
+            check(edge.IsValid && TransparencyTuning.Amplification(edge) == 1.25f &&
+                TransparencyTuning.Balance(edge) == .75f * direction &&
+                ReferenceEquals(TransparencyTuning.WithBalance(edge, .76f * direction, true), edge) &&
+                ReferenceEquals(TransparencyTuning.WithAmplification(edge, 1.26f, true), edge),
+                "A dongle balance or amplification crossing the per-ear limit must not silently clip.");
+            var minimum = TransparencyTuning.WithAmplification(edge, -1, true);
+            var extremePan = TransparencyTuning.WithBalance(minimum, 3 * direction, true);
+            check(extremePan.IsValid && TransparencyTuning.Balance(extremePan) == 3 * direction &&
+                TransparencyTuning.AmplificationLimit(extremePan) == -1 &&
+                ReferenceEquals(extremePan.LeftEq, original.LeftEq), "At full pan, preserve the only valid base gain and all unedited fields.");
+        }
+        check(TransparencyTuning.BalanceLimit(TransparencyTuning.WithAmplification(original, 2, true)) == 0,
+            "At maximum base gain both channels must stay equal.");
         var s = new Snapshot { DeviceId = "first", Connected = true, Transparency = original };
         var edit = new TransparencyEditState();
         edit.Update(s, true);

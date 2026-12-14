@@ -20,12 +20,14 @@ use std::{
 struct Target {
     session: u64,
     generation: u32,
+    pair: u64,
 }
 impl Target {
     fn of(d: &DongleState) -> Self {
         Self {
             session: d.session,
             generation: d.generation,
+            pair: d.pair_token,
         }
     }
     fn id(self) -> String {
@@ -54,6 +56,21 @@ impl FinderTarget {
         self.session != 0 && self.pair != 0 && d.present && !d.ambiguous && self == Self::of(d)
     }
 }
+#[derive(Default)]
+struct Finder {
+    next: u64,
+    selected: Option<(FinderTarget, u64)>,
+    started: Option<(FinderTarget, u64)>,
+    firmware_session: Option<u32>,
+}
+
+impl Finder {
+    fn needs_stop(&mut self, d: &DongleState) -> bool {
+        self.selected = self.selected.filter(|(target, _)| target.matches(d));
+        self.started = self.started.filter(|(target, _)| target.matches(d));
+        self.started.is_some() && self.started != self.selected
+    }
+}
 struct Job {
     target: Target,
     command: Command,
@@ -69,18 +86,27 @@ struct Notice {
 pub struct Controller {
     queued: Mutex<Option<Job>>,
     busy: AtomicBool,
+    pub(super) initializing: AtomicBool,
+    audio_read: Mutex<Option<Instant>>,
     checking: AtomicBool,
     epoch: AtomicU64,
-    finder_owner: AtomicU64,
-    finder_next: AtomicU64,
-    finder_target: Mutex<Option<FinderTarget>>,
-    finder_stop: AtomicBool,
+    finder: Mutex<Finder>,
     notices: Mutex<[Option<Notice>; 6]>,
 }
 
 pub fn busy(ctx: &Ctx) -> bool {
     ctx.dongle_health.busy.load(Ordering::Acquire)
         || ctx.dongle_health.checking.load(Ordering::Acquire)
+}
+
+pub(super) fn expire_audio(ctx: &Ctx, health: &mut DongleHealthState) {
+    // The health worker can be inside a longer hearing-data exchange. The status
+    // thread still publishes the board every 500 ms, even during that exchange.
+    if health.audio.is_some() && ctx.dongle_health.audio_read.lock().unwrap()
+        .is_none_or(|read| read.elapsed() >= Duration::from_secs(5))
+    {
+        health.audio = None;
+    }
 }
 
 pub fn start_finder(ctx: &Ctx, device_id: &str) -> Option<u64> {
@@ -94,21 +120,14 @@ pub fn start_finder(ctx: &Ctx, device_id: &str) -> Option<u64> {
     {
         return None;
     }
-    let mut selected = ctx.dongle_health.finder_target.lock().unwrap();
-    if selected.is_some() {
+    let mut search = ctx.dongle_health.finder.lock().unwrap();
+    if search.selected.is_some() || busy(ctx) {
         return None;
     }
-    let owner = ctx
-        .dongle_health
-        .finder_next
-        .fetch_add(1, Ordering::AcqRel)
-        .wrapping_add(1)
-        .max(1);
-    *selected = Some(finder);
-    ctx.dongle_health
-        .finder_owner
-        .store(owner, Ordering::Release);
-    drop(selected);
+    let owner = search.next.wrapping_add(1).max(1);
+    search.next = owner;
+    search.selected = Some((finder, owner));
+    drop(search);
     if enqueue(
         ctx,
         &Command::DongleHealth {
@@ -127,20 +146,71 @@ pub fn start_finder(ctx: &Ctx, device_id: &str) -> Option<u64> {
 }
 
 pub fn stop_finder(ctx: &Ctx, device_id: &str, owner: u64) -> bool {
-    let mut selected = ctx.dongle_health.finder_target.lock().unwrap();
-    if ctx.dongle_health.finder_owner.load(Ordering::Acquire) != owner
-        || !selected.is_some_and(|target| target.id() == device_id)
+    let mut search = ctx.dongle_health.finder.lock().unwrap();
+    if !search.selected.is_some_and(|(target, id)| id == owner && target.id() == device_id)
     {
         return false;
     }
-    *selected = None;
-    ctx.dongle_health.finder_owner.store(0, Ordering::Release);
-    ctx.dongle_health.finder_stop.store(true, Ordering::Release);
+    search.selected = None;
     true
+}
+
+pub(super) fn owns_finder(ctx: &Ctx, d: &DongleState) -> bool {
+    let search = ctx.dongle_health.finder.lock().unwrap();
+    search.firmware_session.is_some()
+        && search.started.is_some_and(|(target, _)| target.matches(d))
+}
+
+// The Pico sees every USB tool as one client. Each successful Start assigns
+// a distinct firmware session even when the board and AirPods stay connected.
+pub(super) fn finder_reply(ctx: &Ctx, start: bool, bytes: &[u8]) -> bool {
+    let observed = crate::dongle_features::finder_session(bytes);
+    let mut search = ctx.dongle_health.finder.lock().unwrap();
+    if search.started.is_none() {
+        return false;
+    }
+    if start {
+        search.firmware_session = observed;
+    }
+    if observed.is_some() && observed == search.firmware_session {
+        return true;
+    }
+    if search.selected == search.started {
+        search.selected = None;
+    }
+    search.started = None;
+    search.firmware_session = None;
+    false
+}
+
+// Only Commit can start or stop a search. A lost receipt or failed status
+// read must never authorize a second Stop against another USB client's search.
+pub(super) fn finder_commit(ctx: &Ctx, start: bool) -> Result<(), String> {
+    let state = ctx.state.lock().unwrap();
+    let d = &state.dongle;
+    let mut search = ctx.dongle_health.finder.lock().unwrap();
+    let shutdown = ctx.shutting_down.load(Ordering::Acquire);
+    if start {
+        if shutdown || !search.selected.is_some_and(|(target, _)| target.matches(d)) {
+            return Err("The nearby-finder view has closed.".into());
+        }
+        search.started = search.selected;
+        search.firmware_session = None;
+    } else {
+        if !search.started.is_some_and(|(target, _)| target.matches(d))
+            || (!shutdown && search.started == search.selected)
+        {
+            return Err("The nearby-finder session changed.".into());
+        }
+        search.started = None;
+        search.firmware_session = None;
+    }
+    Ok(())
 }
 
 fn result(ctx: &Ctx, command: &Command, error: Option<String>) {
     let (name, request_id) = match command {
+        Command::ReadDongleReport { request_id } if error.is_some() => ("read_dongle_report", *request_id),
         Command::SetHearingAidMode { request_id, .. } => ("set_hearing_aid_mode", *request_id),
         Command::SetMediaAssist { request_id, .. } => ("set_media_assist", *request_id),
         Command::SetHearingAid { request_id, .. } => ("set_hearing_aid", *request_id),
@@ -200,6 +270,7 @@ fn is_settings(command: &Command) -> bool {
                 | Command::SetPlaybackBitrate { .. }
                 | Command::SetPlaybackGameMode { .. }
                 | Command::GetDonglePerformance
+                | Command::ReadDongleReport { .. }
                 | Command::StartNearbyFinder { .. }
                 | Command::StopNearbyFinder { .. }
         )
@@ -216,6 +287,7 @@ fn local_request(command: &Command) -> bool {
 fn pending(state: &mut DongleHealthState, command: &Command, on: bool, error: Option<String>) {
     if is_settings(command) {
         state.device_settings_pending = on;
+        if matches!(command, Command::ReadDongleReport { .. }) { return; }
         if matches!(command, Command::SetDongleReconnectPolicy { .. }) {
             state.reconnect_policy_error = error.is_some();
             return;
@@ -326,16 +398,17 @@ fn enqueue(ctx: &Ctx, command: &Command) -> bool {
     else {
         return false;
     };
+    // Reserve under the same state lock used by ordinary dongle controls.
+    let mut state_guard = ctx.state.lock().unwrap();
+    let d = &state_guard.dongle;
     let target = Target {
         session: *session,
         generation: *generation,
+        pair: d.pair_token,
     };
-    // Reserve under the same state lock used by ordinary dongle controls.
-    let state_guard = ctx.state.lock().unwrap();
-    let d = &state_guard.dongle;
     let error = if !supported(command) {
         Some("This command is not available through the dongle.")
-    } else if !target.matches(&d) || explicit_target(command).is_some_and(|id| id != target.id()) {
+    } else if !ctx.dongle.inventory_ready() || !target.matches(&d) || explicit_target(command).is_some_and(|id| id != target.id()) {
         Some("Dongle connection changed. Try your change again.")
     } else {
         None
@@ -391,8 +464,8 @@ fn enqueue(ctx: &Ctx, command: &Command) -> bool {
         None
     };
     let observed = Instant::now();
-    drop(state_guard);
     if let Some(error) = error {
+        drop(state_guard);
         result(ctx, command, Some(error.into()));
         ctx.dongle_health.notices.lock().unwrap()[feature(command)] = Some(Notice {
             target,
@@ -415,12 +488,9 @@ fn enqueue(ctx: &Ctx, command: &Command) -> bool {
         command: *command.clone(),
         epoch: ctx.dongle_health.epoch.load(Ordering::Acquire),
     };
+    pending(&mut state_guard.dongle.health, command, true, None);
     *ctx.dongle_health.queued.lock().unwrap() = Some(job);
-    let mut state = ctx.state.lock().unwrap();
-    if target.matches(&state.dongle) {
-        pending(&mut state.dongle.health, command, true, None);
-    }
-    drop(state);
+    drop(state_guard);
     ctx.push_state();
     true
 }
@@ -435,6 +505,9 @@ struct Guard<'a> {
 impl Guard<'_> {
     fn check(&self) -> Result<(), String> {
         let state = self.ctx.state.lock().unwrap();
+        if self.ctx.dongle_health.initializing.load(Ordering::Acquire) && busy(self.ctx) {
+            return Err("Background read interrupted.".into());
+        }
         if self.local {
             return if self.ctx.shutting_down.load(Ordering::Acquire)
                 || self.ctx.dongle_health.epoch.load(Ordering::Acquire) != self.epoch
@@ -503,7 +576,8 @@ struct Check {
 struct Worker {
     target: Target,
     reconnect_policy_unsupported: bool,
-    pair_token: u64,
+    ear_transport_known: bool,
+    audio_read: Option<Instant>,
     health: DongleHealthState,
     modes: hearing::ModeCache,
     accommodations_edits: accommodations_control::Edits,
@@ -532,9 +606,9 @@ impl Worker {
     }
     fn select(&mut self, d: &DongleState) {
         let target = Target::of(d);
-        if self.target != target || self.pair_token != d.pair_token {
+        if self.target != target {
             let nearby_finder =
-                if self.target.session == target.session && self.pair_token == d.pair_token {
+                if self.target.session == target.session && self.target.pair == d.pair_token {
                     self.health.nearby_finder.clone()
                 } else {
                     Default::default()
@@ -542,11 +616,17 @@ impl Worker {
             let check = self
                 .check
                 .take()
-                .filter(|check| check.session == target.session && d.present);
+                .filter(|check| {
+                    check.session == target.session && d.present
+                        && d.paired_device_id.as_ref().is_none_or(|id|
+                            Some(id) == crate::dongle_protocol::paired_device_id(check.peer).as_ref())
+                });
+            let same_usb = self.target.session == target.session;
             *self = Self {
                 target,
-                pair_token: d.pair_token,
+                ear_transport_known: same_usb && self.ear_transport_known,
                 health: DongleHealthState {
+                    firmware_auto_pause: same_usb && self.health.firmware_auto_pause,
                     nearby_finder,
                     ..Default::default()
                 },
@@ -556,6 +636,10 @@ impl Worker {
         }
     }
     fn publish(&self, ctx: &Ctx) {
+        let mut state = ctx.state.lock().unwrap();
+        if !self.target.matches(&state.dongle) {
+            return;
+        }
         let queued = ctx
             .dongle_health
             .queued
@@ -568,8 +652,9 @@ impl Worker {
             let _ = target;
             pending(&mut health, &command, true, None);
         }
-        let mut state = ctx.state.lock().unwrap();
-        if !self.target.matches(&state.dongle) || state.dongle.health == health {
+        *ctx.dongle_health.audio_read.lock().unwrap() = self.audio_read;
+        expire_audio(ctx, &mut health);
+        if state.dongle.health == health {
             return;
         }
         state.dongle.health = health;
@@ -602,20 +687,20 @@ impl Worker {
         let report = self
             .modes
             .accommodations_report(
-                self.pair_token,
+                self.target.pair,
                 u64::from(self.mode_revisions[2].unwrap_or(0)),
             )
             .ok();
         let received = self
             .modes
             .accommodations_received(
-                self.pair_token,
+                self.target.pair,
                 u64::from(self.mode_revisions[2].unwrap_or(0)),
             )
             .ok();
         self.health.headphone_accommodations = Some(accommodations_control::project(
             self.health.headphone_accommodations.take(),
-            self.pair_token,
+            self.target.pair,
             received.as_ref(),
             report.as_ref(),
         ));
@@ -630,7 +715,7 @@ impl Worker {
     }
     fn accommodations_owner(&self) -> accommodations_control::Owner {
         accommodations_control::Owner {
-            address: self.pair_token,
+            address: self.target.pair,
             connection: u64::from(self.target.generation),
             pme_reception: u64::from(self.mode_revisions[2].unwrap_or(0)),
         }
@@ -668,7 +753,7 @@ impl Worker {
                 .map_or(missing, |value| value.packet.as_slice()),
         );
     }
-    fn refresh(&mut self, ctx: &Ctx, rpc: &mut Session) -> Result<(), String> {
+    fn refresh(&mut self, rpc: &mut Session) -> Result<(), String> {
         self.health.available = false;
         let metadata = rpc
             .cached(1)?
@@ -678,8 +763,6 @@ impl Worker {
         self.refresh_ears(rpc)?;
         if rpc.extended() {
             self.refresh_settings(rpc)?;
-            self.refresh_audio(rpc)?;
-            self.poll_nearby(ctx, rpc);
         }
         self.health.available = true;
         Ok(())
@@ -725,6 +808,11 @@ impl Worker {
         self.health.adaptive_strength_requested = self.settings.adaptive_strength_requested;
         self.health.anc_unconfirmed = self.settings.anc_unconfirmed;
     }
+    fn expire_settings(&mut self, now: Instant) {
+        if self.setting_writes.expire(&mut self.settings, now) {
+            self.sync_settings();
+        }
+    }
     fn observe_settings(&mut self, records: BTreeMap<u8, crate::dongle_features::Setting>) {
         self.settings
             .device_controls
@@ -741,8 +829,6 @@ impl Worker {
                     .confirm_control(&mut self.settings, id, record.value);
             }
         }
-        self.setting_writes
-            .expire(&mut self.settings, Instant::now());
         self.sync_settings();
     }
     fn refresh_settings(&mut self, rpc: &mut Session) -> Result<(), String> {
@@ -752,10 +838,25 @@ impl Worker {
         Ok(())
     }
     fn refresh_audio(&mut self, rpc: &mut Session) -> Result<(), String> {
+        self.health.audio = None;
         self.health.audio = Some(crate::dongle_features::audio(
             &rpc.feature(&[feature::READ_AUDIO_PROFILE])?,
         )?);
+        self.audio_read = Some(Instant::now());
         Ok(())
+    }
+    fn probe_ear_transport(&mut self, rpc: &mut Session) {
+        if self.ear_transport_known {
+            return;
+        }
+        // Firmware 0.1.65 added USB media keys. The version query arrived
+        // in 0.1.67, so unversioned boards retain the legacy host policy.
+        self.health.firmware_auto_pause = match rpc.firmware_version() {
+            Ok(v) => (v.major, v.minor, v.patch) >= (0, 1, 65),
+            Err(error) if error == crate::dongle_rpc::UNSUPPORTED_FEATURE => false,
+            Err(_) => return,
+        };
+        self.ear_transport_known = true;
     }
     fn probe_reconnect_policy(&mut self, rpc: &mut Session) {
         if self.reconnect_policy_unsupported {
@@ -777,22 +878,16 @@ impl Worker {
     }
     fn refresh_nearby(&mut self, rpc: &mut Session) -> Result<(), String> {
         let revision = self.health.nearby_finder.revision.wrapping_add(1);
-        self.health.nearby_finder = crate::dongle_features::nearby(
-            &rpc.feature(&[feature::READ_NEARBY_FINDER])?,
-            revision,
-        )?;
+        self.health.nearby_finder = rpc.read_finder(revision)?;
         Ok(())
     }
     fn poll_nearby(&mut self, ctx: &Ctx, rpc: &mut Session) {
-        let owned = ctx.dongle_health.finder_owner.load(Ordering::Acquire) != 0
-            && ctx
-                .dongle_health
-                .finder_target
-                .lock()
-                .unwrap()
-                .is_some_and(|target| {
-                    target.session == self.target.session && target.pair == self.pair_token
-                });
+        let owned = {
+            let search = ctx.dongle_health.finder.lock().unwrap();
+            search.selected == search.started && search.started.is_some_and(|(target, _)| {
+                target.session == self.target.session && target.pair == self.target.pair
+            })
+        };
         // Probe identity availability before the first search. Once a view closes,
         // an uncertain Stop must expire rather than being renewed by background polling.
         if owned
@@ -819,7 +914,7 @@ impl Worker {
                 loop {
                     let d = ctx.state.lock().unwrap().dongle.clone();
                     if d.session != self.target.session
-                        || d.pair_token != self.pair_token
+                        || d.pair_token != self.target.pair
                         || !d.present
                         || d.ambiguous
                         || ctx.shutting_down.load(Ordering::Acquire)
@@ -845,6 +940,7 @@ impl Worker {
                 }
             }
         });
+        self.audio_read = Some(Instant::now());
         Ok(())
     }
     fn run_feature(
@@ -877,6 +973,7 @@ impl Worker {
                 kbps,
                 variable,
             } => {
+                self.refresh_audio(rpc)?;
                 let codec = match mode {
                     ntpods_ipc::PlaybackMode::Aac => 2,
                     ntpods_ipc::PlaybackMode::AacEld => 3,
@@ -926,31 +1023,65 @@ impl Worker {
                 )?;
             }
             Command::SetPlaybackGameMode { enabled } => {
-                self.health.audio = Some(crate::dongle_features::audio(
-                    &rpc.feature(&[feature::SET_GAME_MODE, u8::from(*enabled)])?,
-                )?);
+                let reply = rpc.feature(&[feature::SET_GAME_MODE, u8::from(*enabled)])
+                    .and_then(|bytes| crate::dongle_features::audio(&bytes));
+                match reply {
+                    Ok(audio) if audio.game_mode_requested == *enabled => {
+                        self.health.audio = Some(audio);
+                        self.audio_read = Some(Instant::now());
+                    }
+                    other => {
+                        // A lost USB reply can follow an accepted change. Read the
+                        // current intent on this same connection without toggling again.
+                        let error = other.err().unwrap_or_else(|| "Game Mode did not match the request.".into());
+                        guard.check()?;
+                        if self.refresh_audio(rpc).is_err()
+                            || !self.health.audio.as_ref().is_some_and(|v| v.game_mode_requested == *enabled)
+                        {
+                            return Err(error);
+                        }
+                    }
+                }
                 self.health
                     .device_settings_error
                     .clone_from(&self.settings.device_settings_error);
             }
             Command::GetDonglePerformance => {
+                self.health.motion_status = None;
                 self.health.performance = Some(crate::dongle_features::performance(
                     &rpc.feature(&[feature::READ_PERFORMANCE])?,
                 )?);
+                // Optional on older Pico firmware. A failed motion read cannot invalidate playback counts.
+                self.health.motion_status = rpc.feature(&[crate::dongle_reports::MOTION_FEATURE]).ok()
+                    .and_then(|bytes| crate::dongle_features::motion(&bytes));
+            }
+            Command::ReadDongleReport { request_id } => {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                let report = crate::dongle_reports::collect(rpc.peer(), self.target.generation, |request| {
+                    if request[1] == 5 {
+                        return rpc.feature_until(request, Instant::now() + Duration::from_millis(500));
+                    }
+                    guard.check()?;
+                    {
+                        let s = guard.ctx.state.lock().unwrap();
+                        let d = &s.dongle;
+                        if !d.selected || !d.connected || !d.controls_ready || d.usb_playback || d.streaming
+                            || d.microphone_active || d.phone_connected || Instant::now() >= deadline {
+                            return Err("The AirPods report needs an idle, connected dongle.".into());
+                        }
+                    }
+                    rpc.feature_until(request, deadline)
+                })?;
+                guard.check()?;
+                if !rpc.current() {
+                    return Err("Dongle connection changed.".into());
+                }
+                guard.ctx.send_event(&Event::DongleReport {
+                    request_id: *request_id, session: self.target.session,
+                    generation: self.target.generation, report,
+                });
             }
             Command::StartNearbyFinder { .. } => {
-                if !guard
-                    .ctx
-                    .dongle_health
-                    .finder_target
-                    .lock()
-                    .unwrap()
-                    .is_some_and(|target| {
-                        target.session == self.target.session && target.pair == self.pair_token
-                    })
-                {
-                    return Err("The nearby-finder view has closed.".into());
-                }
                 let revision = self.health.nearby_finder.revision.wrapping_add(1);
                 self.health.nearby_finder = crate::dongle_features::nearby(
                     &rpc.feature(&[feature::START_NEARBY_FINDER])?,
@@ -1105,7 +1236,6 @@ impl Worker {
 
     fn next_initial_read(&self, d: &DongleState) -> Option<Command> {
         if !self.target.matches(d)
-            || self.pair_token != d.pair_token
             || !d.selected
             || !d.connected
             || !d.controls_ready
@@ -1153,13 +1283,14 @@ impl Worker {
         let Some(command) = self.next_initial_read(d) else {
             return;
         };
-        if ctx
-            .dongle_health
-            .busy
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
         {
-            return;
+            // Foreground requests reserve the next turn while this read finishes.
+            // Check both queues under the same lock used to admit those requests.
+            let state = ctx.state.lock().unwrap();
+            if busy(ctx) || state.dongle.pending || !self.target.matches(&state.dongle) {
+                return;
+            }
+            ctx.dongle_health.initializing.store(true, Ordering::Release);
         }
         let guard = Guard {
             ctx,
@@ -1177,9 +1308,14 @@ impl Worker {
                 pending(&mut self.health, &command, true, None);
                 self.run(&mut rpc, &guard, &command)
             });
-        self.initial_read_finished(&command, result.is_ok(), Instant::now());
-        pending(&mut self.health, &command, false, result.err());
-        ctx.dongle_health.busy.store(false, Ordering::Release);
+        // Yielding to a foreground request is not a failed settings read.
+        if result.is_err() && (busy(ctx) || ctx.state.lock().unwrap().dongle.pending) {
+            pending(&mut self.health, &command, false, None);
+        } else {
+            self.initial_read_finished(&command, result.is_ok(), Instant::now());
+            pending(&mut self.health, &command, false, result.err());
+        }
+        ctx.dongle_health.initializing.store(false, Ordering::Release);
     }
 
     fn accommodations(
@@ -1201,7 +1337,7 @@ impl Worker {
         } = command
         else {
             self.modes.accommodations_received(
-                self.pair_token,
+                self.target.pair,
                 u64::from(self.mode_revisions[2].unwrap_or(0)),
             )?;
             return Ok(());
@@ -1210,7 +1346,7 @@ impl Worker {
             return Err("A saved, enrolled hearing profile is required for Audiogram.".into());
         }
         let original = self.modes.accommodations_report(
-            self.pair_token,
+            self.target.pair,
             u64::from(self.mode_revisions[2].unwrap_or(0)),
         )?;
         if *session != original.session() || *revision != original.revision() {
@@ -1226,7 +1362,7 @@ impl Worker {
             preset.map(accommodations_control::preset),
         )?;
         let deadline = Instant::now() + Duration::from_secs(15);
-        let pair_token = self.pair_token;
+        let pair_token = self.target.pair;
         let current = || {
             Instant::now() < deadline
                 && guard.check().is_ok()
@@ -1243,7 +1379,7 @@ impl Worker {
             |_| {
                 self.refresh_modes(&mut rpc.borrow_mut())?;
                 let report = self.modes.accommodations_report(
-                    self.pair_token,
+                    self.target.pair,
                     u64::from(self.mode_revisions[2].unwrap_or(0)),
                 )?;
                 if !self.accommodations_edits.current(
@@ -1458,14 +1594,18 @@ impl Worker {
     ) -> Result<(), String> {
         guard.check()?;
         // The Game Mode receipt contains the audio profile. Keep the peer guard, skip unrelated reads.
-        if local_request(command) || matches!(command, Command::SetPlaybackGameMode { .. }) {
+        if local_request(command) || matches!(command, Command::SetPlaybackGameMode { .. } | Command::ReadDongleReport { .. }) {
             return self.run_feature(rpc, guard, command);
         }
         if !is_settings(command) {
             // Cached mode baselines must belong to the same lease as later writes and cleanup.
             rpc.acquire_settings_lease()?;
+            guard.check()?;
         }
-        self.refresh(guard.ctx, rpc)?;
+        if matches!(command, Command::RefreshDeviceSettings) && rpc.extended() {
+            let _ = self.refresh_audio(rpc);
+        }
+        self.refresh(rpc)?;
         if let Some((id, value)) = setting(command) {
             return self.write_setting(rpc, guard, id, value);
         }
@@ -1528,7 +1668,7 @@ impl Worker {
                 if self.modes.state().hearing_enrolled == Some(true) {
                     let _ = self.accommodations_edits.record_source(
                         self.accommodations_owner(),
-                        self.pair_token,
+                        self.target.pair,
                         value,
                     );
                     self.sync_modes();
@@ -1595,7 +1735,7 @@ impl Worker {
             guard.exchange(rpc, request)
         })?
         .ok_or("Saved hardware results have not loaded yet.")?;
-        self.refresh(guard.ctx, rpc)?;
+        self.refresh(rpc)?;
         self.safe_check(guard, confirmed)?;
         let target = guard.target.id();
         let mut coordinator = hardware_check::Coordinator::start(id, target.clone(), baseline, 0)?;
@@ -1723,33 +1863,20 @@ pub fn start(ctx: Ctx) {
         let mut last_local = Instant::now() - Duration::from_secs(3);
         while !ctx.shutting_down.load(Ordering::Acquire) {
             let d = ctx.state.lock().unwrap().dongle.clone();
-            worker.select(&d);
-            {
-                let mut selected = ctx.dongle_health.finder_target.lock().unwrap();
-                if selected.is_some_and(|target| !target.matches(&d)) {
-                    *selected = None;
-                    ctx.dongle_health.finder_owner.store(0, Ordering::Release);
-                }
+            if worker.target != Target::of(&d) {
+                last_local = Instant::now() - Duration::from_secs(3);
+                last_refresh = last_local;
             }
-            if ctx.dongle_health.finder_stop.swap(false, Ordering::AcqRel)
-                && d.present
-                && !d.ambiguous
+            worker.select(&d);
+            let stop = ctx.dongle_health.finder.lock().unwrap().needs_stop(&d);
+            if stop && !d.pending
                 && d.capabilities & capability::TYPED_FEATURES != 0
             {
-                match Session::open_local(ctx.clone(), d.session, d.generation).and_then(
-                    |mut rpc| {
-                        rpc.feature(&[feature::STOP_NEARBY_FINDER])?;
-                        worker.refresh_nearby(&mut rpc)
-                    },
-                ) {
-                    Ok(()) => (),
-                    Err(_) => {
-                        let selected = ctx.dongle_health.finder_target.lock().unwrap();
-                        if selected.is_none() {
-                            ctx.dongle_health.finder_stop.store(true, Ordering::Release);
-                        }
-                    }
-                }
+                let _ = Session::open_local(ctx.clone(), d.session, d.generation).and_then(|mut rpc| {
+                    rpc.feature(&[feature::STOP_NEARBY_FINDER])?;
+                    worker.health.nearby_finder.active = false;
+                    worker.refresh_nearby(&mut rpc)
+                });
             }
             if !d.connected
                 || !d.controls_ready
@@ -1817,22 +1944,42 @@ pub fn start(ctx: Ctx) {
                 }
                 ctx.dongle_health.busy.store(false, Ordering::Release);
                 last_refresh = Instant::now();
-            } else if last_refresh.elapsed() >= Duration::from_secs(2)
+                worker.publish(&ctx);
+            }
+            // Audio and Finder are board-local. Missing AirPods metadata must
+            // never suppress the next Game Mode read or its restore result.
+            if last_local.elapsed() >= Duration::from_secs(2)
+                && d.present
+                && !d.ambiguous
+                && d.capabilities & capability::TYPED_FEATURES != 0
+                && !d.pending
+                && !ctx.dongle_health.busy.load(Ordering::Acquire)
+            {
+                last_local = Instant::now();
+                if let Ok(mut rpc) = Session::open_local(ctx.clone(), d.session, d.generation) {
+                    let _ = worker.refresh_audio(&mut rpc);
+                    worker.publish(&ctx);
+                    worker.probe_ear_transport(&mut rpc);
+                    worker.probe_reconnect_policy(&mut rpc);
+                    worker.poll_nearby(&ctx, &mut rpc);
+                } else {
+                    worker.health.audio = None;
+                }
+                worker.publish(&ctx);
+            }
+            if last_refresh.elapsed() >= Duration::from_secs(2)
                 && d.present
                 && !d.ambiguous
                 && d.connected
                 && !d.pending
                 && d.controls_ready
                 && d.capabilities & 8 != 0
+                && !ctx.dongle_health.busy.load(Ordering::Acquire)
             {
                 last_refresh = Instant::now();
-                last_local = Instant::now();
                 match Session::open(ctx.clone(), d.session, d.generation) {
                     Ok(mut rpc) => {
-                        if rpc.extended() {
-                            worker.probe_reconnect_policy(&mut rpc);
-                        }
-                        if worker.refresh(&ctx, &mut rpc).is_err() {
+                        if worker.refresh(&mut rpc).is_err() {
                             worker.health.available = false;
                         }
                         worker.poll_check(&ctx, Some(&mut rpc));
@@ -1843,29 +1990,23 @@ pub fn start(ctx: Ctx) {
             if !ctx.dongle_health.busy.load(Ordering::Acquire) {
                 worker.initialize_read(&ctx, &d);
             }
-            if last_local.elapsed() >= Duration::from_secs(2)
-                && d.present
-                && !d.ambiguous
-                && d.capabilities & capability::TYPED_FEATURES != 0
-                && !d.pending
-                && !ctx.dongle_health.busy.load(Ordering::Acquire)
-            {
-                last_local = Instant::now();
-                if let Ok(mut rpc) = Session::open_local(ctx.clone(), d.session, d.generation) {
-                    worker.probe_reconnect_policy(&mut rpc);
-                    let _ = worker.refresh_audio(&mut rpc);
-                    worker.poll_nearby(&ctx, &mut rpc);
-                }
-            }
+            // New dongles handle wear transitions themselves. Keep the
+            // case check in refresh(), but never issue a second player action.
             if last_ears.elapsed() >= Duration::from_millis(250)
+                && !worker.health.firmware_auto_pause
+                && (worker.ear_transport_known || d.capabilities & capability::TYPED_FEATURES == 0)
                 && d.present
                 && !d.ambiguous
                 && d.connected
                 && d.controls_ready
-                && !d.pending
                 && !d.microphone_active
                 && !worker.check_active()
                 && !ctx.dongle_health.busy.load(Ordering::Acquire)
+                && {
+                    // A Connect click can arrive during the initial read above.
+                    let state = ctx.state.lock().unwrap();
+                    !state.dongle.pending && worker.target.matches(&state.dongle)
+                }
             {
                 last_ears = Instant::now();
                 if let Ok(mut rpc) = Session::open(ctx.clone(), d.session, d.generation) {
@@ -1876,6 +2017,8 @@ pub fn start(ctx: Ctx) {
                     worker.paused = None;
                 }
             }
+            // Settings snapshots can fail for longer than the confirmation window.
+            worker.expire_settings(Instant::now());
             worker.poll_check(&ctx, None);
             ctx.dongle_health
                 .checking
@@ -1892,6 +2035,33 @@ pub fn start(ctx: Ctx) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_audio_is_hidden_even_while_hearing_data_blocks_the_worker() {
+        let ctx = Ctx::for_test();
+        let mut d = DongleState {
+            present: true,
+            session: 8,
+            generation: 1,
+            pair_token: 7,
+            ..Default::default()
+        };
+        let mut worker = Worker::default();
+        worker.select(&d);
+        worker.health.audio = Some(Default::default());
+        worker.audio_read = Some(Instant::now());
+        ctx.state.lock().unwrap().dongle = d.clone();
+        worker.publish(&ctx);
+        d = ctx.state.lock().unwrap().dongle.clone();
+        assert!(d.health.audio.is_some());
+        let stale = Instant::now() - Duration::from_secs(6);
+        *ctx.dongle_health.audio_read.lock().unwrap() = Some(stale);
+        expire_audio(&ctx, &mut d.health);
+        assert!(d.health.audio.is_none());
+        worker.audio_read = Some(stale);
+        worker.publish(&ctx);
+        assert!(ctx.state.lock().unwrap().dongle.health.audio.is_none());
+    }
 
     #[test]
     fn clinical_mode_changes_reload_the_saved_audiogram_after_it_was_invalidated() {
@@ -2070,8 +2240,8 @@ mod tests {
             target: Target {
                 session: 17,
                 generation: 3,
+                pair: 29,
             },
-            pair_token: 29,
             ..Default::default()
         };
         let mut pme = vec![0; 140];
@@ -2159,8 +2329,8 @@ mod tests {
             target: Target {
                 session: 17,
                 generation: 3,
+                pair: 29,
             },
-            pair_token: 29,
             ..Default::default()
         };
         let mut pme = vec![0; 140];
@@ -2232,6 +2402,7 @@ mod tests {
             let target = Target {
                 session: 1,
                 generation: 2,
+                pair: 0,
             };
             let mut worker = Worker {
                 target,
@@ -2290,6 +2461,19 @@ mod tests {
         state.requested_bitrate = 174000;
         state.variable = false;
         assert!(!profile_matches(&request, &state));
+    }
+    #[test]
+    fn settings_timeout_does_not_depend_on_another_successful_read() {
+        let mut worker = Worker::default();
+        let token = worker.setting_writes.begin_control(&mut worker.settings, 0x23, 2, false);
+        worker.setting_writes.finish_control(&mut worker.settings, 0x23, 2, token, true);
+        worker.sync_settings();
+        let now = Instant::now();
+        worker.expire_settings(now);
+        assert_eq!(worker.health.device_controls_pending.get(&0x23), Some(&2));
+        worker.expire_settings(now + Duration::from_secs(11));
+        assert!(worker.health.device_controls_pending.is_empty());
+        assert!(worker.health.device_settings_error.is_some());
     }
     #[test]
     fn setting_readback_requires_a_new_revision_and_discards_missing_values() {
@@ -2393,10 +2577,11 @@ mod tests {
         assert_eq!(worker.modes.state().hearing_enabled, Some(true));
     }
     #[test]
-    fn hardware_wait_survives_case_disconnect_but_not_usb_replacement() {
+    fn hardware_wait_survives_case_disconnect_but_not_pair_or_usb_replacement() {
         let target = Target {
             session: 4,
             generation: 10,
+            pair: 0,
         };
         let ear = ntpods_ipc::HardwareDiagnosticEar {
             measured_at_unix_seconds: 1,
@@ -2411,39 +2596,49 @@ mod tests {
             left: ear,
             right: ear,
         };
-        let check = Check {
-            coordinator: hardware_check::Coordinator::start(8, target.id(), baseline, 0).unwrap(),
-            session: 4,
-            peer: [1, 2, 3, 4, 5, 6],
-            target: target.id(),
-            id: 8,
-            epoch: 0,
-            started: Instant::now(),
-            last_read: Instant::now(),
-        };
-        let mut worker = Worker {
-            target,
-            check: Some(check),
-            ..Default::default()
-        };
-        let d = DongleState {
-            present: true,
-            session: 4,
-            generation: 11,
-            ..Default::default()
-        };
-        worker.select(&d);
-        assert!(worker.check.as_ref().unwrap().coordinator.is_active());
-        assert_eq!(worker.check.as_ref().unwrap().peer, [1, 2, 3, 4, 5, 6]);
-        assert_eq!(worker.target.generation, 11);
-        worker.select(&DongleState { session: 5, ..d });
-        assert!(worker.check.is_none());
+        for same_board in [false, true] {
+            let check = Check {
+                coordinator: hardware_check::Coordinator::start(8, target.id(), baseline, 0).unwrap(),
+                session: 4,
+                peer: [1, 2, 3, 4, 5, 6],
+                target: target.id(),
+                id: 8,
+                epoch: 0,
+                started: Instant::now(),
+                last_read: Instant::now(),
+            };
+            let mut worker = Worker {
+                target,
+                check: Some(check),
+                ..Default::default()
+            };
+            let d = DongleState {
+                present: true,
+                session: 4,
+                generation: 11,
+                ..Default::default()
+            };
+            worker.select(&d);
+            assert!(worker.check.as_ref().unwrap().coordinator.is_active());
+            assert_eq!(worker.check.as_ref().unwrap().peer, [1, 2, 3, 4, 5, 6]);
+            assert_eq!(worker.target.generation, 11);
+            let mut changed = d;
+            if same_board {
+                changed.pair_token = 91;
+                changed.paired_device_id = crate::dongle_protocol::paired_device_id([9; 6]);
+            } else {
+                changed.session += 1;
+            }
+            worker.select(&changed);
+            assert!(worker.check.is_none());
+        }
     }
     #[test]
     fn operation_guard_stops_stale_cancelled_timed_out_and_competing_work() {
         let target = Target {
             session: 1,
             generation: 2,
+            pair: 0,
         };
         let d = DongleState {
             present: true,
@@ -2486,6 +2681,7 @@ mod tests {
         let target = Target {
             session: 1,
             generation: 2,
+            pair: 0,
         };
         let mut worker = Worker {
             target,
@@ -2532,6 +2728,7 @@ mod tests {
         let target = Target {
             session: 5,
             generation: 3,
+            pair: 0,
         };
         let mut d = DongleState {
             present: true,

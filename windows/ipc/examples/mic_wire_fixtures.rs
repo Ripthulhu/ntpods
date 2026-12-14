@@ -1,112 +1,9 @@
 //! Executed by windows/tests/test-ipc.ps1 against the real C# wire model.
 use ntpods_ipc::{
-    from_line, to_line, BatteryFreshness, BatteryObservation, Command, CompanionStatus,
-    CompanionTarget, Equalizer, Event, HearingAidSettings, MicMode, NearbyFinderState,
-    PlaybackBitrate, PlaybackLinkMode, PlaybackLinkSettings, PlaybackMode, Snapshot,
-    TransparencySettings,
+    from_line, to_line, BatteryFreshness, BatteryObservation, Command, Equalizer, Event,
+    HearingAidSettings, MicMode, NearbyFinderState, PlaybackBitrate, PlaybackLinkMode,
+    PlaybackLinkSettings, PlaybackMode, Snapshot, TransparencySettings,
 };
-
-const COMPANION_SECRET: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
-
-fn companion_statuses() -> [CompanionStatus; 2] {
-    [
-        CompanionStatus {
-            linked: true,
-            connected: true,
-            device_id: Some("001122334455".into()),
-            peer_address: Some("AA:BB:CC:DD:EE:FF".into()),
-            held_away: true,
-            phase: "released".into(),
-            error: Some("Transfer \"stopped\".\nTry again.".into()),
-            pairing: None,
-        },
-        CompanionStatus {
-            phase: "idle".into(),
-            ..Default::default()
-        },
-    ]
-}
-
-fn check_companion_fixtures(lines: &[&str]) {
-    assert_eq!(
-        lines.len(),
-        9,
-        "two companion events and seven commands expected"
-    );
-    for (line, expected) in lines[..2].iter().zip(companion_statuses()) {
-        let Some(Event::CompanionStatus { status }) = from_line::<Event>(line) else {
-            panic!("wrong companion event");
-        };
-        assert_eq!(status, expected);
-        let value: serde_json::Value = serde_json::from_str(line).unwrap();
-        let status_keys: std::collections::BTreeSet<_> = value["status"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        assert_eq!(
-            status_keys,
-            [
-                "linked",
-                "connected",
-                "device_id",
-                "peer_address",
-                "held_away",
-                "phase",
-                "error"
-            ]
-            .into()
-        );
-        assert!(
-            !line.contains(COMPANION_SECRET),
-            "approval secrets must never enter events"
-        );
-    }
-    assert!(matches!(from_line::<Command>(lines[2]),
-        Some(Command::CompanionLink { peer_address, secret_hex, device_id, request_id: 0 })
-        if peer_address == "AA:BB:CC:DD:EE:FF" && secret_hex == COMPANION_SECRET && device_id == "001122334455"));
-    assert!(matches!(
-        from_line::<Command>(lines[3]),
-        Some(Command::CompanionStatus)
-    ));
-    for (line, expected) in lines[4..6]
-        .iter()
-        .zip([CompanionTarget::Pc, CompanionTarget::Android])
-    {
-        assert!(matches!(from_line::<Command>(line),
-            Some(Command::CompanionSwitch { target, device_id, request_id: u64::MAX })
-            if target == expected && device_id == "001122334455"));
-    }
-    assert!(matches!(
-        from_line::<Command>(lines[6]),
-        Some(Command::CompanionForget { request_id: 0 })
-    ));
-    assert!(matches!(from_line::<Command>(lines[7]),
-        Some(Command::CompanionLink { peer_address, secret_hex, device_id, request_id: u64::MAX })
-        if peer_address == "AA:BB:CC:DD:EE:FF" && secret_hex == COMPANION_SECRET && device_id == "001122334455"));
-    assert!(matches!(
-        from_line::<Command>(lines[8]),
-        Some(Command::CompanionForget {
-            request_id: u64::MAX
-        })
-    ));
-    assert!(matches!(
-        from_line::<Command>(r#"{"cmd":"companion_forget"}"#),
-        Some(Command::CompanionForget { request_id: 0 })
-    ));
-    for malformed in [
-        r#"{"cmd":"companion_link","peer_address":"AA:BB:CC:DD:EE:FF","device_id":"001122334455"}"#,
-        r#"{"cmd":"companion_switch","device_id":"001122334455","request_id":1}"#,
-        r#"{"cmd":"companion_switch","target":"windows","device_id":"001122334455","request_id":1}"#,
-        r#"{"cmd":"companion_switch","target":"pc","device_id":"001122334455","request_id":-1}"#,
-        r#"{"cmd":"companion_switch","target":"pc","device_id":"001122334455","request_id":"18446744073709551615"}"#,
-        r#"{"cmd":"companion_forget","request_id":-1}"#,
-        r#"{"cmd":"companion_forget","request_id":"1"}"#,
-    ] {
-        assert!(from_line::<Command>(malformed).is_none(), "{malformed}");
-    }
-}
 
 fn transparency(enabled: bool) -> TransparencySettings {
     TransparencySettings {
@@ -627,29 +524,16 @@ fn main() {
                 lid_open: false,
                 sequence: 2,
             }));
-            for status in companion_statuses() {
-                let line = to_line(&Event::CompanionStatus { status });
-                assert_eq!(
-                    line.lines().count(),
-                    1,
-                    "status errors must remain one NDJSON frame"
-                );
-                assert!(!line.contains(COMPANION_SECRET));
-                lines.push_str(&line);
-            }
             std::fs::write(&args[2], lines).unwrap();
-            println!("Rust: emitted eight lifecycle states, one legacy state, two lid events and two companion events");
+            println!("Rust: emitted eight lifecycle states, one legacy state and two lid events");
         }
         "check" => {
             let text = std::fs::read_to_string(&args[2]).unwrap();
-            let all_lines: Vec<_> = text.lines().collect();
-            assert!(all_lines.len() >= 7);
-            let (lines, companion) = all_lines.split_at(all_lines.len() - 9);
-            check_companion_fixtures(companion);
+            let lines: Vec<_> = text.lines().collect();
             assert_eq!(
                 lines.len(),
                 states.len() + 86,
-                "C# states, legacy state, eighty-one commands and two lid events expected"
+                "C# states, legacy state, 83 commands and two lid events expected"
             );
             for (line, expected) in lines.iter().zip(&states) {
                 let Event::State(actual) = from_line::<Event>(line).expect("C# event must parse")
@@ -998,9 +882,7 @@ fn main() {
             ] {
                 assert!(from_line::<Command>(malformed).is_none(), "{malformed}");
             }
-            println!(
-                "Rust: C# state, microphone, device-setting and companion IPC roundtrips passed"
-            );
+            println!("Rust: C# state, microphone and device-setting IPC roundtrips passed");
         }
         _ => panic!("expected emit or check"),
     }

@@ -8,7 +8,7 @@
                 <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                 <TextBlock x:Name="ConnectionText" FontSize="12" Foreground="{ThemeResource AppleSecondaryBrush}" TextWrapping="Wrap" />
                 <ProgressRing x:Name="PendingRing" Grid.Column="1" Width="20" Height="20" IsActive="False" Visibility="Collapsed"
-                    AutomationProperties.Name="{Binding [Companion_Pending], Source={StaticResource Loc}}" />
+                    AutomationProperties.Name="{Binding [DeviceSetting_Pending], Source={StaticResource Loc}}" />
             </Grid>
             <ComboBox x:Name="DevicePicker" HorizontalAlignment="Stretch" DisplayMemberPath="Serial" SelectedValuePath="Serial"
                 SelectionChanged="Device_Changed" Visibility="Collapsed"
@@ -37,7 +37,53 @@
             </Border>
             <TextBlock x:Name="ErrorText" FontSize="13" Foreground="{ThemeResource AppleSecondaryBrush}" TextWrapping="Wrap"
                 Visibility="Collapsed" AutomationProperties.LiveSetting="Polite" />
-        <StackPanel x:Name="DiagnosticsSection" Spacing="12" Visibility="Collapsed">
+            <StackPanel x:Name="ServicePanel" Spacing="8" Visibility="Collapsed">
+                <Border Style="{StaticResource InsetDivider}" />
+                <TextBlock Text="{Binding [Service_Title], Source={StaticResource Loc}}" FontSize="14" FontWeight="SemiBold" />
+                <ComboBox x:Name="FirmwarePart" HorizontalAlignment="Stretch" SelectionChanged="FirmwarePart_Changed"
+                          AutomationProperties.Name="{Binding [Service_Part], Source={StaticResource Loc}}">
+                    <ComboBoxItem Content="{Binding [Service_Buds], Source={StaticResource Loc}}" />
+                    <ComboBoxItem Content="{Binding [Service_Case], Source={StaticResource Loc}}" />
+                </ComboBox>
+                <TextBlock x:Name="FirmwareVersions" FontSize="13" TextWrapping="Wrap" Visibility="Collapsed" />
+                <TextBlock x:Name="FirmwareStatus" FontSize="13" TextWrapping="Wrap" Foreground="{ThemeResource AppleSecondaryBrush}"
+                           AutomationProperties.LiveSetting="Polite" />
+                <ProgressBar x:Name="FirmwareProgress" Visibility="Collapsed"
+                             AutomationProperties.Name="{Binding [Service_Title], Source={StaticResource Loc}}" />
+                <Border Style="{StaticResource GlassActionGroup}">
+                    <StackPanel>
+                        <Button x:Name="CheckFirmware" Click="CheckFirmware_Click" MinHeight="44" Style="{StaticResource QuietButton}"
+                                Content="{Binding [Service_Check], Source={StaticResource Loc}}" HorizontalAlignment="Stretch" />
+                        <Border x:Name="FirmwareDivider" Style="{StaticResource InsetDivider}" Visibility="Collapsed" />
+                        <Button x:Name="InstallFirmware" Click="InstallFirmware_Click" MinHeight="44" Style="{StaticResource QuietButton}"
+                                HorizontalAlignment="Stretch" Visibility="Collapsed" />
+                    </StackPanel>
+                </Border>
+                <Expander Style="{StaticResource GroupExpander}" Header="{Binding [Service_Tools], Source={StaticResource Loc}}">
+                    <StackPanel Spacing="6">
+                        <Button x:Name="GameBuffer" Tag="buffer" Click="Tool_Click" Style="{StaticResource QuietButton}" MinHeight="44"
+                                HorizontalAlignment="Stretch" Content="{Binding [Service_Buffer], Source={StaticResource Loc}}" />
+                        <Button x:Name="RestartStream" Tag="restart" Click="Tool_Click" Style="{StaticResource QuietButton}" MinHeight="44"
+                                HorizontalAlignment="Stretch" Content="{Binding [Service_Restart], Source={StaticResource Loc}}" />
+                        <Button x:Name="FullCharge" Tag="charge" Click="Tool_Click" Style="{StaticResource QuietButton}" MinHeight="44"
+                                HorizontalAlignment="Stretch" Content="{Binding [Service_Charge], Source={StaticResource Loc}}" />
+                        <Button x:Name="MicTiming" Tag="mic" Click="Tool_Click" Style="{StaticResource QuietButton}" MinHeight="44"
+                                HorizontalAlignment="Stretch" Content="{Binding [Service_Mic], Source={StaticResource Loc}}" />
+                        <StackPanel x:Name="ProfileFiles" Spacing="6">
+                            <Border Style="{StaticResource InsetDivider}" />
+                            <TextBlock Text="{Binding [Service_BackupHelp], Source={StaticResource Loc}}" FontSize="13" TextWrapping="Wrap"
+                                       Foreground="{ThemeResource AppleSecondaryBrush}" />
+                            <Button x:Name="SaveProfile" Tag="backup" Click="Tool_Click" Style="{StaticResource QuietButton}" MinHeight="44"
+                                    HorizontalAlignment="Stretch" Content="{Binding [Service_Backup], Source={StaticResource Loc}}" />
+                            <Button x:Name="CompareProfile" Tag="compare" Click="Tool_Click" Style="{StaticResource QuietButton}" MinHeight="44"
+                                    HorizontalAlignment="Stretch" Content="{Binding [Service_Compare], Source={StaticResource Loc}}" />
+                        </StackPanel>
+                        <TextBlock x:Name="ServiceStatus" Visibility="Collapsed" FontSize="13" TextWrapping="Wrap"
+                                   Foreground="{ThemeResource AppleSecondaryBrush}" AutomationProperties.LiveSetting="Polite" />
+                    </StackPanel>
+                </Expander>
+            </StackPanel>
+            <StackPanel x:Name="DiagnosticsSection" Spacing="12" Visibility="Collapsed">
             <Border Style="{StaticResource InsetDivider}" />
             <Button x:Name="DiagnosticsRefresh" Click="Diagnostics_Click" Style="{StaticResource QuietButton}" HorizontalAlignment="Stretch"
                     Content="{Binding [Dongle_ReadDiagnostics], Source={StaticResource Loc}}" />
@@ -47,9 +93,42 @@
                 <TextBlock x:Name="DiagnosticEncoding" FontSize="13" TextWrapping="Wrap" />
                 <TextBlock x:Name="DiagnosticDrops" FontSize="13" TextWrapping="Wrap" />
                 <TextBlock x:Name="DiagnosticRecovery" FontSize="13" TextWrapping="Wrap" />
+                <TextBlock x:Name="ReceiverTiming" FontSize="13" TextWrapping="Wrap" />
+                <TextBlock x:Name="MotionCounters" FontSize="13" TextWrapping="Wrap" />
             </StackPanel>
+            <TextBlock x:Name="DeliveredRate" FontSize="13" TextWrapping="Wrap" Visibility="Collapsed" />
             <TextBlock Text="{Binding [Dongle_CountersHelp], Source={StaticResource Loc}}" FontSize="13" Foreground="{ThemeResource AppleSecondaryBrush}" TextWrapping="Wrap" />
         </StackPanel>
+            <StackPanel x:Name="ReceiverSection" Visibility="Collapsed" Spacing="8">
+                <Border Style="{StaticResource InsetDivider}" />
+                <TextBlock Text="{Binding [Reports_Title], Source={StaticResource Loc}}" FontSize="14" FontWeight="SemiBold" TextWrapping="Wrap" />
+                <TextBlock Text="{Binding [Reports_Help], Source={StaticResource Loc}}" FontSize="13"
+                           TextWrapping="Wrap" Foreground="{ThemeResource AppleSecondaryBrush}" />
+                <Border Style="{StaticResource GlassActionGroup}">
+                    <StackPanel>
+                        <Button x:Name="ReadReport" Click="ReadReport_Click" Style="{StaticResource QuietButton}"
+                                HorizontalAlignment="Stretch" MinHeight="44">
+                            <TextBlock Text="{Binding [Reports_Read], Source={StaticResource Loc}}" TextWrapping="Wrap" TextAlignment="Center" />
+                        </Button>
+                        <Border Style="{StaticResource InsetDivider}" />
+                        <Button x:Name="OpenReport" Click="OpenReport_Click" Style="{StaticResource QuietButton}"
+                                HorizontalAlignment="Stretch" MinHeight="44">
+                            <TextBlock Text="{Binding [Reports_Open], Source={StaticResource Loc}}" TextWrapping="Wrap" TextAlignment="Center" />
+                        </Button>
+                    </StackPanel>
+                </Border>
+                <TextBlock x:Name="ReportStatus" FontSize="13" TextWrapping="Wrap" Foreground="{ThemeResource AppleSecondaryBrush}"
+                           AutomationProperties.LiveSetting="Polite" />
+                <StackPanel x:Name="ReportHistory" Spacing="8" Visibility="Collapsed">
+                    <ComboBox x:Name="RecordPicker" HorizontalAlignment="Stretch" SelectionChanged="Record_Changed"
+                              AutomationProperties.Name="{Binding [Reports_History], Source={StaticResource Loc}}" />
+                    <TextBlock x:Name="RecordOrigin" FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource AppleSecondaryBrush}" />
+                    <TextBlock x:Name="RecordSummary" FontSize="14" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                    <TextBlock x:Name="RecordHelp" FontSize="13" TextWrapping="Wrap" Foreground="{ThemeResource AppleSecondaryBrush}" />
+                    <Button Click="ClearReports_Click" Style="{StaticResource QuietButton}" HorizontalAlignment="Stretch" MinHeight="44"
+                            Content="{Binding [Reports_Clear], Source={StaticResource Loc}}" />
+                </StackPanel>
+            </StackPanel>
         </StackPanel>
     </Expander>
 </UserControl>

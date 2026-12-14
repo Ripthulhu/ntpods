@@ -604,28 +604,11 @@
   <data name="Playback_LinkCustomHelp" xml:space="preserve"><value>Limite chaque trame compressée, pas le débit moyen. Une limite plus basse laisse moins de place aux détails audio. Les modifications redémarrent brièvement la lecture.</value></data>
   <data name="Playback_GameMode" xml:space="preserve"><value>Mode Jeu</value></data>
   <data name="Playback_GameModeHelp" xml:space="preserve"><value>Réduit la mémoire tampon audio sur les AirPods compatibles. Les modifications peuvent interrompre brièvement le son.</value></data>
-  <data name="Companion.Title" xml:space="preserve"><value>Écouter sur</value></data>
-  <data name="Companion.Phone" xml:space="preserve"><value>Téléphone</value></data>
-  <data name="Companion.ThisPC" xml:space="preserve"><value>Cet ordinateur</value></data>
-  <data name="Companion.Help" xml:space="preserve"><value>Choisissez où connecter vos AirPods.</value></data>
-  <data name="Companion.Pending" xml:space="preserve"><value>Changement d’appareil…</value></data>
-  <data name="Companion.Unavailable" xml:space="preserve"><value>Ouvrez l’application sur le téléphone associé pour changer d’appareil.</value></data>
-  <data name="Companion.Busy" xml:space="preserve"><value>Arrêtez le microphone ou l’appel avant de changer d’appareil.</value></data>
-  <data name="Companion.Failed" xml:space="preserve"><value>Impossible de confirmer le changement. Choisissez un appareil pour réessayer.</value></data>
-  <data name="CompanionSettings.Title" xml:space="preserve"><value>Réglages partagés</value></data>
-  <data name="CompanionSettings.Calls" xml:space="preserve"><value>Prendre les appels sur le téléphone</value></data>
-  <data name="CompanionSettings.CallsHelp" xml:space="preserve"><value>Activez cette option ici et dans LibrePods. Les appels entrants peuvent déplacer les AirPods de ce PC vers le téléphone.</value></data>
-  <data name="CompanionSettings.Return" xml:space="preserve"><value>Revenir au PC après les appels</value></data>
-  <data name="CompanionSettings.ReturnHelp" xml:space="preserve"><value>Revient seulement si l’appel a interrompu ce PC. Reprend le même lecteur uniquement si NTPods l’a mis en pause.</value></data>
-  <data name="CompanionSettings.Popups" xml:space="preserve"><value>Notifications de connexion</value></data>
-  <data name="CompanionSettings.BatteryCache" xml:space="preserve"><value>Conserver les niveaux de batterie après déconnexion</value></data>
-  <data name="CompanionSettings.SaveFailed" xml:space="preserve"><value>Impossible d’enregistrer le réglage. Réessayez.</value></data>
   <data name="ConversationPolicy.Mode" xml:space="preserve"><value>Comportement du volume en conversation</value></data>
   <data name="ConversationPolicy.Absolute" xml:space="preserve"><value>Limiter le volume</value></data>
   <data name="ConversationPolicy.Relative" xml:space="preserve"><value>Réduire le volume d’origine</value></data>
   <data name="ConversationPolicy.Second" xml:space="preserve"><value>Volume de la deuxième phase</value></data>
   <data name="ConversationPolicy.Pause" xml:space="preserve"><value>Mettre la lecture en pause en parlant</value></data>
-  <data name="CompanionSettings.Unavailable" xml:space="preserve"><value>Les réglages partagés sont indisponibles.</value></data>
   <data name="Dongle_Title" xml:space="preserve"><value>AirPods Dongle</value></data>
   <data name="Dongle_OutputHelp" xml:space="preserve"><value>Choisissez « AirPods Dongle » comme sortie audio Windows.</value></data>
   <data name="Dongle_AutoConnect" xml:space="preserve"><value>Connexion automatique</value></data>
@@ -704,46 +687,7 @@
   <data name="Apple.Right" xml:space="preserve"><value>Droite</value></data>
   <data name="Accommodations.ReadOnly" xml:space="preserve"><value>Les modifications sont indisponibles sur cette connexion.</value></data>
   <data name="Dongle_BluetoothAudioPair" xml:space="preserve"><value>Jumeler une source audio Bluetooth…</value></data>
-  <data name="Dongle_BluetoothAudioPairHelp" xml:space="preserve"><value>Rend l’adaptateur détectable pour l’audio d’un téléphone ou PC. Cela ne lie pas le téléphone à NTPods.</value></data>
-  <data name="CompanionSetup_Title" xml:space="preserve"><value>Connexion au téléphone</value></data>
-  <data name="CompanionSetup_AdapterHelp" xml:space="preserve"><value>Reliez LibrePods sur votre téléphone via l’adaptateur Bluetooth de ce PC. Vos AirPods peuvent rester connectés à l’adaptateur USB.</value></data>
-  <data name="CompanionSetup_NotLinked" xml:space="preserve"><value>Aucun téléphone associé</value></data>
-  <data name="CompanionSetup_Connected" xml:space="preserve"><value>Connecté à {0}</value></data>
-  <data name="CompanionSetup_Waiting" xml:space="preserve"><value>En attente de LibrePods sur {0}</value></data>
-  <data name="CompanionSetup_Checking" xml:space="preserve"><value>Vérification de la connexion au téléphone…</value></data>
-  <data name="CompanionSetup_OtherAirPods" xml:space="preserve"><value>Cette connexion au téléphone est configurée pour d’autres AirPods.</value></data>
-  <data name="CompanionSetup_Saving" xml:space="preserve"><value>Mise à jour de la connexion au téléphone…</value></data>
-  <data name="CompanionSetup_Manage" xml:space="preserve"><value>Gérer la connexion au téléphone</value></data>
-  <data name="CompanionSetup_Link" xml:space="preserve"><value>Associer un téléphone</value></data>
-  <data name="CompanionSetup_Unlink" xml:space="preserve"><value>Dissocier le téléphone</value></data>
-  <data name="CompanionSetup_CreateCode" xml:space="preserve"><value>Créer un code d’association</value></data>
-  <data name="CompanionSetup_Done" xml:space="preserve"><value>Terminé</value></data>
-  <data name="CompanionSetup_PhoneStep" xml:space="preserve"><value>Sur votre téléphone, ouvrez LibrePods → Réglages → Connexion au PC → Associer un PC. Sélectionnez ce PC et les mêmes AirPods, puis saisissez les huit chiffres. Gardez cette fenêtre ouverte.</value></data>
-  <data name="CompanionSetup_BackendUnavailable" xml:space="preserve"><value>NTPods se reconnecte. Réessayez lorsqu’il sera prêt.</value></data>
-  <data name="CompanionSetup_SelectAirPods" xml:space="preserve"><value>Sélectionnez vos AirPods dans NTPods avant de créer un code d’association.</value></data>
-  <data name="CompanionSetup_LoadingPhones" xml:space="preserve"><value>Lecture des appareils Bluetooth jumelés…</value></data>
-  <data name="CompanionSetup_NoPhones" xml:space="preserve"><value>Jumelez votre téléphone avec ce PC dans les paramètres Bluetooth, puis revenez ici.</value></data>
-  <data name="CompanionSetup_SelectPhone" xml:space="preserve"><value>Choisissez votre téléphone, puis créez un code pour LibrePods.</value></data>
-  <data name="CompanionSetup_YourPhone" xml:space="preserve"><value>Votre téléphone</value></data>
-  <data name="CompanionSetup_PhoneFallback" xml:space="preserve"><value>votre téléphone</value></data>
-  <data name="CompanionSetup_OpenBluetooth" xml:space="preserve"><value>Ouvrir les paramètres Bluetooth</value></data>
-  <data name="CompanionSetup_Refresh" xml:space="preserve"><value>Actualiser les appareils jumelés</value></data>
-  <data name="CompanionSetup_Code" xml:space="preserve"><value>Code d’association à huit chiffres</value></data>
-  <data name="CompanionSetup_CopyCode" xml:space="preserve"><value>Copier le code d’association</value></data>
-  <data name="CompanionSetup_Copied" xml:space="preserve"><value>Copié</value></data>
-  <data name="CompanionSetup_KeepPrivate" xml:space="preserve"><value>Partagez ce code uniquement avec votre téléphone. Il expire dans deux minutes.</value></data>
-  <data name="CompanionSetup_BluetoothStep" xml:space="preserve"><value>Commencez par jumeler votre téléphone et ce PC dans les paramètres Bluetooth.</value></data>
-  <data name="CompanionSetup_ReplaceHelp" xml:space="preserve"><value>La connexion actuelle est remplacée uniquement si l’association réussit. Le transfert des appels pourra ensuite être réactivé.</value></data>
-  <data name="CompanionSetup_OpenFailed" xml:space="preserve"><value>Ouvrez Paramètres Windows → Bluetooth et appareils pour jumeler votre téléphone.</value></data>
-  <data name="CompanionSetup_CopyFailed" xml:space="preserve"><value>Impossible de copier le code. Saisissez les huit chiffres dans LibrePods.</value></data>
-  <data name="CompanionSetup_LoadFailed" xml:space="preserve"><value>Impossible de lire les appareils jumelés. Vérifiez que le Bluetooth du PC est activé, puis actualisez.</value></data>
-  <data name="CompanionSetup_SaveFailed" xml:space="preserve"><value>Impossible de mettre à jour la connexion au téléphone. Vérifiez les appareils sélectionnés et réessayez.</value></data>
-  <data name="CompanionSetup_Expires" xml:space="preserve"><value>Le code expire dans {0} s.</value></data>
-  <data name="CompanionSetup_Authenticating" xml:space="preserve"><value>Vérification du code et association du téléphone…</value></data>
-  <data name="CompanionSetup_Completed" xml:space="preserve"><value>Téléphone associé. Vous pouvez fermer cette fenêtre.</value></data>
-  <data name="CompanionSetup_Expired" xml:space="preserve"><value>Ce code a expiré. Créez-en un nouveau pour réessayer.</value></data>
-  <data name="CompanionSetup_Cancelled" xml:space="preserve"><value>Ce code n’est plus actif. Créez-en un nouveau pour associer votre téléphone.</value></data>
-  <data name="CompanionSetup_PairingFailed" xml:space="preserve"><value>Impossible d’associer les applications. Vérifiez le Bluetooth et les appareils sélectionnés, puis créez un nouveau code.</value></data>
+  <data name="Dongle_BluetoothAudioPairHelp" xml:space="preserve"><value>Rend l’adaptateur détectable pour l’audio d’un téléphone ou PC.</value></data>
   <data name="Spatial_Title" xml:space="preserve"><value>Audio spatial</value></data>
   <data name="Spatial_Start" xml:space="preserve"><value>Démarrer le suivi de la tête</value></data>
   <data name="Spatial_Calibrate" xml:space="preserve"><value>Calibrer le suivi de la tête</value></data>
@@ -809,4 +753,126 @@
   <data name="Room_OrbitHint" xml:space="preserve"><value>Faites glisser la pièce pour pivoter ou une enceinte pour la déplacer. Utilisez la molette pour zoomer.</value></data>
   <data name="Room_CameraKeys" xml:space="preserve"><value>Utilisez les flèches pour pivoter, plus et moins pour zoomer, et Début pour réinitialiser la vue.</value></data>
   <data name="Spatial_WaitRoute" xml:space="preserve"><value>En attente de la reconnexion de ces AirPods à cet adaptateur.</value></data>
+  <data name="Playback_WaitingForAudio" xml:space="preserve"><value>En attente des réglages audio de l’adaptateur…</value></data>
+  <data name="Playback_GameModeOnFailed" xml:space="preserve"><value>Les AirPods n’ont pas confirmé l’activation du mode Jeu.</value></data>
+  <data name="Playback_GameModeOffFailed" xml:space="preserve"><value>Les AirPods n’ont pas confirmé le retour à la lecture normale.</value></data>
+  <data name="Playback_GameModeRestoring" xml:space="preserve"><value>Rétablissement de la lecture normale…</value></data>
+  <data name="Playback_GameModeUnsupported" xml:space="preserve"><value>Le mode Jeu est indisponible avec cette connexion audio.</value></data>
+  <data name="Playback_GameModePending" xml:space="preserve"><value>En attente de l’activation du mode Jeu…</value></data>
+  <data name="Playback_GameModeActive" xml:space="preserve"><value>Le mode Jeu est actif.</value></data>
+  <data name="Reports_Title" xml:space="preserve"><value>Rapports des AirPods</value></data>
+  <data name="Reports_Help" xml:space="preserve"><value>Lisez un rapport en attente ou ouvrez un fichier .bin ou .json de LibrePods. Les 64 dernières entrées restent uniquement en mémoire.</value></data>
+  <data name="Reports_Read" xml:space="preserve"><value>Lire le rapport en attente</value></data>
+  <data name="Reports_Open" xml:space="preserve"><value>Ouvrir un rapport…</value></data>
+  <data name="Reports_History" xml:space="preserve"><value>Historique des rapports</value></data>
+  <data name="Reports_Clear" xml:space="preserve"><value>Effacer l’historique</value></data>
+  <data name="Reports_Confirm" xml:space="preserve"><value>La lecture d’un rapport peut le supprimer des AirPods. Laissez la lecture audio et le micro en pause. Aucun son ne sera enregistré.</value></data>
+  <data name="Reports_Ready" xml:space="preserve"><value>Les AirPods envoient parfois des rapports de connexions précédentes.</value></data>
+  <data name="Reports_Idle" xml:space="preserve"><value>Pour lire un rapport en attente, connectez les AirPods et arrêtez la lecture, l’enregistrement et le son du téléphone.</value></data>
+  <data name="Reports_Reading" xml:space="preserve"><value>Lecture du rapport…</value></data>
+  <data name="Reports_None" xml:space="preserve"><value>Aucun rapport reçu. Les entrées précédentes restent dans l’historique.</value></data>
+  <data name="Reports_Skipped" xml:space="preserve"><value>Entrées incomplètes ou non prises en charge ignorées · {0}</value></data>
+  <data name="Reports_Loaded" xml:space="preserve"><value>Rapport ajouté à l’historique.</value></data>
+  <data name="Reports_Failed" xml:space="preserve"><value>Impossible de confirmer le rapport. Vérifiez le micrologiciel et la connexion de l’adaptateur.</value></data>
+  <data name="Reports_Invalid" xml:space="preserve"><value>Impossible d’ouvrir ce rapport. Choisissez un fichier .bin ou .json de LibrePods complet de 4 Mo maximum.</value></data>
+  <data name="Reports_Imported" xml:space="preserve"><value>Fichier ouvert le {0}</value></data>
+  <data name="Reports_Received" xml:space="preserve"><value>Lu sur l’adaptateur le {0}</value></data>
+  <data name="Reports_Role" xml:space="preserve"><value>Codes de l’écouteur et du rôle {0} / {1}</value></data>
+  <data name="Reports_HistoryHelp" xml:space="preserve"><value>9B47 · L’heure indique la lecture du rapport par l’app. Codes et valeurs sans unité sont bruts.</value></data>
+  <data name="Reports_TimingHelp" xml:space="preserve"><value>9B47 · Ces compteurs comparent numéros de paquet et de trame audio. Même cinq zéros n’excluent pas des coupures. Le rapport peut concerner un flux antérieur.</value></data>
+  <data name="Reports_Delay" xml:space="preserve"><value>Dernière estimation du récepteur · {0} ms. Le délai d’écoute réel peut varier.</value></data>
+  <data name="Reports_Motion" xml:space="preserve"><value>Mouvement · Code annoncé {0} · Fréquence appliquée {1} Hz&#10;Depuis le démarrage · {2} acceptés · {3} en file USB · {4} retenus faute d’écouteur identifié</value></data>
+  <data name="Reports_NoMotion" xml:space="preserve"><value>Compteurs de mouvement indisponibles.</value></data>
+  <data name="Reports_Delivered" xml:space="preserve"><value>Windows a reçu {0} poses/s</value></data>
+  <data name="Reports_Case" xml:space="preserve"><value>Charge du boîtier</value></data>
+  <data name="Reports_Dsp" xml:space="preserve"><value>Traitement audio</value></data>
+  <data name="Reports_Timing" xml:space="preserve"><value>Synchronisation du récepteur</value></data>
+  <data name="Reports_Audio" xml:space="preserve"><value>Flux audio</value></data>
+  <data name="Reports_Charge" xml:space="preserve"><value>Recharge optimisée</value></data>
+  <data name="Reports_Volume" xml:space="preserve"><value>Volume personnalisé</value></data>
+  <data name="Reports_Connection" xml:space="preserve"><value>Connexion</value></data>
+  <data name="Reports_Conversation" xml:space="preserve"><value>Conversation</value></data>
+  <data name="Reports_Daily" xml:space="preserve"><value>Conversations de la journée</value></data>
+  <data name="Reports_Click" xml:space="preserve"><value>Pression sur la tige</value></data>
+  <data name="Reports_Swipe" xml:space="preserve"><value>Balayage de volume</value></data>
+  <data name="Reports_Unknown" xml:space="preserve"><value>Rapport inconnu</value></data>
+  <data name="Reports_UnknownDetail" xml:space="preserve"><value>Format inconnu.</value></data>
+  <data name="Reports_CaseDetail" xml:space="preserve"><value>Boîtier {0} · {1} min&#10;Gauche {2} · Droit {3} · Source {4}</value></data>
+  <data name="Reports_DspDetail" xml:space="preserve"><value>Dans l’oreille {0} · Erreur hôte {1} · Erreur ANC {2}&#10;Adaptations {3} · Blocages {4}&#10;Bruit brut {5} · Atténuation {6} · Vent {7}</value></data>
+  <data name="Reports_TimingDetail" xml:space="preserve"><value>Durée {0} · Flux {1} · Codec {2}&#10;Paquets silencieux {3} · Forts {4}&#10;Compteurs temporels · {5}&#10;Changements demandés {6} · Terminés {7}</value></data>
+  <data name="Reports_AudioDetail" xml:space="preserve"><value>Durée {0} · Flux {1} · Codec {2}&#10;Mots bruts à 0x73 · {5}</value></data>
+  <data name="Reports_ChargeDetail" xml:space="preserve"><value>Demandes {0} · Sessions {1} · Sans UTC {2}</value></data>
+  <data name="Reports_VolumeDetail" xml:space="preserve"><value>Manuel {0} · Automatique {1}&#10;Hausses {2} · Baisses {3} · Annulations {4}</value></data>
+  <data name="Reports_ConnectionDetail" xml:space="preserve"><value>Événement {0} · État {1} · Liaison {2} · Audio {3}&#10;Appareils {4} · Connexions depuis le démarrage {5}&#10;Délais dépassés {6} · Cause {7} · Depuis le changement {8}</value></data>
+  <data name="Reports_ConversationDetail" xml:space="preserve"><value>Durée {0} s · Motif de fin {1} · Fausses transitions {2}&#10;Silence {3} ms · Changement de mode {4} ms</value></data>
+  <data name="Reports_DailyDetail" xml:space="preserve"><value>Déclenchements {0} · Total {1} s · Pauses {2} ({3} s)&#10;Faux départs {4} · Fausses transitions {5}&#10;Pauses d’appel {6} · Pauses source {7}</value></data>
+  <data name="Reports_ClickDetail" xml:space="preserve"><value>Événement {0} · Action {1} · Erreur {2}&#10;Durée {3} · Force maximale {4}</value></data>
+  <data name="Reports_SwipeDetail" xml:space="preserve"><value>Événement {0} · Action {1} · Erreur {2}&#10;Prédiction {3} · Position {4} → {5}&#10;Force maximale {6} · Balayages consécutifs {7}</value></data>
+  <data name="Reports_NoDelay" xml:space="preserve"><value>Aucun rapport de synchronisation du récepteur.</value></data>
+  <data name="Reports_Zero" xml:space="preserve"><value>Le récepteur a indiqué zéro. Le niveau du tampon est inconnu.</value></data>
+  <data name="Reports_Unconfirmed" xml:space="preserve"><value>NTPods a vérifié ce rapport, mais les AirPods n’ont pas envoyé de confirmation finale. Ce rapport peut réapparaître.</value></data>
+  <data name="Service_Title" xml:space="preserve"><value>Micrologiciel des AirPods</value></data>
+  <data name="Service_Buds" xml:space="preserve"><value>Écouteurs</value></data>
+  <data name="Service_Case" xml:space="preserve"><value>Boîtier de charge</value></data>
+  <data name="Service_Part" xml:space="preserve"><value>Choisir un composant</value></data>
+  <data name="Service_Check" xml:space="preserve"><value>Rechercher des mises à jour</value></data>
+  <data name="Service_Install" xml:space="preserve"><value>Installer {0}…</value></data>
+  <data name="Service_ApplyButton" xml:space="preserve"><value>Installer</value></data>
+  <data name="Service_Verify" xml:space="preserve"><value>Vérifier {0}</value></data>
+  <data name="Service_Checking" xml:space="preserve"><value>Lecture des versions et consultation du catalogue Apple…</value></data>
+  <data name="Service_Current" xml:space="preserve"><value>{0} est la dernière version.</value></data>
+  <data name="Service_Available" xml:space="preserve"><value>La version {0} est disponible.</value></data>
+  <data name="Service_Installed" xml:space="preserve"><value>Version {0} installée et vérifiée.</value></data>
+  <data name="Service_Newer" xml:space="preserve"><value>Une version plus récente est déjà installée.</value></data>
+  <data name="Service_Staged" xml:space="preserve"><value>Une autre mise à jour est prête à être installée. Attendez la fin de son installation avant de réessayer.</value></data>
+  <data name="Service_Version" xml:space="preserve"><value>{0} · {1}</value></data>
+  <data name="Service_StagedVersion" xml:space="preserve"><value>{0} · {1} installée · {2} en attente d’installation</value></data>
+  <data name="Service_Unknown" xml:space="preserve"><value>Inconnu</value></data>
+  <data name="Service_ConfirmBuds" xml:space="preserve"><value>Installer {0} sur les écouteurs ? Gardez les deux écouteurs près du boîtier branché et ouvert. Laissez l’adaptateur branché et la lecture en pause jusqu’à la fin de la vérification.</value></data>
+  <data name="Service_ConfirmCase" xml:space="preserve"><value>Installer {0} sur le boîtier de charge ? Laissez les deux écouteurs dans le boîtier branché. Gardez le couvercle ouvert jusqu’à ce qu’on vous demande de le fermer. La mise à jour peut prendre environ 15 minutes.</value></data>
+  <data name="Service_Signing" xml:space="preserve"><value>Pour signer le micrologiciel du boîtier, Apple reçoit des identifiants de l’appareil, le hachage d’une valeur à usage unique et les mesures de l’image du micrologiciel. Le boîtier peut aussi effacer un rapport de diagnostic en attente.</value></data>
+  <data name="Service_Download" xml:space="preserve"><value>Téléchargement et vérification du paquet Apple…</value></data>
+  <data name="Service_Transfer" xml:space="preserve"><value>Transfert du micrologiciel en cours. Laissez le boîtier ouvert et l’adaptateur branché.</value></data>
+  <data name="Service_Preflight" xml:space="preserve"><value>Vérification du service de signature d’Apple…</value></data>
+  <data name="Service_Sign" xml:space="preserve"><value>Demande et vérification de la signature d’Apple…</value></data>
+  <data name="Service_Apply" xml:space="preserve"><value>Installation du micrologiciel en cours. Laissez l’adaptateur branché.</value></data>
+  <data name="Service_Readback" xml:space="preserve"><value>Lecture des versions installées…</value></data>
+  <data name="Service_Reconnect" xml:space="preserve"><value>En attente de la reconnexion des mêmes AirPods pour la vérification…</value></data>
+  <data name="Service_CaseData" xml:space="preserve"><value>Le boîtier reçoit le programme interne. Fermez le couvercle et laissez le boîtier branché.</value></data>
+  <data name="Service_CloseCase" xml:space="preserve"><value>Laissez le boîtier fermé et branché pendant 15 minutes. Puis rouvrez-le et reconnectez les deux écouteurs. La vérification attendra jusqu’à 20 minutes.</value></data>
+  <data name="Service_Unconfirmed" xml:space="preserve"><value>L’installation n’a pas été confirmée. Reconnectez les mêmes AirPods et vérifiez la version installée avant de réessayer.</value></data>
+  <data name="Service_Unavailable" xml:space="preserve"><value>Ce modèle ou le micrologiciel de l’adaptateur ne prend pas en charge cette action.</value></data>
+  <data name="Service_Idle" xml:space="preserve"><value>Mettez la lecture en pause et cessez d’utiliser le micro. Arrêtez l’audio spatial avant la mise à jour.</value></data>
+  <data name="Service_Ready" xml:space="preserve"><value>Vérifiez les écouteurs et le boîtier de charge séparément. Gardez le couvercle ouvert.</value></data>
+  <data name="Service_Busy" xml:space="preserve"><value>L’adaptateur est occupé. Mettez la lecture en pause, cessez d’utiliser le micro et réessayez.</value></data>
+  <data name="Service_Missing" xml:space="preserve"><value>Gardez les deux écouteurs à proximité et le boîtier ouvert. Si un composant manque, reconnectez les AirPods.</value></data>
+  <data name="Service_Changed" xml:space="preserve"><value>L’appareil sélectionné ou la mise à jour a changé. Relancez la vérification.</value></data>
+  <data name="Service_Network" xml:space="preserve"><value>Impossible de joindre Apple. Vérifiez votre connexion et réessayez.</value></data>
+  <data name="Service_Failed" xml:space="preserve"><value>L’opération n’a pas abouti. Vérifiez la connexion de l’adaptateur et des AirPods.</value></data>
+  <data name="Service_Buffer" xml:space="preserve"><value>Tampon du mode Jeu</value></data>
+  <data name="Service_BufferHelp" xml:space="preserve"><value>Avec 60 ms, la lecture dispose de plus de marge pour se rétablir. Une valeur plus faible peut réduire la latence et augmenter les coupures. Mettez la lecture en pause avant d’enregistrer.</value></data>
+  <data name="Service_Save" xml:space="preserve"><value>Enregistrer</value></data>
+  <data name="Service_BufferSet" xml:space="preserve"><value>L’adaptateur a confirmé un tampon de {0} ms pour le mode Jeu.</value></data>
+  <data name="Service_Restart" xml:space="preserve"><value>Redémarrer l’audio</value></data>
+  <data name="Service_Restarted" xml:space="preserve"><value>L’adaptateur a redémarré l’audio stéréo sans changer de connexion.</value></data>
+  <data name="Service_Charge" xml:space="preserve"><value>Charger à 100 %</value></data>
+  <data name="Service_ChargeHelp" xml:space="preserve"><value>Autoriser la charge complète pendant quatre heures sans désactiver la recharge optimisée de la batterie ? La prévision de charge actuelle sera aussi effacée.</value></data>
+  <data name="Service_ChargeSent" xml:space="preserve"><value>L’adaptateur a envoyé la demande de charge complète pour quatre heures. La charge n’a pas été confirmée.</value></data>
+  <data name="Service_Wait" xml:space="preserve"><value>En attente de l’adaptateur…</value></data>
+  <data name="Service_Backup" xml:space="preserve"><value>Enregistrer le profil auditif</value></data>
+  <data name="Service_Compare" xml:space="preserve"><value>Comparer le profil auditif</value></data>
+  <data name="Service_BackupHelp" xml:space="preserve"><value>Choisissez un dossier privé pour la sauvegarde non chiffrée. Ces actions ne modifient pas le profil des AirPods.</value></data>
+  <data name="Service_Saved" xml:space="preserve"><value>Profil auditif enregistré et vérifié.</value></data>
+  <data name="Service_Match" xml:space="preserve"><value>Le profil enregistré correspond à celui de vos AirPods.</value></data>
+  <data name="Service_Different" xml:space="preserve"><value>Le profil enregistré diffère de celui de vos AirPods. Aucun réglage n’a été modifié.</value></data>
+  <data name="Service_Mic" xml:space="preserve"><value>Synchronisation du micro</value></data>
+  <data name="Service_MicRead" xml:space="preserve"><value>{0} paquets · {1} trames décodées · {2} trames publiées · {3} changements de rôle</value></data>
+  <data name="Service_Tools" xml:space="preserve"><value>Outils de l’adaptateur</value></data>
+  <data name="Service_Unverified" xml:space="preserve"><value>L’adaptateur n’a pas confirmé la demande. Vérifiez le réglage actuel avant de réessayer.</value></data>
+  <data name="Service_SigningFailed" xml:space="preserve"><value>Impossible de vérifier la réponse d’Apple à la demande de signature. La mise à jour du boîtier reste à confirmer.</value></data>
+  <data name="Service_PackageFailed" xml:space="preserve"><value>Impossible de vérifier le paquet du micrologiciel. Aucune mise à jour n’a été envoyée.</value></data>
+  <data name="Service_FirmwareRequired" xml:space="preserve"><value>Mettez à jour le micrologiciel de l’adaptateur USB pour pouvoir mettre à jour les AirPods.</value></data>
+  <data name="Service_Testing" xml:space="preserve"><value>La procédure de mise à jour de ce modèle a uniquement été testée par simulation logicielle.</value></data>
+  <data name="Service_Retry" xml:space="preserve"><value>Réessayer {0}…</value></data>
+  <data name="Service_RetryHelp" xml:space="preserve"><value>Le boîtier indique encore l’ancienne version après la reconnexion. Une nouvelle demande d’installation sera envoyée.</value></data>
 </root>

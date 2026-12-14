@@ -2,7 +2,7 @@ use crate::{device_settings, Command, Ctx, Event};
 use ntpods_ipc::{CompanionPreference, CompanionPreferences, ConversationPolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::{io, path::PathBuf};
 
 pub const KEYS: &[&str] = &[
@@ -11,8 +11,6 @@ pub const KEYS: &[&str] = &[
     "conversation_policy",
     "connection_popup_enabled",
     "cache_disconnected_battery",
-    "call_takeover_enabled",
-    "call_return_enabled",
     "desired_microphone_side",
     "desired_ear_detection",
     "desired_noise_modes_cycle",
@@ -28,6 +26,8 @@ pub const KEYS: &[&str] = &[
 struct Saved {
     host: BTreeMap<String, CompanionPreference>,
     devices: BTreeMap<String, BTreeMap<String, CompanionPreference>>,
+    // Keep retired fields readable so upgrading never discards the board selection or local settings.
+    #[serde(default)]
     local_call_consent: bool,
     #[serde(default)]
     observed: BTreeMap<String, CompanionPreference>,
@@ -37,24 +37,13 @@ struct Saved {
 
 pub struct Store {
     saved: Saved,
-    dirty: BTreeSet<String>,
-    pub peer_prefs: bool,
-    pub peer_calls: bool,
     error: Option<String>,
     storage: Option<PathBuf>,
     migrate_legacy: bool,
 }
 
-pub enum Merge {
-    Applied,
-    Unchanged,
-    Stale(CompanionPreference),
-    Unsupported,
-    Failed,
-}
-
 fn invalid() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "Invalid shared preference")
+    io::Error::new(io::ErrorKind::InvalidData, "Invalid local preference")
 }
 fn path() -> io::Result<PathBuf> {
     Ok(
@@ -160,20 +149,17 @@ impl Store {
                 .ok()
                 .filter(valid_saved)
                 .unwrap_or_else(|| {
-                    error = Some("Shared preferences could not be read.".into());
+                    error = Some("Local preferences could not be read.".into());
                     Saved::default()
                 }),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Saved::default(),
             _ => {
-                error = Some("Shared preferences could not be read.".into());
+                error = Some("Local preferences could not be read.".into());
                 Saved::default()
             }
         };
         let mut store = Self {
             saved,
-            dirty: BTreeSet::new(),
-            peer_prefs: false,
-            peer_calls: false,
             error,
             storage,
             migrate_legacy,
@@ -193,7 +179,7 @@ impl Store {
                 .insert("theme".into(), record("theme", json!(theme)));
             if store.persist().is_err() {
                 store.saved.host.remove("theme");
-                store.error = Some("Shared preferences could not be saved.".into());
+                store.error = Some("Local preferences could not be saved.".into());
             }
         }
         store
@@ -236,8 +222,6 @@ impl Store {
             ),
             ("connection_popup_enabled", json!(true)),
             ("cache_disconnected_battery", json!(true)),
-            ("call_takeover_enabled", json!(false)),
-            ("call_return_enabled", json!(true)),
         ] {
             entries.insert(key.into(), record(key, value));
         }
@@ -307,9 +291,9 @@ impl Store {
         CompanionPreferences {
             device_id: (address != 0).then(|| device(address)),
             records: self.records(address),
-            local_call_consent: self.saved.local_call_consent,
-            peer_prefs: self.peer_prefs,
-            peer_calls: self.peer_calls,
+            local_call_consent: false,
+            peer_prefs: false,
+            peer_calls: false,
             error: self.error.clone(),
         }
     }
@@ -319,7 +303,7 @@ impl Store {
         key: &str,
         value: Value,
     ) -> io::Result<CompanionPreference> {
-        if !valid(key, &value) {
+        if !KEYS.contains(&key) || !valid(key, &value) {
             return Err(invalid());
         }
         if self.error.is_some() || !global(key) && address == 0 {
@@ -366,134 +350,7 @@ impl Store {
             }
             return Err(error);
         }
-        self.dirty.insert(key.into());
         Ok(new)
-    }
-    pub fn merge(&mut self, address: u64, incoming: CompanionPreference) -> io::Result<Merge> {
-        if !valid(&incoming.key, &incoming.value) || rank(&incoming).is_none() {
-            return Err(invalid());
-        }
-        if self.error.is_some() || !global(&incoming.key) && address == 0 {
-            return Err(invalid());
-        }
-        self.ensure_device(address)?;
-        let old = self.get(address, &incoming.key).cloned();
-        let observed_key = format!(
-            "{}:{}",
-            if global(&incoming.key) {
-                "global".into()
-            } else {
-                device(address)
-            },
-            incoming.key
-        );
-        if let Some(observed) = self.saved.observed.get(&observed_key) {
-            match rank(&incoming).cmp(&rank(observed)) {
-                std::cmp::Ordering::Less => return Ok(Merge::Stale(observed.clone())),
-                std::cmp::Ordering::Equal if incoming.value != observed.value => {
-                    return Err(invalid())
-                }
-                _ => {}
-            }
-        }
-        if let Some(old) = &old {
-            match rank(&incoming).cmp(&rank(old)) {
-                std::cmp::Ordering::Less => return Ok(Merge::Stale(old.clone())),
-                std::cmp::Ordering::Equal if incoming.value == old.value => {
-                    return Ok(Merge::Unchanged)
-                }
-                std::cmp::Ordering::Equal => return Err(invalid()),
-                _ => {}
-            }
-        }
-        self.put(address, incoming.clone());
-        if self.persist().is_err() {
-            if let Some(old) = old {
-                self.put(address, old);
-            } else {
-                self.remove(address, &incoming.key);
-            }
-            return Ok(Merge::Failed);
-        }
-        Ok(Merge::Applied)
-    }
-    pub fn receive(
-        &mut self,
-        address: u64,
-        incoming: CompanionPreference,
-        supported: bool,
-    ) -> io::Result<Merge> {
-        if !valid(&incoming.key, &incoming.value) || rank(&incoming).is_none() {
-            return Err(invalid());
-        }
-        // Local corruption/capacity/I/O failure is not a peer schema failure.
-        if self.ensure_device(address).is_err() {
-            return Ok(Merge::Failed);
-        }
-        if supported {
-            return self.merge(address, incoming);
-        }
-        match self.observe_unsupported(address, &incoming) {
-            Ok(()) => Ok(Merge::Unsupported),
-            Err(error) if error.kind() == io::ErrorKind::InvalidData => Err(error),
-            Err(_) => Ok(Merge::Failed),
-        }
-    }
-    pub fn take_dirty(&mut self, address: u64) -> Vec<CompanionPreference> {
-        std::mem::take(&mut self.dirty)
-            .into_iter()
-            .filter_map(|key| self.get(address, &key).cloned())
-            .collect()
-    }
-    pub fn observe_unsupported(
-        &mut self,
-        address: u64,
-        incoming: &CompanionPreference,
-    ) -> io::Result<()> {
-        if self.error.is_some()
-            || !valid(&incoming.key, &incoming.value)
-            || rank(incoming).is_none()
-            || !global(&incoming.key) && address == 0
-        {
-            return Err(invalid());
-        }
-        self.ensure_device(address)?;
-        if let Some(old) = self.get(address, &incoming.key) {
-            if rank(old) == rank(incoming) && old.value != incoming.value {
-                return Err(invalid());
-            }
-        }
-        let key = format!(
-            "{}:{}",
-            if global(&incoming.key) {
-                "global".into()
-            } else {
-                device(address)
-            },
-            incoming.key
-        );
-        let old = self.saved.observed.get(&key).cloned();
-        if let Some(old) = old.as_ref() {
-            if rank(old) == rank(incoming) && old.value != incoming.value {
-                return Err(invalid());
-            }
-            if rank(old) >= rank(incoming) {
-                return Ok(());
-            }
-        }
-        self.saved.observed.insert(key.clone(), incoming.clone());
-        if let Err(e) = self.persist() {
-            if let Some(old) = old {
-                self.saved.observed.insert(key, old);
-            } else {
-                self.saved.observed.remove(&key);
-            }
-            return Err(io::Error::new(io::ErrorKind::Other, e));
-        }
-        Ok(())
-    }
-    pub fn consent(&self) -> bool {
-        self.saved.local_call_consent
     }
     pub fn selected_dongle(&self) -> Option<&str> {
         self.saved.selected_dongle.as_deref()
@@ -505,18 +362,6 @@ impl Store {
         let old = self.saved.selected_dongle.replace(serial.into());
         if let Err(error) = self.persist() {
             self.saved.selected_dongle = old;
-            return Err(error);
-        }
-        Ok(())
-    }
-    pub fn set_consent(&mut self, enabled: bool) -> io::Result<()> {
-        if self.error.is_some() {
-            return Err(invalid());
-        }
-        let old = self.saved.local_call_consent;
-        self.saved.local_call_consent = enabled;
-        if let Err(error) = self.persist() {
-            self.saved.local_call_consent = old;
             return Err(error);
         }
         Ok(())
@@ -745,7 +590,7 @@ pub fn record_control(ctx: &Ctx, address: u64, id: u8, n: u32) {
             .is_err()
         {
             ctx.state.lock().unwrap().device_settings_error =
-                Some("Sent the setting, but could not save its shared choice.".into());
+                Some("Sent the setting, but could not save the choice locally.".into());
         }
         publish(ctx);
     }
@@ -758,7 +603,7 @@ pub fn record_allow_off(ctx: &Ctx, address: u64, on: bool) {
     );
     if saved.is_err() {
         ctx.state.lock().unwrap().device_settings_error =
-            Some("Sent the setting, but could not save its shared choice.".into());
+            Some("Sent the setting, but could not save the choice locally.".into());
     }
     publish(ctx);
 }
@@ -809,40 +654,17 @@ pub fn apply_local(ctx: &Ctx, cmd: &Command) -> bool {
             None,
             0,
         ),
-        Command::CompanionCallConsent {
-            enabled,
-            device_id,
-            request_id,
-        } => {
-            let _actions = ctx.companion_actions.lock().unwrap();
-            let address = selected_address(ctx).filter(|address| *address != 0);
-            let ok = address.is_some() && u64::from_str_radix(device_id, 16).ok() == address
-                && ctx
-                    .companion_preferences
-                    .lock()
-                    .unwrap()
-                    .set_consent(*enabled)
-                    .is_ok();
-            if ok {
-                crate::companion::microphone_started(ctx);
-            }
-            ctx.send_event(&Event::CommandResult {
-                command: "companion_call_consent".into(),
-                request_id: *request_id,
-                ok,
-                message: if ok {
-                    "Call consent updated."
-                } else {
-                    "Call consent could not be saved."
-                }
-                .into(),
-            });
+        // The Windows client still uses this wire name to request local preferences.
+        Command::CompanionStatus => {
             publish(ctx);
             return true;
         }
         _ => return false,
     };
-    let _actions = ctx.companion_actions.lock().unwrap();
+    if !KEYS.contains(&key) {
+        return false;
+    }
+    let _actions = ctx.local_actions.lock().unwrap();
     let address = if desired(key) { Some(ctx.mac()) } else { selected_address(ctx) };
     let current = (global(key) || address.is_some_and(|address| address != 0)) &&
         device_id.is_none_or(|id| u64::from_str_radix(id, 16).ok() == address);
@@ -857,18 +679,15 @@ pub fn apply_local(ctx: &Ctx, cmd: &Command) -> bool {
     };
     if outcome.is_ok() {
         apply(ctx, key, &value);
-        if matches!(key, "call_takeover_enabled" | "call_return_enabled") {
-            crate::companion::microphone_started(ctx);
-        }
     }
     ctx.send_event(&Event::CommandResult {
         command: "companion_set_preference".into(),
         request_id,
         ok: outcome.is_ok(),
         message: if outcome.is_ok() {
-            "Shared preference saved."
+            "Local preference saved."
         } else {
-            "Shared preference could not be saved or is unsupported."
+            "Local preference could not be saved or is unsupported."
         }
         .into(),
     });
@@ -915,7 +734,7 @@ fn valid_saved(saved: &Saved) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                 && u64::from_str_radix(address, 16).is_ok_and(|n| n > 0 && n <= 0xffff_ffff_ffff)
-                && entries.len() <= KEYS.len()
+                && entries.len() <= KEYS.len() + 2
                 && entries.iter().all(|(key, r)| {
                     !global(key) && key == &r.key && valid(key, &r.value) && rank(r).is_some()
                 })

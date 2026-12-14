@@ -81,8 +81,9 @@
                             <TextBlock Text="{Binding [Playback_GameMode], Source={StaticResource Loc}}" Style="{StaticResource DeviceLabel}" VerticalAlignment="Center" />
                             <ToggleSwitch x:Name="PlaybackGameModeSwitch" Grid.Column="1" Style="{StaticResource SettingToggle}" VerticalAlignment="Center"
                                           AutomationProperties.Name="{Binding [Playback_GameMode], Source={StaticResource Loc}}"
-                                          AutomationProperties.HelpText="{Binding [Playback_GameModeHelp], Source={StaticResource Loc}}" Toggled="PlaybackGameMode_Toggled" />
-                            <TextBlock Grid.Row="1" Grid.ColumnSpan="2" Text="{Binding [Playback_GameModeHelp], Source={StaticResource Loc}}" Style="{StaticResource DeviceStatus}" />
+                                          Toggled="PlaybackGameMode_Toggled" />
+                            <TextBlock x:Name="PlaybackGameModeHelp" Grid.Row="1" Grid.ColumnSpan="2"
+                                       Style="{StaticResource DeviceStatus}" AutomationProperties.LiveSetting="Polite" />
                         </Grid>
                         <TextBlock x:Name="PlaybackError" Style="{StaticResource DeviceStatus}" Visibility="Collapsed"
                                    AutomationProperties.LiveSetting="Polite" />

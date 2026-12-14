@@ -8,8 +8,15 @@ internal static class DongleChecks
     {
         var result = new List<string>();
         var lines = File.ReadAllLines(input);
-        if (lines.Length != 2) throw new InvalidOperationException("Expected connected and removed dongle states.");
-        foreach (string line in lines)
+        if (lines.Length != 3 || Wire.ParseEvent(lines[2]) is not DaemonEvent.ReceiverReport {
+                Session: ulong.MaxValue, Generation: uint.MaxValue, RequestId: 91, Report.Skipped: 0, Report.CompletionUnconfirmed: true } report ||
+            report.Report.Rows.Single().Fields["force_peak"] != -34)
+            throw new InvalidOperationException("The selected dongle's signed diagnostic data must survive IPC.");
+        var stale = JsonNode.Parse(lines[2])!.AsObject();
+        stale["generation"] = "1";
+        if (Wire.ParseEvent(stale.ToJsonString()) is not null)
+            throw new InvalidOperationException("Never accept or throw on a malformed report generation.");
+        foreach (string line in lines.Take(2))
         {
             var state = (Wire.ParseEvent(line) as DaemonEvent.State)?.Snapshot
                 ?? throw new InvalidOperationException("USB state did not parse.");
@@ -77,6 +84,7 @@ internal static class DongleChecks
             new SetDongleAudioProfileCmd { Codec = 3, Variable = true, Bitrate = 174000 },
             new GetDonglePerformanceCmd(),
             new SetDongleReconnectPolicyCmd { Automatic = false },
+            new ReadDongleReportCmd { RequestId = 91 },
         ];
         foreach (object command in healthCommands)
             result.Add(Wire.ToLine(new DongleHealthCmd { Session = ulong.MaxValue, Generation = uint.MaxValue, Command = command }).TrimEnd('\n'));

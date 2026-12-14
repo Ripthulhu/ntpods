@@ -2,9 +2,8 @@
 
 Profile Fast Connect (PFC) bundles Bluetooth profile discovery and setup into
 a short exchange. It assigns L2CAP channels directly, bypassing their normal
-connection/configuration requests. NTPods currently uses Windows' ordinary
-L2CAP channels; the [decoder](../windows/docs/pfc_decode.py) described here is
-an offline analysis tool.
+connection/configuration requests. Use the [offline decoder](../windows/docs/pfc_decode.py)
+to compare saved Apple traffic. The Pico owns the active Bluetooth link.
 
 Evidence includes AirPods Pro 3 connections on firmware 9A348 and Tahoe
 26.7.1 (25G241), plus that guest's `bluetoothd`. Captures cover both setup and
@@ -154,107 +153,8 @@ latency eligibility checks before common audio setup at `0x100448FB2`.
 This static path establishes no PFC-specific buffer setting or bypass of the
 Start response; the captures do not verify the playback exchange on the wire.
 
-## Windows boundary
-
-[`BRB_L2CA_PING`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/bthddi/ns-bthddi-_brb_l2ca_ping)
-can send Echo payloads and return their replies. WDK 10.0.26100 defines
-`MAX_L2CAP_PING_DATA_LENGTH` as 44 bytes, which fits the captured discovery.
-However, the discovery handler already creates channel state. A zero CID or
-empty service selection has not been established as a harmless query.
-
-[`BRB_L2CA_OPEN_CHANNEL`](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/bthddi/ns-bthddi-_brb_l2ca_open_channel)
-takes a PSM and negotiates a Windows-owned channel, returning an opaque handle.
-The documented interface cannot adopt PFC's chosen local/remote CIDs or mark
-a channel open without negotiation. The documented
-[callback indications](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/bthddi/ne-bthddi-_indication_code)
-also provide no hook for unsolicited Echo requests, which initiate all three
-saved sessions.
-
-Full PFC therefore needs integration below the current profile-driver API,
-including CID ownership, channel cleanup and packet routing. Injecting Echo
-bytes alone would leave Windows without the channel state needed to use the
-reply. A transport filter would also have to coordinate HCI controller credits
-with BthPort. No runtime PFC probe or driver path is enabled in NTPods.
-
-Normal pause/resume already reuses the selected endpoint and configuration.
-PFC's effect on repeated `START` response time remains unverified. NTPods logs
-request send time separately from response wait, which includes processing
-incoming peer commands and is not a radio-only measurement.
-
-## Relationship to Windows Swift Pair
-
-[Swift Pair](https://learn.microsoft.com/en-us/windows-hardware/design/component-guidelines/bluetooth-swift-pair)
-provides nearby discovery and a Windows pairing notification. It provides no PFC
-channel control or reduction in an active stream's delay.
-
-Swift Pair requires a Microsoft manufacturer advertisement (`0x0006`) while the
-peripheral is in pairing mode. Its BR/EDR-only format includes the Classic address;
-the dual-mode format instead requires Secure Connections on both LE and BR/EDR,
-with Windows pairing over LE and deriving the Classic keys. The LE address must
-remain stable during the Swift Pair session. The identifying information must be
-in the advertisement itself, since Windows does not request a scan response.
-
-AirPods proximity reports use Apple manufacturer data (`0x004C`, type `0x07`)
-from a private LE address. The [battery decoder](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#battery-over-aap-and-ble)
-resolves the address and decodes battery data using keys from an existing paired
-AAP connection. Public fields in a complete `07 19`, subtype `01` record are:
-
-| Bytes, relative to `07 19` | Field |
-| --- | --- |
-| 3–4 | Model, big-endian |
-| 5, mask `0x44` | Either bit set means lid state is present |
-| 8, mask `0x08` | Set means closed |
-
-NTPods offers pairing on an explicit open report from a known earbud model.
-These fields do not establish battery readings or device identity.
-
-Before pairing, a matching model, name or signal strength does not establish
-which Classic device sent an advertisement. Two Pro 3 captures also contain
-public-address subtype `07` reports whose address matches the Classic peer, but
-no verified field links those reports to an earlier private subtype `01` report.
-Subtype `07` does not share the normal lid/battery layout and is excluded here.
-
-Native Swift Pair requires the peripheral's Microsoft payload; PFC supplies no
-such advertisement. Windows' [advertisement publisher](https://learn.microsoft.com/en-us/uwp/api/windows.devices.bluetooth.advertisement.bluetoothleadvertisementpublisher)
-transmits local advertisements and cannot submit a received Apple advertisement
-to Swift Pair. No route with unchanged AirPods firmware has been demonstrated.
-A relay remains untested, including device identity, pairing-mode lifetime and
-radio behavior.
-
-### NTPods pairing
-
-NTPods uses ordinary Windows pairing and profile setup, with no PFC, native Swift
-Pair integration or advertisement relay. A
-[Classic pairing-state selector](https://learn.microsoft.com/en-us/uwp/api/windows.devices.bluetooth.bluetoothdevice.getdeviceselectorfrompairingstate)
-and `DeviceWatcher` enumerate Windows `AssociationEndpoint` devices. Names are
-discovery hints and are never converted into addresses. After pairing, the backend
-verifies the selected Classic device's paired status and AAP service before
-connecting; it cannot fall back to an older pair.
-
-| Entry point | Selection and timing |
-| --- | --- |
-| Header menu: Pair AirPods | Native dialog with a manual list, including renamed devices. Discovery lasts 30 seconds; Search again restarts it. Removed or newly paired devices leave the list. |
-| Public open-lid report | Shows the card before the pairing gesture. Connect shows model-specific instructions and discovers Classic endpoints. A candidate must have AirPods in its name, pass the device-class filter and remain the sole match for two seconds; Windows may delay enumeration completion. Multiple matches wait for other cases to close. |
-| Background Classic discovery | Runs for 15 seconds, pauses for 45 seconds, including in the tray. An AirPods endpoint opens the card at most once per device per app session; Connect pairs that endpoint. Discovery pauses while a card or dialog is open, during microphone use, and during shutdown. |
-| Pairing request | One 60-second deadline covers card discovery and pairing. Temporary not-ready, connection and authentication failures retry the same endpoint every two seconds while gesture instructions remain visible. Manual pairing also times out after 60 seconds. |
-| Card lifetime | Dismisses after 20 seconds, paused during interaction or pairing. Closing the card cancels its request. A closed-lid report cancels only the lid invitation for that model; reopening can offer pairing again. |
-
-Known non-headphone device classes are excluded from automatic selection.
-Renamed devices without AirPods in their name use the manual dialog. A public lid
-report supplies only the model hint; Windows discovery supplies the endpoint.
-Invitations are bounded by model and lid visit to avoid duplicate cards from two
-buds. Public lid reports need no saved keys. Reports resolved to the selected
-paired device retain battery and reconnection handling; existing pairs use
-Connect. LE scanning pauses during microphone capture or uplink, and scanning
-while connected remains opt-in.
-
-`DeviceInformation.Pairing.Custom.PairAsync` accepts `ConfirmOnly` for the chosen
-endpoint while the request is active. It accepts no PIN ceremonies, removes no
-existing pairings, and detaches its handler on completion or cancellation. Basic
-`DeviceInformationPairing.PairAsync` is
-[unsupported in desktop apps](https://learn.microsoft.com/en-us/windows/apps/desktop/modernize/winrt-api-desktop-app-support#methods).
-The [custom pairing API](https://learn.microsoft.com/en-us/windows/apps/develop/devices-sensors/pair-devices#custom-pairing)
-lets the desktop app supply that confirmation handler.
+[Earlier Windows comparisons](https://github.com/Ripthulhu/ntpods/blob/93419b876d5cb438c8b589fdeff7f51cce948c96/docs/APPLE-FAST-CONNECT.md#windows-boundary)
+describe differences between PFC and Swift Pair.
 
 ## Decode a capture
 

@@ -28,8 +28,8 @@ Use the same selection highlight for every member of a group. Keep speaker
 labels individually selectable when a wide stereo pair overlaps the sides.
 Firmware counters appear when experimental controls are enabled.
 
-Use the shared acrylic capsule for Back, More, Connect and phone setup. Pairing
-and handoff actions each share a single outlined material. Keep settings and
+Use the shared acrylic capsule for Back, Settings and Connect. Pairing
+actions share a single outlined material. Keep settings and
 battery information on the content layer. A 16-DIP scroll-edge fade belongs
 below the fixed header and must pass pointer input through to the list.
 High contrast removes that fade and uses the user's system colors. Switch
@@ -55,14 +55,14 @@ appearance. The listening rail remains outside any group and retains its glass.
 Follow the common order: Name, Hearing Health, Listening Mode, Heart Rate, Press
 and Hold AirPods, Call Controls, Audio, ear detection, Microphone Mode, sleep
 pause, Optimized Charge Limit, Accessibility, Off Listening Mode and About.
-Omit unsupported features. Place companion, Windows volume, playback, microphone,
+Omit unsupported features. Place Windows volume, playback, microphone,
 sensors and checks below these sections under NTPods. Keep one instance of each
 control and preserve its pending and cleanup behavior. Use real subpages with a
 round Back action and centered title. The header gear opens app settings in one
-step. A connected native device with additional actions uses More in that slot.
+step.
 The dongle shows the pair name in the header, with the editable Name row reserved
 for routes that support renaming. App Settings starts with appearance and local
-preferences, followed by phone linking.
+preferences.
 
 The scroll area spans the window, including its margins. Keep the scrollbar at
 the window edge. Reserve the main status/action row so Connect or Repair cannot
@@ -134,39 +134,14 @@ Allow Off setting; hide it while Adaptive is expanded. Keep requested and
 confirmed values separate, coalesce changes during dragging and send the final
 value on release. Preserve the geometry and motion documented in DESIGN.md.
 
-## Listen on
-
-Keep Phone connection discoverable in App Settings and as a navigation row under
-NTPods. Its setup distinguishes the phone-to-PC Windows Bluetooth bond from
-the app link. Use the existing native dialog, paired-phone picker, Bluetooth
-settings action and clear code-copy step, with one explicit provisioning action.
-Keep temporary linking codes out of logs, persistent UI state, clipboard history
-and roaming. Waiting for LibrePods is separate from authenticated connection.
-The corresponding LibrePods setting is PC connection.
+## Selected dongle
 
 The selected route supplies the main header and battery hero, including independent
 reading ages. Header Connect uses the selected dongle's guarded request when
-appropriate. Collapse dongle-specific controls and diagnostics together; show the
+appropriate. Collapse dongle-specific controls and diagnostics together. Show the
 board picker when selection is ambiguous or missing. Label Bluetooth audio-source
-pairing separately from linking LibrePods. Do not repeat ordinary batteries,
+pairing separately from AirPods pairing. Do not repeat ordinary batteries,
 listening modes or reconnect actions inside the dongle group.
-
-Place the compact card below the common device sections, under NTPods, for a
-linked phone matching the selected pair. Reuse `Card`, `GlassActionGroup` and `QuietButton`:
-12 DIP card padding, equal destination columns with an 8 DIP gap, and Phone and
-This PC actions with native icons, wrapping 14-DIP labels and 48-DIP minimum
-height. Keep both actions neutral; neither indicates the current audio owner.
-Reserve a 20-DIP progress slot beside the title so transfer progress does not
-shift the content. Animate it only during an active transfer. Routine pending,
-busy and unavailable guidance belongs in tooltips and accessible help. Show an
-unconfirmed switch once as an inline error.
-
-Use companion-link readiness independently of PC audio ownership. Require the
-selected pair and current session; disable actions during microphone use,
-pending playback changes or a transfer. Clear pending requests on pair or session
-changes and accept only matching results. After 80 seconds without a result,
-request fresh status once before allowing another explicit choice. Never retry
-the audio transfer automatically.
 
 ## State changes
 

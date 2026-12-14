@@ -1,5 +1,8 @@
 # Tahoe audio protocol findings
 
+The Windows comparisons in this capture refer to the earlier host encoder.
+For current playback see [the Pico audio path](WINDOWS-AIRPODS-AUDIO-PROTOCOL.md).
+
 Evidence: AirPods Pro 3 firmware 9A348, Tahoe 26.7.1 (25G241), and the Intel
 AX200 VM in the [capture guide](MACOS-PROTOCOL-CAPTURE.md). The 2026-10-12 traces
 contain CVSD hands-free capture and Apple AAC-ELD playback. The 2026-10-14 trace
@@ -99,7 +102,7 @@ its exact x86-64 member is
 `4d6878656a6eb48e0793a2fb2779b3d262e621932d3d1a391af422cc1f691292`.
 Native instruction bytes corroborate the property dispatch, setter and daemon
 policy. NTPods provides a guarded
-[encoder-budget comparison](WINDOWS-AUDIO-LATENCY.md#packet-and-source-reserve-overrides)
+[encoder-budget comparison](https://github.com/Ripthulhu/ntpods/blob/93419b876d5cb438c8b589fdeff7f51cce948c96/docs/WINDOWS-AUDIO-LATENCY.md#packet-and-source-reserve-overrides)
 that sets FDK's frame ceiling and encoded bandwidth at worker startup. At 174 kbps,
 its ceiling is 217 bytes. FDK also changes VBR quality below 192 kbps, so this is
 not equivalent to Apple's private converter property. An opt-in Wi-Fi policy
@@ -158,7 +161,7 @@ following the same packet's transmission interval rather than its audio length.
 This supports an elapsed-host-time clock in this sender. The first timestamp
 is 274; the exact clock source and epoch are not established. SSRC zero is an
 observed field, not a proven clock selector. See the
-[Windows comparison](WINDOWS-AUDIO-LATENCY.md#packet-and-source-reserve-overrides).
+[Windows comparison](https://github.com/Ripthulhu/ntpods/blob/93419b876d5cb438c8b589fdeff7f51cce948c96/docs/WINDOWS-AUDIO-LATENCY.md#packet-and-source-reserve-overrides).
 
 The AX200 lacked Apple's vendor priority helpers; no vendor HCI commands were
 transmitted. Standard timeout control sufficed for this run. Capture began after
@@ -206,7 +209,7 @@ an RTP counter gap as missing encoded audio.
 
 For NTPods packet grouping, source reserve and the Windows requirement to reopen
 media when changing flush timeout, see the
-[Windows policy](WINDOWS-AUDIO-LATENCY.md#automatic-receiver-buffer-policy).
+[Windows policy](https://github.com/Ripthulhu/ntpods/blob/93419b876d5cb438c8b589fdeff7f51cce948c96/docs/WINDOWS-AUDIO-LATENCY.md#automatic-receiver-buffer-policy).
 
 ### Buffer-control encoding in the saved daemon
 
@@ -240,7 +243,7 @@ first value byte would misread 300 as 44. A usable 30 ms minimum and a universal
 
 The cached getter and incoming dispatcher establish no remote readback command.
 An AVDTP DelayReport does not identify the AACP target. NTPods'
-[temporary buffer trial](WINDOWS-AUDIO-LATENCY.md#earbud-delay-and-buffer-control)
+[temporary buffer trial](https://github.com/Ripthulhu/ntpods/blob/93419b876d5cb438c8b589fdeff7f51cce948c96/docs/WINDOWS-AUDIO-LATENCY.md#earbud-delay-and-buffer-control)
 requires an explicit restoration value; a completed send confirms neither
 application by the earbuds nor restoration of their original setting.
 

@@ -97,6 +97,20 @@ pub fn reconnect_policy(bytes: &[u8]) -> Result<bool, String> {
     }
 }
 
+pub fn motion(bytes: &[u8]) -> Option<ntpods_ipc::DongleMotionStatus> {
+    if bytes.len() != 32 || bytes[0] != 1 || bytes[1] > 2 || bytes[3] > 4
+        || bytes[5] > 1 || bytes[7] != 0
+    {
+        return None;
+    }
+    let word = |offset| u32::from_le_bytes(bytes[offset..offset+4].try_into().unwrap());
+    Some(ntpods_ipc::DongleMotionStatus {
+        primary: bytes[1], applied_hz: bytes[4], advertised: (bytes[5] == 1).then_some(bytes[6]),
+        generation: word(8), envelopes: word(12), accepted: word(16), published: word(20),
+        withheld: word(24), control_session: word(28),
+    })
+}
+
 pub fn set_reconnect_policy(
     saved: &mut Option<bool>,
     automatic: bool,
@@ -181,6 +195,13 @@ pub fn performance(bytes: &[u8]) -> Result<DonglePerformanceState, String> {
         return Err("Inconsistent dongle performance counters.".into());
     }
     Ok(state)
+}
+
+pub fn finder_session(bytes: &[u8]) -> Option<u32> {
+    use spec::nearby_finder::{SESSION_OFFSET, SESSION_SIZE};
+    let active = nearby(bytes, 0).ok()?.active;
+    let id = u32::from_le_bytes(bytes[SESSION_OFFSET..SESSION_OFFSET + SESSION_SIZE].try_into().ok()?);
+    (active && id != 0).then_some(id)
 }
 
 pub fn nearby(bytes: &[u8], revision: u64) -> Result<NearbyFinderState, String> {

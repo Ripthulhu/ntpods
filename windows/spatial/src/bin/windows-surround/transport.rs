@@ -297,7 +297,12 @@ impl Routes {
         }
     }
 
-    fn playing(&mut self) -> Option<bool> {
+    fn playing(&mut self, valid: bool) -> Option<bool> {
+        // A failed enumeration gives no new playback state. Keep a known pause
+        // until the next successful scan, even if the session list is incomplete.
+        if !valid {
+            return None;
+        }
         aggregate(self.local.values_mut().map(|route| {
             route.playing(
                 self.media.iter().map(|m| (m.id.as_str(), m.playing)),
@@ -308,15 +313,22 @@ impl Routes {
 }
 
 fn aggregate(states: impl Iterator<Item = Option<bool>>) -> Option<bool> {
+    // Visit every route even while a game is playing. Each session remembers
+    // whether it had transport controls before those controls disappeared.
+    let mut any_playing = false;
     let mut unknown = false;
     for state in states {
         match state {
-            Some(true) => return Some(true),
+            Some(true) => any_playing = true,
             None => unknown = true,
             Some(false) => {}
         }
     }
-    (!unknown).then_some(false)
+    if any_playing {
+        Some(true)
+    } else {
+        (!unknown).then_some(false)
+    }
 }
 
 #[derive(Default)]
@@ -406,11 +418,7 @@ impl Transport {
                         valid = routes
                             .refresh(&source, &enumerator, players.as_ref(), &send)
                             .is_ok();
-                        if valid {
-                            edges.observe(routes.playing(), &latch);
-                        } else {
-                            edges.last = None;
-                        }
+                        edges.observe(routes.playing(valid), &latch);
                         deadline = Instant::now() + REFRESH;
                     }
                     match inbox.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
@@ -430,9 +438,7 @@ impl Transport {
                             }
                         }
                     }
-                    if valid {
-                        edges.observe(routes.playing(), &latch);
-                    }
+                    edges.observe(routes.playing(valid), &latch);
                 }
                 drop(inbox);
             })?;
@@ -505,6 +511,57 @@ mod tests {
         edges.observe(Some(false), &latch);
         edges.observe(Some(true), &latch);
         assert!(latch.start.load(Ordering::Relaxed) && !latch.resume.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn failed_session_scan_preserves_the_pause_until_a_confirmed_resume() {
+        let mut routes = Routes::default();
+        let mut edges = Edges::default();
+        let latch = Latches::default();
+        routes.local.insert("player".into(), routed("Player"));
+        edges.observe(routes.playing(true), &latch);
+        routes.local.get_mut("player").unwrap().set_active(false);
+        edges.observe(routes.playing(true), &latch);
+        routes.local.get_mut("player").unwrap().set_active(true);
+        edges.observe(routes.playing(false), &latch);
+        assert!(!latch.resume.load(Ordering::Acquire));
+        edges.observe(routes.playing(true), &latch);
+        assert!(latch.resume.swap(false, Ordering::AcqRel));
+        routes.local.clear();
+        edges.observe(routes.playing(false), &latch);
+        routes.local.insert("player".into(), routed("Player"));
+        edges.observe(routes.playing(true), &latch);
+        assert!(!latch.resume.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_game_does_not_hide_the_paused_players_transport_history() {
+        let elsewhere = HashSet::new();
+        let mut game = routed("Game");
+        let mut player = routed("Player");
+        let active = aggregate(
+            [&mut game, &mut player]
+                .into_iter()
+                .map(|route| route.playing([("Player", Some(false))].into_iter(), &elsewhere)),
+        );
+        assert_eq!(active, Some(true));
+        game.set_active(false);
+        // The player still holds an open stream after its media controls exit.
+        assert_eq!(player.playing(std::iter::empty(), &elsewhere), None);
+        let latch = Latches::default();
+        let mut edges = Edges::default();
+        edges.observe(active, &latch);
+        edges.observe(
+            player.playing([("Player", Some(false))].into_iter(), &elsewhere),
+            &latch,
+        );
+        edges.observe(None, &latch);
+        assert!(!latch.resume.load(Ordering::Acquire));
+        edges.observe(
+            player.playing([("Player", Some(true))].into_iter(), &elsewhere),
+            &latch,
+        );
+        assert!(latch.resume.load(Ordering::Acquire));
     }
 
     #[test]

@@ -4,26 +4,40 @@
 
 ## Platform
 
-Native Windows desktop (WinUI 3).
+Windows 11 x64, WinUI 3 and the USB AirPods Dongle.
 
 ## Users and purpose
 
-NTPods provides AirPods controls, battery levels, AAC/AAC-ELD playback and a high-quality microphone for Windows 11 22H2 or newer, x64. Playback stays in stereo while the microphone is active. Supported features vary by model; see [model support](docs/WINDOWS-MODEL-SUPPORT.md).
+NTPods helps people pair AirPods with a Pico 2 W, choose an audio profile,
+adjust their AirPods and update the buds and charging case. People listening
+in surround can calibrate their head tracking and place virtual speakers.
+[Model support](docs/WINDOWS-MODEL-SUPPORT.md) varies by feature.
 
 ## Capabilities and constraints
 
-Keep the Rust daemon, driver interfaces and WinUI behavior. Track confirmed settings, pending changes, unsupported features and errors separately. Use control availability and accessible help for routine status. Keep active microphone use, recovery and actionable errors visible.
+Windows provides USB audio, HID and serial drivers. The Pico owns the Bluetooth
+connection. Keep the selected board, connected AirPods, audio route and control
+availability distinct. A change of Windows audio device can occur while the
+same board is attached. Preserve the selected board across that change.
 
-NTPods replaces the supported AirPods playback driver and offers AAC and AAC-ELD through the same output device. It does not require Alternative A2DP. Installation backs up the previous driver for restoration on uninstall. Visual changes must not alter Bluetooth connections, audio streaming, startup registration or device settings.
+Show the difference between a pending change, a confirmed setting, an unavailable
+control and a failed request. Give the user a next step when an action fails.
+Visual tests must leave audio, pairing, firmware, startup and settings untouched.
 
 ## Appearance
 
-Use LibrePods' Android rewrite with Apple appearance as the reference: one centered settings page, existing device artwork and grouped controls. Keep the NTPods name and native Windows keyboard, focus and accessibility behavior.
+Follow the [design guide](DESIGN.md) and the LibrePods Apple appearance.
+Use a centered settings column, existing AirPods artwork and grouped controls.
+Preserve native keyboard, focus and accessibility behavior.
 
 ## Operating context
 
-Users open the app to check their earbuds or change a setting, then return to listening. Support light, dark and system appearance. Put less-used settings in expandable groups.
+Support light, dark and system appearance. Keep listening controls and battery
+levels easy to find. Put less-used tools in expandable groups. Closing the
+window should leave the app available in the tray.
 
 ## Reference
 
-The LibrePods rewrite reference is commit `62ef33582c1d11fd25458fb686730bcd9e41e31a`. Device state and commands use the shared Rust/C# IPC contract. Visual tests must not send settings changes to the earbuds.
+The LibrePods visual reference is commit `62ef33582c1d11fd25458fb686730bcd9e41e31a`.
+The [Windows client and daemon](windows/docs/daemon-ipc/PLAN.md) share the
+Rust/C# IPC contract.

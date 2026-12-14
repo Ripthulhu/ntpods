@@ -1,6 +1,6 @@
 # Third-party provenance and redistribution notes
 
-This experimental Windows build starts from NTPods commit
+This Windows USB dongle build derives from NTPods commit
 `188e45df20259b616ce155be812086259d1a2488`. NTPods and its LibrePods-derived
 application/protocol code carry the repository's GPL-3.0 license. Keep `LICENSE`
 with binaries and provide the corresponding source and build instructions.
@@ -8,8 +8,8 @@ with binaries and provide the corresponding source and build instructions.
 The native three-band EQ and additional AirPods control mappings use protocol
 research from LibrePods' Android rewrite at
 [`34076c85f0fc2eaf32ad1d5cad1bb7315df9c89c`](https://github.com/librepods-org/librepods/tree/34076c85f0fc2eaf32ad1d5cad1bb7315df9c89c),
-licensed GPL-3.0-or-later. The Windows implementation retains NTPods' existing
-transport. See `docs/WINDOWS-FEATURES.md` for packet sources and limits.
+licensed GPL-3.0-or-later. See the [protocol guide](docs/AIRPODS-PROTOCOL.md)
+for the dongle transport and supported controls.
 
 The WinUI settings redesign follows that rewrite's Apple appearance and the
 gesture geometry in `presentation/components/apple/NoiseControlSettings.kt`.
@@ -88,64 +88,52 @@ fixture from CAPod's `RPACheckerTest`; no CAPod implementation is included.
 Island motion follows the staged content and non-bouncing expansion in
 `presentation/overlays/IslandContent.kt` and `IslandWindow.kt`.
 
-Live head tracking follows the same rewrite's `AppleDevice.kt` service selection,
-`AACPManager.kt` RTBuddy motion decoding, and Apple `HeadTrackingScreen.kt` graph.
-The Windows view plots the same two raw movement channels; it does not interpret
-them as calibrated angles or implement spatial audio.
+The motion decoder and graph follow the same rewrite's `AppleDevice.kt` service
+selection, `AACPManager.kt` RTBuddy motion decoding and `HeadTrackingScreen.kt`
+graph. The [spatial renderer](windows/spatial) uses the dongle's USB motion reports
+and a separate calibration for each primary earbud.
 
-## Microsoft ACX sample
+## AirPods updater and service tools
 
-`windows/drivers/mic` and the shared code used by `windows/drivers/audio` contain derivatives of Microsoft's ACX AudioCodec sample,
-with Microsoft copyright notices in the source. The upstream
-[Windows-driver-samples license](https://github.com/microsoft/Windows-driver-samples/blob/d5569c08aa2818c6240744bb47a00f67f20fdb54/LICENSE)
-is **Microsoft Public License (MS-PL), not MIT**. Its full text is retained in
-`licenses/Microsoft-Public-License.txt`. This revision pins the license text;
-NTPods' original Microsoft sample revision is unknown.
+The Windows package includes a subset of the
+[AirPods Dongle host tools](https://github.com/Ripthulhu/airpods-dongle/tree/main/tools)
+adapted for this branch. The Apple catalog, case personalization and USB
+transfer code derives from the dongle and LibrePods projects. Matching source,
+changes and tests are in [windows/firmware](windows/firmware/README.md).
 
-NTPods imported the driver in
-[`48ce5c4f092c7d0138a9d6e810305060cae51218`](https://github.com/arctumn/ntpods/commit/48ce5c4f092c7d0138a9d6e810305060cae51218),
-including `Common/MicPipe.{h,cpp}` and modifications to the capture circuit and
-stream engine. Its driver README called the Microsoft sample MIT-licensed,
-while the root README and license identify NTPods as GPL-3.0. The Git history
-through `188e45d` contains no driver-specific exception or dual-license grant
-that reconciles those statements with Microsoft's MS-PL terms.
+The portable runtime is CPython 3.13.12 for Windows x64 (Python Software
+Foundation license, including bundled library notices in
+`firmware/LICENSE.txt`) and pySerial 3.5 (BSD license in
+`licenses/pySerial-3.5.txt`). The helper includes the public [Apple Inc. Root](https://www.apple.com/certificateauthority/)
+certificate for connections to the case signing service. The SHA-256 fingerprint
+matches the Apple Root CA entry in [Apple’s published list](https://support.apple.com/en-us/121672).
+The ZIP contains no Apple
+firmware packages, private signing keys or device tickets.
 
-The combined driver's licensing remains unresolved. Resolution needs the relevant
-authors' permission or replacement of the affected implementation. No such
-permission has been obtained. The Microsoft notice and publication of this fork's
-source and experimental binaries do not resolve the conflict or establish
-permission to relicense or redistribute the combined driver.
+## Legacy Windows audio code
 
-## FFmpeg
+The portable dongle build uses Windows USB audio and HID drivers. The dongle
+handles Bluetooth encoding and decoding. The ZIP contains no custom Windows
+drivers, FFmpeg DLLs or FDK-AAC worker.
 
-The AAC-ELD decoder and AAC-LC playback encoder dynamically link
+The [original NTPods driver](https://github.com/arctumn/ntpods/commit/48ce5c4f092c7d0138a9d6e810305060cae51218)
+used Microsoft's ACX AudioCodec sample. The [sample license](https://github.com/microsoft/Windows-driver-samples/blob/d5569c08aa2818c6240744bb47a00f67f20fdb54/LICENSE)
+is reproduced in `licenses/Microsoft-Public-License.txt`. The original sample
+revision is unknown and the combined driver's licensing remains unresolved.
+
+The daemon's optional `experimental-playback` code links against
 FFmpeg 7.1 LGPL-3.0-or-later shared libraries, pinned to
 the BtbN monthly build `autobuild-2026-07-31-14-10`, source revision
 `n7.1.5-12-g1fdbca85aa`, and archive SHA-256
 `0f376f96fb38554ccefb1b2ae9c7c6a7b351f0e60a372b38262c320e8392c5d0`.
 `windows/daemon/fetch-ffmpeg.sh` verifies the archive and cached extracted files.
-The distribution retains FFmpeg's LGPL text and this notice.
-Keep the DLLs replaceable and supply the exact corresponding FFmpeg
-source and build scripts when distributing binaries; source-retrieval pointers
-alone are not a claim of complete license compliance.
-Experimental downloads include the exact FFmpeg source and matching BtbN build
-recipes, with pinned hashes. Dependency source archives are not bundled; see
-[source archive notes](docs/FFMPEG-SOURCES.md) for the contents and limitations.
+If distributing those DLLs, retain the LGPL text and this notice, keep the DLLs
+replaceable and supply the exact corresponding FFmpeg source and build scripts.
+`windows/fetch-release-sources.ps1` retrieves and verifies the pinned FFmpeg
+source and BtbN build recipes. See the [source archive notes](docs/FFMPEG-SOURCES.md)
+for dependencies and limitations.
 
-## AAC-ELD playback encoder
-
-AAC-ELD playback uses a separate worker linked to FDK-AAC 2.0.3. The worker's
-original code is MIT-licensed; FDK retains its own license. Packages include
-`licenses/LICENSE-encoder.txt`, `licenses/NOTICE-FDK.txt` and the complete modified
-source archive, `licenses/FDK-AAC-source.zip`. The pinned source uses FDK's existing
-32-bit PCM paths with a PCM-width ABI check; its dated modification notice is
-included in the source archive and library notice. The GPL backend exchanges audio
-with the worker through pipes and does not link FDK. This separation does not
-establish definitive GPL compatibility, and FDK grants no patent license.
-See [the encoder README](windows/playback/encoder/README.md) for the revision,
-hash and licensing references.
-
-AAC-ELD packet framing follows
+The legacy AAC-ELD packet framing follows
 [USBPods' macOS capture research](https://github.com/wasdwasd0105/USBPods-Pico2W/blob/6286ab1618ec1143d828b1fc377d8e22c449e567/aac-eld-apple.md).
 The implementation uses that protocol description; it does not include
 Alternative A2DP code or binaries.
@@ -167,7 +155,6 @@ implementation code is included. Attribution and evidence limits are recorded
 in [the shared sensor contract](docs/SENSOR-PROTOCOL.md) and fixture metadata.
 
 Cargo.lock and the WinUI project pin application dependencies. Preserve their
-license notices when creating a public release. `devcon.exe` is a Microsoft tool;
-its bundled binary's redistribution terms must also be confirmed before public
-distribution. Apple product names and artwork remain their owners' property.
+license notices when creating a public release. Apple product names and
+artwork remain their owners' property.
 This build is not affiliated with Apple, Microsoft, or LibrePods.

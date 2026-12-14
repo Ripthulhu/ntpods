@@ -39,6 +39,14 @@ internal static class SelectedDevicePresentation
         };
     }
 
+    public static string DisplayName(Snapshot device, string model)
+    {
+        string fallback = DeviceModels.Find(model) is { Name.Length: > 0 } profile
+            ? profile.Name
+            : DongleHealthPresentation.Attached(device.Dongle) ? Localize.Get("Dongle_Title") : "NTPods";
+        return DeviceModels.DisplayName(device, fallback);
+    }
+
     public static DongleControlCmd? ConnectCommand(Snapshot state) => DongleHealthPresentation.UsesDongle(state) &&
         state.Dongle is { Present: true, Ambiguous: false, Selected: true, Pending: false, Session: not 0, Generation: not 0 } dongle &&
         (dongle.Capabilities & 1) != 0 && !DongleHealthPresentation.Busy(dongle.Health)

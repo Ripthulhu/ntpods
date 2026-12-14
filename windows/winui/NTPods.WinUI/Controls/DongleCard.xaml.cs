@@ -15,7 +15,12 @@ public sealed partial class DongleCard : UserControl
     private bool _rendering;
     private bool _selectionIssue;
     private string? _localError;
-    public DongleCard() { InitializeComponent(); }
+    public DongleCard()
+    {
+        InitializeComponent();
+        FirmwarePart.SelectedIndex = 0;
+        _motionExpiry.Tick += (_, _) => ShowMotionRate(null);
+    }
 
     public void Update(DongleState state)
     {
@@ -32,7 +37,7 @@ public sealed partial class DongleCard : UserControl
         bool selectionIssue = !_state.Selected || _state.Ambiguous || _state.Error == "selected_missing";
         if (selectionIssue && !_selectionIssue) DongleOptions.IsExpanded = true;
         _selectionIssue = selectionIssue;
-        bool healthBusy = DongleHealthPresentation.Busy(_state.Health);
+        bool healthBusy = _servicing || DongleHealthPresentation.Busy(_state.Health);
         bool ready = Client?.IsReady == true && _state.Present && !_state.Ambiguous && !_state.Pending && !healthBusy && !_submitted && !_dialogOpen;
         PendingRing.IsActive = _state.Pending || healthBusy || _submitted;
         PendingRing.Visibility = PendingRing.IsActive ? Visibility.Visible : Visibility.Collapsed;
@@ -62,13 +67,15 @@ public sealed partial class DongleCard : UserControl
             AutomationProperties.SetHelpText(ReconnectSwitch, help);
         }
         finally { _rendering = false; }
-        PairButton.IsEnabled = ready && (_state.Capabilities & 1) != 0 && !_state.UsbPlayback && !_state.MicrophoneActive && !_state.PhoneConnected;
+        PairButton.IsEnabled = ready && DongleHealthPresentation.CanPair(_state);
         ToolTipService.SetToolTip(PairButton, Localize.Get("Dongle_PairHelp"));
         PhoneButton.IsEnabled = ready && (_state.Capabilities & 4) != 0;
         string pairingHelp = Localize.Get("Dongle_BluetoothAudioPairHelp");
         ToolTipService.SetToolTip(PhoneButton, pairingHelp); AutomationProperties.SetHelpText(PhoneButton, pairingHelp);
         DiagnosticsSection.Visibility = AppSettings.EnableExperimental && (_state.Capabilities & 16) != 0 ? Visibility.Visible : Visibility.Collapsed;
         DiagnosticsRefresh.IsEnabled = ready && _state.Selected;
+        RenderReports(ready);
+        RenderService(ready && !_reading);
         DiagnosticValues.Visibility = _state.Health.Performance is null ? Visibility.Collapsed : Visibility.Visible;
         if (_state.Health.Performance is { } counters)
         {
@@ -79,6 +86,16 @@ public sealed partial class DongleCard : UserControl
             DiagnosticEncoding.Text = Localize.Get("Dongle_Encoding", Number(counters.EncodeUs), Number(counters.EncodeMaxUs));
             DiagnosticDrops.Text = Localize.Get("Dongle_Drops", Number(counters.UnderflowFrames), Number(counters.DroppedFrames));
             DiagnosticRecovery.Text = Localize.Get("Dongle_Recovery", Number(counters.SendFailures), Number(counters.Recoveries));
+            ReceiverTiming.Text = _state.Health.Audio?.ReportedDelayTenthsMs switch
+            {
+                null => Localize.Get("Reports_NoDelay"),
+                0 => Localize.Get("Reports_Zero"),
+                ushort ms => Localize.Get("Reports_Delay", (ms / 10.0).ToString("0.0")),
+            };
+            MotionCounters.Text = _state.Health.MotionStatus is { } motion
+                ? Localize.Get("Reports_Motion", motion.Advertised?.ToString() ?? "—", motion.AppliedHz,
+                    motion.Accepted, motion.Published, motion.Withheld)
+                : Localize.Get("Reports_NoMotion");
         }
         string? key = _localError ?? (_state.Error is { } reason ? reason switch {
             "multiple" => "Dongle_Multiple", "selected_missing" => null, "busy" => "Dongle_Busy", "stale" => "Dongle_Stale",
@@ -99,7 +116,7 @@ public sealed partial class DongleCard : UserControl
 
     private void Send(byte opcode, byte argument = 0)
     {
-        if (_state.Pending || DongleHealthPresentation.Busy(_state.Health) || _submitted || Client?.IsReady != true) return;
+        if (_servicing || _state.Pending || DongleHealthPresentation.Busy(_state.Health) || _submitted || Client?.IsReady != true) return;
         _submitted = Client.Send(new DongleControlCmd { Session = _state.Session, Generation = _state.Generation, Opcode = opcode, Argument = argument });
         if (!_submitted) _localError = "Dongle_Error";
         Render();
@@ -123,7 +140,9 @@ public sealed partial class DongleCard : UserControl
     }
     private async void Pair_Click(object sender, RoutedEventArgs e)
     {
-        ulong session = _state.Session; uint generation = _state.Generation;
+        if (_dialogOpen || !PairButton.IsEnabled) return;
+        var target = _state;
+        var epoch = Client?.SessionEpoch;
         _dialogOpen = true; Render();
         var dialog = new ContentDialog {
             XamlRoot = XamlRoot, RequestedTheme = ActualTheme,
@@ -133,7 +152,12 @@ public sealed partial class DongleCard : UserControl
             DefaultButton = ContentDialogButton.Close
         };
         try {
-            if (await dialog.ShowAsync() == ContentDialogResult.Primary && session == _state.Session && generation == _state.Generation) Send(2);
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+            if (!DongleHealthPresentation.SamePairingTarget(target, epoch, _state, Client?.SessionEpoch))
+                _localError = "Dongle_Stale";
+            else if (!DongleHealthPresentation.CanPair(_state))
+                _localError = "Dongle_Busy";
+            else Send(2);
         } catch (Exception) { _localError = "Dongle_Error"; }
         finally { _dialogOpen = false; Render(); }
     }

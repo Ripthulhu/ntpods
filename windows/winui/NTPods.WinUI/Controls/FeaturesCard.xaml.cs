@@ -59,7 +59,7 @@ public sealed partial class FeaturesCard : UserControl
             RenderPolicy();
             ConversationVolumeError.Visibility = Visibility.Visible;
             Client?.RequestState();
-            Client?.RequestCompanionStatus();
+            Client?.RequestPreferences();
         };
         Unloaded += (_, _) =>
         {
@@ -268,6 +268,6 @@ public sealed partial class FeaturesCard : UserControl
         _volumeTimeout.Stop();
         RenderPolicy();
         ConversationVolumeError.Visibility = Visibility.Visible;
-        Client?.RequestCompanionStatus();
+        Client?.RequestPreferences();
     }
 }

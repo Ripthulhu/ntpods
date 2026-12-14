@@ -552,6 +552,7 @@ fn bridge(
         "Buffer: starting at {prime} frames, capacity {capacity}, capture {capture_frames}, output {output_frames}"
     );
     let mut playout = Playout::new(prime, capacity);
+    let mut peaks = playout::StereoPeaks::default();
     let mut capture_bytes = vec![0; capture_frames * frame_bytes];
     let mut output_bytes = vec![0; output_frames * OUT_FRAME_BYTES];
     let mut stereo = vec![[0.0; 2]; output_frames];
@@ -704,6 +705,7 @@ fn bridge(
             if volume.as_ref().is_some_and(|link| link.gated(Instant::now())) {
                 stereo[..frames].fill([0.; 2]);
             }
+            peaks.protect(&mut stereo[..frames]);
             let packet = &mut output_bytes[..frames * OUT_FRAME_BYTES];
             for (pair, bytes) in stereo[..frames]
                 .iter()

@@ -3,7 +3,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     mpsc::{self, SyncSender},
 };
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 use wasapi::{Device, DeviceEnumerator};
 use windows::Win32::Media::Audio::AUDIO_VOLUME_NOTIFICATION_DATA;
@@ -25,18 +25,30 @@ fn endpoint(device: &Device) -> windows::core::Result<IAudioEndpointVolume> {
     unsafe { device.as_immdevice().Activate(CLSCTX_ALL, None) }
 }
 
-fn read(endpoint: &IAudioEndpointVolume) -> windows::core::Result<State> {
-    unsafe {
-        Ok(State {
-            level: endpoint.GetMasterVolumeLevelScalar()?,
-            muted: endpoint.GetMute()?.as_bool(),
-        })
-    }
+trait Volume {
+    fn read(&self) -> windows::core::Result<State>;
+    fn set_level(&self, level: f32) -> windows::core::Result<()>;
+    fn set_mute(&self, muted: bool) -> windows::core::Result<()>;
 }
 
-const STEAM: u32 = 1;
-const DONGLE: u32 = 2;
-const PHYSICAL_BIT: u32 = 1 << 31;
+impl Volume for IAudioEndpointVolume {
+    fn read(&self) -> windows::core::Result<State> {
+        unsafe {
+            Ok(State {
+                level: self.GetMasterVolumeLevelScalar()?,
+                muted: self.GetMute()?.as_bool(),
+            })
+        }
+    }
+
+    fn set_level(&self, level: f32) -> windows::core::Result<()> {
+        unsafe { self.SetMasterVolumeLevelScalar(level, &CONTEXT) }
+    }
+
+    fn set_mute(&self, muted: bool) -> windows::core::Result<()> {
+        unsafe { self.SetMute(muted, &CONTEXT) }
+    }
+}
 
 impl State {
     fn silent(self) -> bool {
@@ -53,28 +65,34 @@ fn gain_for(steam: State, dongle: State, db: f32) -> f32 {
 }
 
 fn write(
-    endpoint: &IAudioEndpointVolume,
+    endpoint: &impl Volume,
     before: State,
     goal: State,
+    signal: &Signal,
+    changes: [u64; 2],
 ) -> windows::core::Result<State> {
-    let current = read(endpoint)?;
+    if before == goal || signal.stop.load(Ordering::Acquire) {
+        return Ok(before);
+    }
+    let current = endpoint.read()?;
+    // A COM read or setter can block through shutdown or another user edit.
+    let live = || !signal.stop.load(Ordering::Acquire) && signal.changes() == changes;
     let level = current.level == before.level
-        && (current.level - goal.level).abs() > 0.0001
+        && ((current.level == 0.) != (goal.level == 0.)
+            || (current.level - goal.level).abs() > 0.0001)
         && (0.0..=1.0).contains(&goal.level);
     let mute = current.muted == before.muted && current.muted != goal.muted;
-    unsafe {
-        if mute && goal.muted {
-            endpoint.SetMute(true, &CONTEXT)?;
-        }
-        if level {
-            endpoint.SetMasterVolumeLevelScalar(goal.level, &CONTEXT)?;
-        }
-        if mute && !goal.muted {
-            endpoint.SetMute(false, &CONTEXT)?;
-        }
+    if mute && goal.muted && live() {
+        endpoint.set_mute(true)?;
+    }
+    if level && live() {
+        endpoint.set_level(goal.level)?;
+    }
+    if mute && !goal.muted && live() {
+        endpoint.set_mute(false)?;
     }
     // The USB endpoint may round a requested scalar to a hardware step.
-    read(endpoint)
+    endpoint.read()
 }
 
 #[derive(Default)]
@@ -90,17 +108,12 @@ struct Signal {
 }
 
 impl Signal {
-    fn changed(&self, side: u32, before: State, after: State) {
+    fn changed(&self, before: State, after: State) {
         if before == after {
             return;
         }
         let revision = self.sequence.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        let stamp = u64::from(revision) << 32
-            | if side == DONGLE {
-                u64::from(PHYSICAL_BIT)
-            } else {
-                0
-            };
+        let stamp = u64::from(revision) << 32;
         if before.level != after.level {
             self.level
                 .fetch_max(stamp | u64::from(after.level.to_bits()), Ordering::AcqRel);
@@ -109,16 +122,17 @@ impl Signal {
             self.mute
                 .fetch_max(stamp | u64::from(after.muted), Ordering::AcqRel);
         }
-        let edge = before.silent() != after.silent();
-        if edge {
-            self.discard.store(true, Ordering::Release);
-        }
         let _ = self
             .target
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
-                let gain = if after.silent() { -0.0f32 } else { -1.0f32 };
+                // Only a matching worker readback from both endpoints can release silence.
+                let silent = after.silent() || f32::from_bits(old as u32) == 0.;
+                let gain = if silent { 0.0f32 } else { -1.0f32 };
                 Some(((old >> 32).wrapping_add(1) << 32) | u64::from(gain.to_bits()))
             });
+        if before.silent() != after.silent() {
+            self.discard.store(true, Ordering::Release);
+        }
     }
     fn changes(&self) -> [u64; 2] {
         [
@@ -128,17 +142,16 @@ impl Signal {
     }
 }
 
-// A source edit may arrive between the physical setter and its rounded readback.
-// Keep the actual user request for each field until that revision is acknowledged.
+// Either endpoint's edit may be overwritten by an older setter already in flight.
+// Replay the last external value for each field, then mirror the hardware's rounding.
 fn physical_goal(dongle: State, changes: [u64; 2], done: [u64; 2]) -> State {
-    let from_steam = |i: usize| changes[i] != done[i] && changes[i] as u32 & PHYSICAL_BIT == 0;
     State {
-        level: if from_steam(0) {
+        level: if changes[0] != done[0] {
             f32::from_bits(changes[0] as u32)
         } else {
             dongle.level
         },
-        muted: if from_steam(1) {
+        muted: if changes[1] != done[1] {
             changes[1] as u32 != 0
         } else {
             dongle.muted
@@ -175,7 +188,6 @@ fn packed(s: State) -> u64 {
 
 #[implement(IAudioEndpointVolumeCallback)]
 struct Callback {
-    side: u32,
     observed: AtomicU64,
     signal: Arc<Signal>,
     wake: SyncSender<()>,
@@ -198,7 +210,7 @@ impl IAudioEndpointVolumeCallback_Impl for Callback_Impl {
                 muted: old >> 32 != 0,
             };
             if data.guidEventContext != CONTEXT {
-                self.signal.changed(self.side, before, after);
+                self.signal.changed(before, after);
                 let _ = self.wake.try_send(());
             }
         }
@@ -209,16 +221,10 @@ impl IAudioEndpointVolumeCallback_Impl for Callback_Impl {
 struct Watch(IAudioEndpointVolume, IAudioEndpointVolumeCallback);
 
 impl Watch {
-    fn open(
-        device: Device,
-        side: u32,
-        signal: &Arc<Signal>,
-        wake: &SyncSender<()>,
-    ) -> super::Result<Self> {
+    fn open(device: Device, signal: &Arc<Signal>, wake: &SyncSender<()>) -> super::Result<Self> {
         let volume = endpoint(&device)?;
         let cb: IAudioEndpointVolumeCallback = Callback {
-            side,
-            observed: AtomicU64::new(packed(read(&volume)?)),
+            observed: AtomicU64::new(packed(volume.read()?)),
             signal: signal.clone(),
             wake: wake.clone(),
         }
@@ -238,6 +244,32 @@ impl Drop for Watch {
     }
 }
 
+fn synchronize(
+    steam: &impl Volume,
+    dongle: &impl Volume,
+    signal: &Signal,
+    done: &mut [u64; 2],
+    startup: bool,
+) -> windows::core::Result<(State, State)> {
+    let changes = signal.changes();
+    let s = steam.read()?;
+    let d = dongle.read()?;
+    // Steam may have changed before the physical endpoint was observable.
+    // Always open at the current headphone level and mute state.
+    let actual = if startup {
+        d
+    } else {
+        let goal = physical_goal(d, changes, *done);
+        write(dongle, d, goal, signal, changes)?
+    };
+    let goal = reflected_goal(s, actual, changes, signal.changes(), *done, startup);
+    let reflected = write(steam, s, goal, signal, changes)?;
+    if signal.changes() == changes {
+        *done = changes;
+    }
+    Ok((reflected, actual))
+}
+
 fn monitor(
     ids: [String; 2],
     signal: &Arc<Signal>,
@@ -246,8 +278,8 @@ fn monitor(
     started: SyncSender<()>,
 ) -> super::Result<()> {
     let enumerator = DeviceEnumerator::new()?;
-    let steam = Watch::open(enumerator.get_device(&ids[0])?, STEAM, signal, wake)?;
-    let dongle = Watch::open(enumerator.get_device(&ids[1])?, DONGLE, signal, wake)?;
+    let steam = Watch::open(enumerator.get_device(&ids[0])?, signal, wake)?;
+    let dongle = Watch::open(enumerator.get_device(&ids[1])?, signal, wake)?;
     let mut done = signal.changes();
     let mut startup = Some(started);
     loop {
@@ -255,40 +287,23 @@ fn monitor(
         if signal.stop.load(Ordering::Acquire) {
             return Ok(());
         }
-        let changes = signal.changes();
-        let s = read(&steam.0)?;
-        let d = read(&dongle.0)?;
-        let mut actual = d;
-        if startup.is_none() {
-            let goal = physical_goal(d, changes, done);
-            if goal != d {
-                actual = write(&dongle.0, d, goal)?;
-            }
+        let (reflected, actual) =
+            synchronize(&steam.0, &dongle.0, signal, &mut done, startup.is_some())?;
+        if signal.stop.load(Ordering::Acquire) {
+            return Ok(());
         }
-        let goal = reflected_goal(
-            s,
-            actual,
-            changes,
-            signal.changes(),
-            done,
-            startup.is_some(),
-        );
-        let reflected = if s != goal {
-            write(&steam.0, s, goal)?
-        } else {
-            s
-        };
         let db = unsafe { steam.0.GetMasterVolumeLevel()? };
         let gain = gain_for(reflected, actual, db);
         // If a user edit arrived during these COM calls its callback owns the newer state.
-        let _ = signal.target.compare_exchange(
+        let accepted = signal.target.compare_exchange(
             token,
             (token & !u64::from(u32::MAX)) | u64::from(gain.to_bits()),
             Ordering::AcqRel,
             Ordering::Acquire,
         );
-        done = changes;
-        if let Some(ready) = startup.take() {
+        if accepted.is_ok()
+            && let Some(ready) = startup.take()
+        {
             let _ = ready.send(());
         }
         if events.recv().is_err() {
@@ -300,8 +315,9 @@ fn monitor(
 pub(super) struct Link {
     signal: Arc<Signal>,
     wake: SyncSender<()>,
-    worker: Option<JoinHandle<()>>,
+    done: mpsc::Receiver<()>,
     envelope: Envelope,
+    discard_before: Option<u64>,
 }
 
 impl Link {
@@ -309,10 +325,11 @@ impl Link {
         let ids = [source.get_id()?, sink.get_id()?];
         let (wake, events) = mpsc::sync_channel(1);
         let (ready, started) = mpsc::sync_channel(1);
+        let (finished, done) = mpsc::channel();
         let signal = Arc::new(Signal::default());
         let worker_signal = signal.clone();
         let worker_wake = wake.clone();
-        let worker = thread::Builder::new()
+        thread::Builder::new()
             .name("spatial-volume".into())
             .spawn(move || {
                 if wasapi::initialize_mta().is_ok() {
@@ -322,17 +339,23 @@ impl Link {
                     }
                     wasapi::deinitialize();
                 }
+                let _ = finished.send(());
             })?;
         let link = Self {
             signal,
             wake,
-            worker: Some(worker),
+            done,
             envelope: Envelope::new(guard),
+            discard_before: None,
         };
+        link.wait_ready(started, Duration::from_secs(3))
+    }
+
+    fn wait_ready(self, started: mpsc::Receiver<()>, timeout: Duration) -> super::Result<Self> {
         started
-            .recv()
+            .recv_timeout(timeout)
             .map_err(|_| "Could not bind the selected spatial volume endpoints")?;
-        Ok(link)
+        Ok(self)
     }
 
     pub(super) fn update(&mut self, now: Instant) -> super::Result<bool> {
@@ -340,6 +363,9 @@ impl Link {
             return Err("The spatial volume endpoint is unavailable".into());
         }
         let discard = self.signal.discard.swap(false, Ordering::AcqRel);
+        if discard {
+            self.discard_before = qpc_hns();
+        }
         let token = self.signal.target.load(Ordering::Acquire);
         if discard || !f32::from_bits(token as u32).is_sign_negative() {
             self.envelope.update(token, now, discard);
@@ -348,8 +374,15 @@ impl Link {
     }
 
     pub(super) fn correct(&self, pcm: &mut [u8], now: Instant, timestamp: u64, invalid_time: bool) {
-        let current = f32::from_bits(self.signal.target.load(Ordering::Acquire) as u32).abs();
-        let mut gain = self.envelope.gain(now).min(current);
+        // Muted Steam capture can contain full-scale samples. A late capture
+        // packet can outlive the render queue flush and even the unmute ramp.
+        if !invalid_time && timestamp != 0 && self.discard_before.is_some_and(|t| timestamp < t) {
+            pcm.fill(0);
+            return;
+        }
+        let token = self.signal.target.load(Ordering::Acquire);
+        let current = f32::from_bits(token as u32).abs();
+        let mut gain = self.envelope.safe_gain(token, now).min(current);
         if gain > 1. {
             // A stalled reader can receive packets from before the most recent gain change.
             let age = (!invalid_time && timestamp != 0)
@@ -359,6 +392,7 @@ impl Link {
                 .map(|age| Duration::from_nanos(age.saturating_mul(100)));
             gain = gain.min(
                 age.and_then(|age| now.checked_sub(age))
+                    .filter(|&at| at >= self.envelope.valid_since)
                     .map_or(1., |at| self.envelope.gain(at)),
             );
         }
@@ -404,9 +438,8 @@ impl Drop for Link {
     fn drop(&mut self) {
         self.signal.stop.store(true, Ordering::Release);
         let _ = self.wake.try_send(());
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        // A Windows endpoint may stop responding while the room is reconnecting.
+        let _ = self.done.recv_timeout(Duration::from_millis(350));
     }
 }
 
@@ -415,16 +448,21 @@ struct Envelope {
     start: f32,
     target: f32,
     rise: Instant,
+    valid_since: Instant,
     guard: Duration,
 }
 
 impl Envelope {
+    const RAMP: Duration = Duration::from_millis(50);
+
     fn new(guard: Duration) -> Self {
+        let now = Instant::now();
         Self {
             token: u64::MAX,
             start: 0.,
             target: 0.,
-            rise: Instant::now(),
+            rise: now,
+            valid_since: now,
             guard,
         }
     }
@@ -432,7 +470,13 @@ impl Envelope {
         if token == self.token && !discard {
             return;
         }
-        let previous = self.gain(now);
+        let previous = self.safe_gain(token, now);
+        if self.missed_change(token) {
+            self.valid_since = now;
+        } else if self.target > self.start && now > self.rise {
+            // Fast slider moves during the guard still share the same lower bound.
+            self.valid_since = (self.rise + Self::RAMP).min(now);
+        }
         self.token = token;
         self.target = f32::from_bits(token as u32).abs();
         self.start = if discard {
@@ -442,8 +486,25 @@ impl Envelope {
         };
         self.rise = now + self.guard;
     }
+    fn missed_change(&self, token: u64) -> bool {
+        ((token >> 32) as u32).wrapping_sub((self.token >> 32) as u32) > 1
+    }
+
+    fn safe_gain(&self, token: u64, now: Instant) -> f32 {
+        // A stalled reader can miss a gain drop followed by a rise, even between
+        // the render loop's update and its next capture packet.
+        let gain = self.gain(now);
+        if self.missed_change(token) {
+            gain.min(1.)
+        } else {
+            gain
+        }
+    }
+
     fn gain(&self, now: Instant) -> f32 {
-        let ramp = (now.saturating_duration_since(self.rise).as_secs_f32() / 0.050).min(1.);
+        let ramp = (now.saturating_duration_since(self.rise).as_secs_f32()
+            / Self::RAMP.as_secs_f32())
+        .min(1.);
         self.start + (self.target - self.start) * ramp
     }
 }
@@ -451,6 +512,349 @@ impl Envelope {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    struct Endpoint<'a> {
+        signal: &'a Signal,
+        state: Cell<State>,
+        during_set: Cell<Option<State>>,
+    }
+
+    impl<'a> Endpoint<'a> {
+        fn new(signal: &'a Signal, state: State) -> Self {
+            Self {
+                signal,
+                state: Cell::new(state),
+                during_set: Cell::new(None),
+            }
+        }
+
+        fn external(&self, value: State) {
+            self.signal.changed(self.state.replace(value), value);
+        }
+
+        fn before_set(&self) -> State {
+            if let Some(newer) = self.during_set.take() {
+                if newer == self.state.get() {
+                    // Quickly unmute then mute again before the older unmute lands.
+                    self.external(State {
+                        muted: !newer.muted,
+                        ..newer
+                    });
+                }
+                self.external(newer);
+            }
+            self.state.get()
+        }
+    }
+
+    impl Volume for Endpoint<'_> {
+        fn read(&self) -> windows::core::Result<State> {
+            Ok(self.state.get())
+        }
+
+        fn set_level(&self, level: f32) -> windows::core::Result<()> {
+            self.state.set(State {
+                level,
+                ..self.before_set()
+            });
+            Ok(())
+        }
+
+        fn set_mute(&self, muted: bool) -> windows::core::Result<()> {
+            self.state.set(State {
+                muted,
+                ..self.before_set()
+            });
+            Ok(())
+        }
+    }
+
+    fn link() -> Link {
+        Link {
+            signal: Arc::new(Signal::default()),
+            wake: mpsc::sync_channel(1).0,
+            done: mpsc::channel().1,
+            envelope: Envelope::new(Duration::from_millis(80)),
+            discard_before: None,
+        }
+    }
+
+    const INITIAL: State = State {
+        level: 0.41,
+        muted: false,
+    };
+
+    #[test]
+    fn pending_mute_survives_a_level_change_beyond_the_discard_guard() {
+        let mut link = link();
+        let now = Instant::now();
+        link.signal
+            .target
+            .store(u64::from(1f32.to_bits()), Ordering::Release);
+        link.update(now).unwrap();
+        let event = now + Duration::from_secs(1);
+        assert!(!link.gated(event));
+        link.signal.changed(
+            INITIAL,
+            State {
+                muted: true,
+                ..INITIAL
+            },
+        );
+        link.signal.changed(
+            INITIAL,
+            State {
+                level: 0.5,
+                ..INITIAL
+            },
+        );
+        assert!(link.update(event).unwrap());
+        let late = event + Duration::from_millis(150);
+        assert!(link.gated(late));
+        let mut pcm = 0.25f32.to_le_bytes();
+        link.correct(&mut pcm, late, 0, true);
+        assert_eq!(f32::from_le_bytes(pcm), 0.);
+    }
+
+    #[test]
+    fn stale_muted_capture_is_silent_even_after_the_unmute_ramp() {
+        let mut link = link();
+        let now = Instant::now();
+        let muted = State {
+            muted: true,
+            ..INITIAL
+        };
+        link.signal.changed(muted, INITIAL);
+        link.signal
+            .target
+            .store(1u64 << 32 | u64::from(1f32.to_bits()), Ordering::Release);
+        assert!(link.update(now).unwrap());
+        let boundary = link.discard_before.unwrap();
+        let late = now + Duration::from_secs(1);
+        assert!(!link.gated(late));
+        let mut packet = 0.5f32.to_le_bytes();
+        link.correct(&mut packet, late, boundary - 1, false);
+        assert_eq!(f32::from_le_bytes(packet), 0.);
+        packet = 0.5f32.to_le_bytes();
+        link.correct(&mut packet, late, boundary, false);
+        assert_eq!(f32::from_le_bytes(packet), 0.5);
+    }
+
+    #[test]
+    fn level_rounding_never_skips_a_transition_to_or_from_silence() {
+        let signal = Signal::default();
+        let zero = State {
+            level: 0.,
+            ..INITIAL
+        };
+        let quiet = State {
+            level: 0.00005,
+            ..INITIAL
+        };
+        let steam = Endpoint::new(&signal, zero);
+        let dongle = Endpoint::new(&signal, zero);
+        let mut done = signal.changes();
+        for endpoint in [&steam, &dongle] {
+            for state in [quiet, zero] {
+                endpoint.external(state);
+                assert_eq!(
+                    synchronize(&steam, &dongle, &signal, &mut done, false).unwrap(),
+                    (state, state)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn opening_the_room_adopts_the_hardware_despite_an_earlier_steam_edit() {
+        let signal = Signal::default();
+        let mut done = signal.changes();
+        let steam = Endpoint::new(
+            &signal,
+            State {
+                muted: true,
+                ..INITIAL
+            },
+        );
+        steam.external(State {
+            level: 0.8,
+            muted: false,
+        });
+        let quiet = State {
+            level: 0.15,
+            muted: true,
+        };
+        let dongle = Endpoint::new(&signal, quiet);
+        for startup in [true, false] {
+            let pair = synchronize(&steam, &dongle, &signal, &mut done, startup).unwrap();
+            assert_eq!(pair, (quiet, quiet));
+        }
+    }
+
+    #[test]
+    fn a_newer_external_edit_survives_a_setter_already_in_flight() {
+        for from_steam in [true, false] {
+            for mute in [true, false] {
+                let initial = State {
+                    muted: mute,
+                    ..INITIAL
+                };
+                let requested = State {
+                    level: if mute { initial.level } else { 0.80 },
+                    muted: false,
+                };
+                let latest = State {
+                    level: if mute { initial.level } else { 0.15 },
+                    ..initial
+                };
+                let signal = Signal::default();
+                let steam = Endpoint::new(&signal, initial);
+                let dongle = Endpoint::new(&signal, initial);
+                let mut done = signal.changes();
+                let (first, last) = if from_steam {
+                    (&steam, &dongle)
+                } else {
+                    (&dongle, &steam)
+                };
+                first.external(requested);
+                last.during_set.set(Some(latest));
+                synchronize(&steam, &dongle, &signal, &mut done, false).unwrap();
+                assert!(last.during_set.get().is_none());
+                assert_eq!(last.state.get(), requested);
+                let pair = synchronize(&steam, &dongle, &signal, &mut done, false).unwrap();
+                assert_eq!(pair, (latest, latest));
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_level_during_mute_cancels_the_older_setter() {
+        let signal = Signal::default();
+        let steam = Endpoint::new(&signal, INITIAL);
+        let dongle = Endpoint::new(&signal, INITIAL);
+        let mut done = signal.changes();
+        steam.external(State {
+            level: 0.8,
+            muted: true,
+        });
+        dongle.during_set.set(Some(State {
+            level: 0.15,
+            ..INITIAL
+        }));
+        synchronize(&steam, &dongle, &signal, &mut done, false).unwrap();
+        let expected = State {
+            level: 0.15,
+            muted: true,
+        };
+        assert_eq!(dongle.state.get(), expected);
+        assert_eq!(
+            synchronize(&steam, &dongle, &signal, &mut done, false).unwrap(),
+            (expected, expected)
+        );
+    }
+
+    #[test]
+    fn stalled_start_relinquishes_writes_before_the_next_session() {
+        let mut old = link();
+        let signal = old.signal.clone();
+        let (_ready, started) = mpsc::channel();
+        let (_held, done) = mpsc::channel();
+        old.done = done;
+        assert!(old.wait_ready(started, Duration::ZERO).is_err());
+        assert!(signal.stop.load(Ordering::Acquire));
+        let changed = State {
+            level: 0.6,
+            ..INITIAL
+        };
+        let steam = Endpoint::new(&signal, INITIAL);
+        let dongle = Endpoint::new(&signal, changed);
+        synchronize(&steam, &dongle, &signal, &mut [0; 2], true).unwrap();
+        assert_eq!(steam.state.get(), INITIAL);
+        let next = link();
+        synchronize(&steam, &dongle, &next.signal, &mut [0; 2], true).unwrap();
+        assert_eq!(steam.state.get(), changed);
+    }
+
+    #[test]
+    fn successive_edits_before_a_rise_keep_the_known_gain() {
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let mut e = Envelope::new(Duration::from_millis(80));
+        for (t, gain) in [(0, 4f32), (300, 8.), (310, 10.)] {
+            e.update(u64::from(gain.to_bits()), ms(t), false);
+        }
+        assert!(e.valid_since <= ms(295));
+        assert_eq!(e.gain(ms(295)), 4.);
+    }
+
+    #[test]
+    fn missed_volume_drop_then_rise_cannot_boost_the_queued_packet() {
+        let mut link = link();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let token = |revision: u64, gain: f32| revision << 32 | u64::from(gain.to_bits());
+        link.signal.target.store(token(0, 9.), Ordering::Release);
+        link.update(start).unwrap();
+        assert_eq!(link.envelope.gain(at(990)), 9.);
+        // The worker publishes both changes while the renderer sleeps.
+        link.signal.target.store(token(1, 1.), Ordering::Release);
+        link.signal.target.store(token(2, 9.), Ordering::Release);
+        let old = qpc_hns().unwrap() - 1_700_000;
+        for now in [1180, 1181, 1320] {
+            let mut pcm = 0.25f32.to_le_bytes();
+            link.correct(&mut pcm, at(now), old - (now - 1180) * 10_000, false);
+            assert_eq!(f32::from_le_bytes(pcm), 0.25);
+            if now == 1180 {
+                link.update(at(now)).unwrap();
+                assert_eq!(link.envelope.valid_since, at(now));
+                assert_eq!(link.envelope.gain(at(1259)), 1.);
+            }
+        }
+        assert_eq!(link.envelope.gain(at(1320)), 9.);
+    }
+
+    #[test]
+    fn one_delayed_change_stays_at_the_lower_gain_until_the_guard_expires() {
+        for (old, new) in [(9f32, 1f32), (1., 9.)] {
+            let mut link = link();
+            let start = Instant::now();
+            link.signal
+                .target
+                .store(u64::from(old.to_bits()), Ordering::Release);
+            link.update(start).unwrap();
+            link.signal
+                .target
+                .store(1u64 << 32 | u64::from(new.to_bits()), Ordering::Release);
+            let now = start + Duration::from_millis(1180);
+            link.update(now).unwrap();
+            let mut pcm = 0.25f32.to_le_bytes();
+            link.correct(&mut pcm, now, qpc_hns().unwrap() - 1_700_000, false);
+            assert_eq!(f32::from_le_bytes(pcm), 0.25);
+            assert_eq!(link.envelope.gain(now + Duration::from_millis(79)), 1.);
+            assert_eq!(link.envelope.gain(now + Duration::from_millis(140)), new);
+        }
+    }
+
+    #[test]
+    fn a_capture_older_than_two_gain_changes_is_never_boosted() {
+        let mut link = link();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for (rev, ms, gain) in [(0u64, 0, 1f32), (1, 1000, 8.), (2, 1150, 9.)] {
+            link.signal
+                .target
+                .store(rev << 32 | u64::from(gain.to_bits()), Ordering::Release);
+            link.update(at(ms)).unwrap();
+        }
+        let mut pcm = 0.25f32.to_le_bytes();
+        let old = qpc_hns().unwrap() - 1_700_000;
+        link.correct(&mut pcm, at(1160), old, false);
+        assert_eq!(f32::from_le_bytes(pcm), 0.25);
+        let mut current = 0.0625f32.to_le_bytes();
+        link.correct(&mut current, at(2000), qpc_hns().unwrap(), false);
+        assert_eq!(f32::from_le_bytes(current), 0.0625 * 9.);
+    }
 
     #[test]
     fn hardware_sliders_and_mute_resolve_independently() {
@@ -464,8 +868,8 @@ mod tests {
         let zero = signal.changes();
         assert_eq!(physical_goal(old, zero, zero), old);
         assert_eq!(reflected_goal(level, mute, zero, zero, zero, true), mute);
-        signal.changed(STEAM, old, level);
-        signal.changed(DONGLE, old, mute);
+        signal.changed(old, level);
+        signal.changed(old, mute);
         let changes = signal.changes();
         assert_eq!(
             physical_goal(mute, changes, zero),
@@ -478,7 +882,7 @@ mod tests {
             level: 0.50,
             ..mute
         };
-        signal.changed(DONGLE, mute, physical);
+        signal.changed(mute, physical);
         assert_eq!(physical_goal(physical, signal.changes(), zero), physical);
     }
 
@@ -502,10 +906,10 @@ mod tests {
         };
         let signal = Signal::default();
         let initial = signal.changes();
-        signal.changed(STEAM, original, a);
+        signal.changed(original, a);
         let captured_a = signal.changes();
         assert_eq!(physical_goal(original, captured_a, initial), a);
-        signal.changed(STEAM, a, b);
+        signal.changed(a, b);
         let captured_b = signal.changes();
         assert_eq!(
             reflected_goal(b, rounded_a, captured_a, captured_b, initial, false),
@@ -592,7 +996,7 @@ mod tests {
             );
         }
         let volume = endpoint(&steam)?;
-        let original = read(&volume)?;
+        let original = volume.read()?;
         assert!(
             !original.muted && original.level > 0.05,
             "The Steam endpoint must begin unmuted"
@@ -610,19 +1014,14 @@ mod tests {
         let restore = Restore(volume.clone(), original);
         let signal = Arc::new(Signal::default());
         let (wake, events) = mpsc::sync_channel(1);
-        let _watch = Watch::open(
-            DeviceEnumerator::new()?.get_device(&id)?,
-            STEAM,
-            &signal,
-            &wake,
-        )?;
+        let _watch = Watch::open(DeviceEnumerator::new()?.get_device(&id)?, &signal, &wake)?;
         // Exercise the real COM notification path independently of the PCM measurement.
         unsafe { volume.SetMasterVolumeLevelScalar(original.level * 0.5, std::ptr::null())? };
         events.recv_timeout(Duration::from_secs(2))?;
         let edit = signal.changes();
         assert_eq!(
             physical_goal(original, edit, [0; 2]).level,
-            read(&volume)?.level
+            volume.read()?.level
         );
         unsafe { volume.SetMute(true, std::ptr::null())? };
         events.recv_timeout(Duration::from_secs(2))?;
@@ -639,7 +1038,7 @@ mod tests {
             let mean = levels.iter().map(|(amp, _)| amp).sum::<f64>() / levels.len() as f64;
             println!(
                 "{label}: {:?}, dB {:.4}, mean marker amplitude {mean:.8}",
-                read(&volume)?,
+                volume.read()?,
                 unsafe { volume.GetMasterVolumeLevel()? }
             );
             Ok(mean)
@@ -649,7 +1048,7 @@ mod tests {
         for factor in [0.75, 0.5, 0.25, 0.1, 0.02, 0.] {
             unsafe { volume.SetMasterVolumeLevelScalar(original.level * factor, &CONTEXT)? };
             let amplitude = measure("lowered")?;
-            let s = read(&volume)?;
+            let s = volume.read()?;
             let db = unsafe { volume.GetMasterVolumeLevel()? };
             let compensated = amplitude * f64::from(gain_for(s, s, db));
             let source = baseline * 10f64.powf(-f64::from(baseline_db) / 20.);
@@ -664,7 +1063,7 @@ mod tests {
         }
         unsafe { volume.SetMute(true, &CONTEXT)? };
         let muted = measure("muted")?;
-        let state = read(&volume)?;
+        let state = volume.read()?;
         assert_eq!(
             muted
                 * f64::from(gain_for(state, state, unsafe {
@@ -675,7 +1074,7 @@ mod tests {
         drop(restore);
         let repeat = measure("restored")?;
         assert_eq!(
-            read(&volume)?,
+            volume.read()?,
             original,
             "Steam volume or mute did not restore"
         );

@@ -117,11 +117,14 @@ public sealed partial class NoiseControlCard : UserControl
     {
         bool newError = !string.IsNullOrWhiteSpace(snapshot.DeviceSettingsError) &&
             snapshot.DeviceSettingsError != _snapshot.DeviceSettingsError;
-        bool changedDevice = snapshot.DeviceId != _snapshot.DeviceId;
-        if (changedDevice) CancelInteraction();
+        if (_request.Bind(snapshot, Client?.SessionEpoch ?? 0))
+        {
+            CancelInteraction();
+            _timedOut = false;
+        }
         _snapshot = snapshot;
         _request.Update(snapshot, newError);
-        if (!_request.IsPending) _requestTimeout.Stop();
+        if (!_request.HasWork) _requestTimeout.Stop();
         if (!GestureAvailable || newError) CancelInteraction();
         Render();
     }
@@ -339,33 +342,38 @@ public sealed partial class NoiseControlCard : UserControl
         _ => "—"
     };
 
-    private void Send(byte id, uint value)
+    private void Send()
     {
         _timedOut = false;
         _requestTimeout.Stop();
+        if (Client is not { } client || !_request.TrySend(client.SessionEpoch, SendCommand ?? client.Send))
+        {
+            CancelInteraction();
+            return;
+        }
         _requestTimeout.Start();
-        var command = new SetDeviceControlCmd { Id = id, Value = value, DeviceId = _snapshot.DeviceId };
-        if (SendCommand is { } send) send(command); else Client?.Send(command);
     }
 
     private void Request(byte id, uint value)
     {
-        if (Client is not null && _request.Begin(_snapshot, id, value)) Send(id, _request.Value);
+        if (Client is not null && _request.Begin(_snapshot, id, value)) Send();
         Render();
     }
 
-    private void QueueGesture(uint mode, uint strength)
+    private void QueueGesture(uint mode, uint strength, bool selectMode)
     {
         if (Client is null || !GestureAvailable) return;
         _timedOut = false;
-        _request.QueueGesture(mode, strength);
+        _request.QueueGesture(mode, strength, selectMode);
+        if (_request.HasWork && !_requestTimeout.IsEnabled) _requestTimeout.Start();
         if (!_gestureFlush.IsEnabled) _gestureFlush.Start();
     }
 
     private void FlushGesture()
     {
         if (Client is null) { CancelInteraction(); Render(); return; }
-        if (_request.TakeNext(_snapshot) is { } command) Send(command.Id, command.Value);
+        if (_request.TakeNext(_snapshot).HasValue) Send();
+        if (!_request.HasWork) _requestTimeout.Stop();
         if (!_request.HasTarget && !_dragging && !_editingStrength) _gestureFlush.Stop();
         Render();
     }
@@ -405,15 +413,11 @@ public sealed partial class NoiseControlCard : UserControl
         if (!GestureAvailable) return;
         _strengthEdit.Stop();
         _editingStrength = false;
-        _previewMode = _request.DisplayMode(ConfirmedMode);
-        _previewStrength = _request.DisplayStrength(DisplayedStrength);
         _velocityAt = MotionTime;
         _velocityDistance = 0;
-        _motion.Tick(_velocityAt);
-        _dragLeft = _motion.Layout.ClampLeft(_motion.Left);
-        if (_previewMode == 4) _previewStrength = _motion.Layout.StrengthAt(_dragLeft);
+        (_previewMode, _previewStrength, _dragLeft) = _motion.BeginDrag(
+            _request.DisplayMode(ConfirmedMode), _request.DisplayStrength(DisplayedStrength), _velocityAt, Animate);
         _dragging = true;
-        _motion.Press(true, _velocityAt, Animate);
         Render();
     }
 
@@ -431,9 +435,10 @@ public sealed partial class NoiseControlCard : UserControl
             _velocityAt = now;
         }
         var layout = _motion.Layout;
+        uint previousMode = _previewMode;
         (_previewMode, _previewStrength, _dragLeft) = layout.ResolveDrag(
             _dragLeft + e.HorizontalChange, _previewStrength, AllowOff);
-        QueueGesture(_previewMode, _previewStrength);
+        QueueGesture(_previewMode, _previewStrength, selectMode: _previewMode != previousMode);
         // Retain every input, but update layout only once for the next display frame.
         _gestureRenderPending = true;
         StartMotion();
@@ -444,10 +449,7 @@ public sealed partial class NoiseControlCard : UserControl
         if (!_dragging) return;
         _dragging = false;
         _motion.Press(false, MotionTime, Animate);
-        uint mode = _previewMode;
-        uint strength = _previewStrength;
         if (e.Canceled) { CancelInteraction(); Render(); return; }
-        QueueGesture(mode, strength);
         FlushGesture();
     }
 
@@ -456,7 +458,7 @@ public sealed partial class NoiseControlCard : UserControl
         if (!StrengthAvailable) return;
         var layout = _motion.Layout;
         double localX = e.GetPosition(AdaptiveRail).X;
-        QueueGesture(4, layout.StrengthAt(layout.AdaptiveStart + localX - layout.Segment / 2));
+        QueueGesture(4, layout.StrengthAt(layout.AdaptiveStart + localX - layout.Segment / 2), selectMode: false);
         FlushGesture();
         e.Handled = true;
     }
@@ -467,7 +469,7 @@ public sealed partial class NoiseControlCard : UserControl
         _previewMode = 4;
         _previewStrength = (uint)Math.Clamp(Math.Round(e.NewValue), 0, 100);
         _editingStrength = true;
-        QueueGesture(4, _previewStrength);
+        QueueGesture(4, _previewStrength, selectMode: false);
         _strengthEdit.Stop();
         if (!_strengthKeyHeld) _strengthEdit.Start();
         Render();
@@ -478,8 +480,6 @@ public sealed partial class NoiseControlCard : UserControl
         _strengthEdit.Stop();
         if (!_editingStrength) return;
         _editingStrength = false;
-        uint strength = _previewStrength;
-        QueueGesture(4, strength);
         FlushGesture();
     }
 

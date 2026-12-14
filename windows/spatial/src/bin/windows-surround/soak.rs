@@ -4,6 +4,44 @@ const PERIOD: usize = 480;
 const RUN: usize = 10_000; // 100 s at each rate.
 const PAUSE: usize = 200;
 
+#[test]
+fn correlated_front_and_surround_content_keep_stereo_peaks_in_range() -> Result<()> {
+    use super::{BLOCK, LiveRoom, Orientation, playout::StereoPeaks};
+    for (width, yaw, hz, active) in [
+        (100, 0., 4500., 2),
+        (500, 0., 11000., 2),
+        (100, 60., 5000., 2),
+        (100, 0., 250., 8),
+    ] {
+        let room = LiveRoom::open(std::io::empty(), &vec![format!("ROOM {width}"); 3])?;
+        let mut renderer = Surround::new(8, 0x63f)?;
+        renderer.set_layout(room.initial(0x63f), &[1, 2, 4, 8, 16, 32, 512, 1024], 0x63f)?;
+        let mut peaks = StereoPeaks::default();
+        let mut play = Playout::new(BLOCK, BLOCK * 2);
+        let mut input = [0.; BLOCK * 8];
+        let mut stereo = [[0.; 2]; BLOCK];
+        let mut raw = 0.0_f32;
+        let mut output = 0.0_f32;
+        for batch in 0..18 {
+            for (i, frame) in input.chunks_exact_mut(8).enumerate() {
+                let phase = (batch * BLOCK + i) as f32 * hz * std::f32::consts::TAU / RATE as f32;
+                frame[..active].fill(0.9 * phase.sin());
+            }
+            renderer.render(&input, Orientation::from_yaw(yaw), &mut stereo)?;
+            play.push(&stereo);
+            play.pull(&mut stereo);
+            raw = stereo.iter().flatten().fold(raw, |p, s| p.max(s.abs()));
+            peaks.protect(&mut stereo);
+            assert!(stereo.iter().flatten().all(|v| v.abs() <= 1.));
+            output = stereo.iter().flatten().fold(output, |p, s| p.max(s.abs()));
+        }
+        println!("width {width}% yaw {yaw} {hz} Hz, {active} channels, peak {raw:.4} -> {output:.4}");
+        assert!(raw > 1. && output > 0.95);
+        assert_eq!(play.stats.underruns, 0);
+    }
+    Ok(())
+}
+
 fn bed_packet(gain: f32, solo: usize) -> Vec<u8> {
     let mut pcm = Vec::with_capacity(PERIOD * 8 * 4);
     for frame in 0..PERIOD {
@@ -23,6 +61,7 @@ fn streaming_7_1_across_independent_clocks() -> Result<()> {
     let wall_start = std::time::Instant::now();
     let mut bed = RenderBed::new(Surround::new(8, 0x63f)?, 0x63f);
     let mut play = Playout::new(2 * PERIOD + super::BLOCK, 4096);
+    let mut peaks = super::playout::StereoPeaks::default();
     let mut timeline = CaptureTimeline::default();
     let mut out = [[0.0; 2]; PERIOD];
     let left = bed_packet(0.06, 0);
@@ -94,6 +133,7 @@ fn streaming_7_1_across_independent_clocks() -> Result<()> {
         }
         max_depth = max_depth.max(play.depth());
         play.pull(&mut out);
+        peaks.protect(&mut out);
         let mut energy = [0.0; 2];
         for pair in &out {
             for (ch, &value) in pair.iter().enumerate() {

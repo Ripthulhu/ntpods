@@ -44,6 +44,7 @@ pub struct Controller {
     queued: Mutex<Option<Request>>,
     select: Mutex<Option<String>>,
     initialized: AtomicBool,
+    inventory_uncertain: AtomicBool,
     pub(super) stopped: AtomicBool,
     usb_presence: Mutex<UsbPresence>,
     research: Mutex<Option<(u64, u32, Arc<hid::Device>)>>,
@@ -81,6 +82,10 @@ pub fn research_device(ctx: &Ctx, session: u64, generation: u32) -> Option<Arc<h
 }
 
 impl Controller {
+    pub(super) fn inventory_ready(&self) -> bool {
+        !self.inventory_uncertain.load(Ordering::Acquire)
+    }
+
     pub(super) fn inhibits(&self, state: &DongleState, explicit: bool) -> bool {
         self.inhibits_at(state, explicit, Instant::now())
     }
@@ -104,7 +109,7 @@ pub fn apply(ctx: &Ctx, command: &Command) -> bool {
     if let Command::SelectDongle { serial } = command {
         let mut state = ctx.state.lock().unwrap();
         let d = &mut state.dongle;
-        if !d.available_devices.iter().any(|device| device.serial == *serial) {
+        if !ctx.dongle.inventory_ready() || !d.available_devices.iter().any(|device| device.serial == *serial) {
             d.error = Some("stale".into());
         } else if d.pending || super::dongle_health::busy(ctx) {
             d.error = Some("busy".into());
@@ -127,12 +132,12 @@ pub fn apply(ctx: &Ctx, command: &Command) -> bool {
         return false;
     };
     let routing = matches!(opcode, 1 | 2 | 4);
-    let _actions = routing.then(|| ctx.companion_actions.lock().unwrap());
+    let _actions = routing.then(|| ctx.local_actions.lock().unwrap());
     let mut state = ctx.state.lock().unwrap();
     let d = &mut state.dongle;
     let mut queued = ctx.dongle.queued.lock().unwrap();
     let mut accepted = false;
-    if !d.present
+    if !ctx.dongle.inventory_ready() || !d.present
         || d.ambiguous
         || *session == 0
         || *session != d.session
@@ -163,9 +168,6 @@ pub fn apply(ctx: &Ctx, command: &Command) -> bool {
             .revoke(ctx.mac(), ctx.connect_requested.snapshot());
     }
     drop(state);
-    if accepted && routing {
-        super::companion::local_override(ctx, command);
-    }
     ctx.push_state();
     true
 }
@@ -179,6 +181,7 @@ fn publish(ctx: &Ctx, mut value: DongleState, pending: bool, error: &Option<Stri
             && state.dongle.generation == value.generation
         {
             value.health = state.dongle.health.clone();
+            super::dongle_health::expire_audio(ctx, &mut value.health);
             if value.has_usb_volume_endpoint() && value.serial == state.dongle.serial {
                 value.output_volume = state.dongle.output_volume;
             }
@@ -225,6 +228,15 @@ fn unavailable(previous: &DongleState, elapsed: Duration) -> DongleState {
     }
 }
 
+fn take_ready<T>(ctx: &Ctx, queue: &Mutex<Option<T>>) -> Option<T> {
+    let mut slot = queue.lock().unwrap();
+    if ctx.dongle_health.initializing.load(Ordering::Acquire) {
+        None
+    } else {
+        slot.take()
+    }
+}
+
 /// A new USB session invalidates requests queued before removal, even if firmware restarted at generation zero.
 pub fn start(ctx: Ctx) {
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
@@ -246,7 +258,7 @@ pub fn start(ctx: Ctx) {
         let mut last_observation = Instant::now();
         let mut ready_tx = Some(ready_tx);
         while !ctx.shutting_down.load(Ordering::Acquire) {
-            let selected = ctx.dongle.select.lock().unwrap().take();
+            let selected = take_ready(&ctx, &ctx.dongle.select);
             if let Some(serial) = selected {
                 if ctx.companion_preferences.lock().unwrap().set_selected_dongle(&serial).is_err() {
                     error = Some("io".into());
@@ -265,7 +277,16 @@ pub fn start(ctx: Ctx) {
             }
             if last_discovery.elapsed() >= if device.is_some() { Duration::from_secs(2) } else { Duration::from_millis(500) } {
                 last_discovery = Instant::now();
-                let discovered = hid::discover(known_path.as_deref());
+                let mut discovered = hid::discover(known_path.as_deref());
+                if discovered.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+                    && device.is_some()
+                {
+                    // Any HID can vanish during enumeration. Retain the handle and receipt
+                    // across one fresh inventory, without accepting writes or reselection.
+                    ctx.dongle.inventory_uncertain.store(true, Ordering::Release);
+                    thread::sleep(Duration::from_millis(50));
+                    discovered = hid::discover(known_path.as_deref());
+                }
                 match discovered {
                     Ok(devices) => {
                         ctx.dongle.usb_presence.lock().unwrap().observe(!devices.is_empty(), Instant::now());
@@ -276,7 +297,7 @@ pub fn start(ctx: Ctx) {
                         let next = devices.into_iter().find(|d| Some(&d.serial) == selected.as_ref());
                         if let Some(next) = next {
                             known_path = Some(next.path.clone());
-                            if device.as_ref().map(|d| &d.path) != Some(&next.path) {
+                            if !device.as_ref().is_some_and(|d| d.path == next.path && d.serial == next.serial) {
                                 session = session.wrapping_add(1).max(1);
                                 pending = None;
                                 error = None;
@@ -299,6 +320,9 @@ pub fn start(ctx: Ctx) {
                         }
                     }
                     Err(_) => {
+                        ctx.dongle.inventory_uncertain.store(true, Ordering::Release);
+                        ctx.dongle.select.lock().unwrap().take();
+                        available.clear();
                         device = None;
                         pending = None;
                         state = unavailable(&state, last_observation.elapsed());
@@ -308,7 +332,7 @@ pub fn start(ctx: Ctx) {
                     }
                 }
             }
-            let request = ctx.dongle.queued.lock().unwrap().take();
+            let request = take_ready(&ctx, &ctx.dongle.queued);
             if let Some(usb) = device.as_ref() {
                 // Both host clients share the device's last receipt. Reserve the board
                 // before reading its sequence and keep it through the matching receipt.
@@ -402,6 +426,9 @@ pub fn start(ctx: Ctx) {
                 .as_ref()
                 .map(|d| (session, state.generation, d.clone()));
             publish(&ctx, state.clone(), pending.is_some(), &error);
+            if device.is_some() || !state.present {
+                ctx.dongle.inventory_uncertain.store(false, Ordering::Release);
+            }
             ctx.dongle.initialized.store(true, Ordering::Release);
             if let Some(tx) = ready_tx.take() {
                 let _ = tx.send(());
@@ -413,7 +440,7 @@ pub fn start(ctx: Ctx) {
             }));
         }
         drop(pending);
-        if let Some(usb) = device {
+        if let Some(usb) = device.filter(|_| super::dongle_health::owns_finder(&ctx, &state)) {
             let _ = crate::dongle_rpc::Session::stop_finder_at_shutdown(
                 ctx.clone(),
                 usb,

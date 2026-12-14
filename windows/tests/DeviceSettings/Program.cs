@@ -10,6 +10,7 @@ static void Check(bool condition, string message)
 }
 
 UiInteractionChecks.Run(Check);
+ReceiverHistoryChecks.Run(Check);
 AppleNavigationChecks.Run(Check);
 AppSettingsChecks.Run(Check);
 PairingChecks.Run(Check);
@@ -63,9 +64,6 @@ SpatialPlaybackReturnChecks.Run(Check);
 ModelCompatibilityChecks.Run(Check);
 MicrophoneNotificationChecks.Run(Check);
 PlaybackModeChecks.Run(Check);
-CompanionChecks.Run(Check);
-CompanionSetupChecks.Run(Check);
-CompanionPairingChecks.Run(Check);
 TransparencyChecks.Run(Check);
 AccommodationsEditChecks.Run(Check);
 HearingAidChecks.Run(Check);
@@ -127,11 +125,20 @@ Check(DeviceSettingStatus.Available(defaultSwipe, 0x23) && DeviceSettingStatus.C
     "A reported Default swipe duration is zero, not a missing setting.");
 
 var unreported = new Snapshot { Connected = true, Model = "A3063", Firmware = "9A348" };
-foreach (byte id in new byte[] { 0x01, 0x0A, 0x16, 0x1A, 0x23, 0x31, 0x40 })
+foreach (byte id in new byte[] { 0x01, 0x0A, 0x1A, 0x23, 0x31, 0x40 })
     Check(DeviceSettingStatus.CanChoose(unreported, id) && !DeviceSettingStatus.Available(unreported, id) &&
         DeviceSettingStatus.DisplayValue(unreported, id) is null,
         $"Known Pro 3 setting {id:X2} can be explicitly chosen without pretending it was reported.");
 Check(!DeviceSettingStatus.CanChoose(unreported, 0x1F), "Unreported tone volume keeps its readback requirement.");
+Check(!DeviceSettingStatus.CanEdit(unreported, 0x16), "A single stem cannot be edited without the other action.");
+unreported.DeviceControlsRequested[0x16] = 0x0500;
+Check(!DeviceSettingStatus.CanEdit(unreported, 0x16), "A partial saved hold pair is unusable.");
+unreported.DeviceControlsRequested[0x16] = 0x0501;
+Check(DeviceSettingStatus.CanEdit(unreported, 0x16), "A complete saved pair supplies both hold actions.");
+unreported.DeviceControls[0x16] = 0x0105;
+Check(DeviceSettingStatus.DisplayValue(unreported, 0x16) == 0x0105, "Fresh hold actions override saved values.");
+unreported.DeviceControls.Clear();
+unreported.DeviceControlsRequested.Clear();
 Check(DeviceSettingStatus.ToggleValue(0x0A, true) == 2 && DeviceSettingStatus.ToggleValue(0x0A, false) == 1 &&
     DeviceSettingStatus.ToggleValue(0x31, true) == 1 && DeviceSettingStatus.ToggleValue(0x31, false) == 2,
     "Ear detection uses its own enabled/disabled values; other toggles keep the usual mapping.");

@@ -1,6 +1,4 @@
-//! NTPods background service: AAP connection, device state and microphone pipeline.
-//! Serves the WinUI app over NDJSON pipes; see ../../docs/daemon-ipc/PLAN.md.
-//! Runs without a console window.
+//! USB dongle worker and per-user NDJSON pipes for the Windows tray app.
 
 #![windows_subsystem = "windows"]
 #![allow(dead_code)]
@@ -15,7 +13,6 @@ mod battery_ble;
 mod bt;
 mod capabilities;
 mod case_return;
-mod companion;
 mod companion_prefs;
 mod connection_request;
 mod device_models;
@@ -28,8 +25,8 @@ mod dongle_volume;
 mod dongle_hid;
 mod dongle_protocol;
 mod dongle_rpc;
-mod dongle_routing;
 mod dongle_features;
+mod dongle_reports;
 mod dongle_health;
 #[cfg(test)]
 mod session_tests;
@@ -196,9 +193,8 @@ struct Ctx {
     dongle: Arc<dongle::Controller>,
     dongle_volume: Arc<dongle_volume::Controller>,
     dongle_health: Arc<dongle_health::Controller>,
-    companion: Arc<Mutex<companion::State>>,
     companion_preferences: Arc<Mutex<companion_prefs::Store>>,
-    companion_actions: Arc<Mutex<()>>,
+    local_actions: Arc<Mutex<()>>,
     state: Arc<Mutex<Snapshot>>,
     battery_keys: Arc<Mutex<Option<battery_ble::Keys>>>,
     battery_cache: Arc<Mutex<battery_ble::Cache>>,
@@ -582,9 +578,6 @@ fn finish_audio_disconnect(ctx: &Ctx) -> bool {
     match hfp_guard::after_release(|| finish_audio_disconnect_after_hfp(ctx)) {
         Ok(failed) => failed,
         Err(error) => {
-            if let Some(intent) = ctx.pending_audio_disconnect.lock().unwrap().token {
-                companion::profiles_closed(ctx, intent, false);
-            }
             ctx.shutdown_cleanup_failed.store(true, Ordering::Release);
             log(&format!(
                 "hands-free restoration before disconnect: {error}"
@@ -635,7 +628,6 @@ fn finish_audio_disconnect_after_hfp(ctx: &Ctx) -> bool {
     } else {
         // Finish the saved disconnect before the receiver reports cleanup done.
         if let Some((sink, handsfree)) = bt::request_audio_for_cleanup(ctx.mac(), intent) {
-            companion::profiles_closed(ctx, intent, sink == 0 && handsfree == 0);
             log(&format!(
                 "bt: saved audio request completed (AudioSink={sink} Handsfree={handsfree})"
             ));
@@ -1186,8 +1178,7 @@ fn service_mic(
     *revision = current_revision;
     match action {
         Action::Start => {
-            let _companion_action = ctx.companion_actions.lock().unwrap();
-            companion::microphone_started(ctx);
+            let _local_action = ctx.local_actions.lock().unwrap();
             let started = Instant::now();
             stats.begin();
             ctx.state.lock().unwrap().mic_error = None;
@@ -3186,7 +3177,6 @@ fn request_audio_connection(ctx: &Ctx, state: &mut Snapshot, why: &'static str) 
     let Some(token) = bt::begin_audio_request(true) else {
         return false;
     };
-    companion::local_connected(ctx);
     ctx.case_return.lock().unwrap().cancel();
     ctx.user_disconnected.store(false, Ordering::Release);
     ctx.connect_requested.store(true, Ordering::Release);
@@ -3200,7 +3190,7 @@ fn request_audio_connection(ctx: &Ctx, state: &mut Snapshot, why: &'static str) 
 
 fn resume_case_return(ctx: &Ctx, address: u64, received_ms: u64) {
     if dongle::inhibits(ctx, false) { return; }
-    let _companion_action = ctx.companion_actions.lock().unwrap();
+    let _local_action = ctx.local_actions.lock().unwrap();
     #[cfg(feature = "hearing-test-research")]
     let Ok(probe) = HEARING_TEST_PROBE.try_lock() else {
         return;
@@ -3378,7 +3368,6 @@ fn disconnect_device(ctx: &Ctx) {
         if let Some(token) = token {
             ctx.pending_audio_disconnect.lock().unwrap().queue_disconnect(token);
         }
-        companion::disconnect_reserved(ctx, ctx.connect_requested.snapshot(), token);
     }
     ctx.hr_db.end_session();
     {
@@ -3390,7 +3379,6 @@ fn disconnect_device(ctx: &Ctx) {
     ctx.push_state();
     ctx.overlay("Disconnected");
     if ctx.receiver_done.load(Ordering::Acquire) {
-        companion::control_closed(ctx, ctx.mac(), true);
         let cleanup = ctx.clone();
         thread::spawn(move || finish_audio_disconnect(&cleanup));
     }
@@ -3467,11 +3455,10 @@ fn apply_dongle_command(ctx: &Ctx, cmd: Command) {
         || dongle_volume::apply(ctx, &cmd)
         || dongle::apply(ctx, &cmd)
         || dongle_health::apply(ctx, &cmd)
-        || companion_prefs::apply_local(ctx, &cmd)
     {
         return;
     }
-    companion::apply_local(ctx, &cmd);
+    companion_prefs::apply_local(ctx, &cmd);
 }
 
 fn apply_command(ctx: &Ctx, cmd: Command) {
@@ -3479,15 +3466,34 @@ fn apply_command(ctx: &Ctx, cmd: Command) {
     if ctx.shutting_down.load(Ordering::Acquire) {
         return;
     }
-    companion::pairing_override(ctx, &cmd);
     if dongle::apply(ctx, &cmd) { return; }
     if dongle_health::apply(ctx, &cmd) { return; }
-    if companion_prefs::apply_local(ctx, &cmd) || companion::apply_local(ctx, &cmd) {
+    if companion_prefs::apply_local(ctx, &cmd) {
         return;
     }
-    let _companion_action = companion::serializes(&cmd)
-        .then(|| ctx.companion_actions.lock().unwrap());
-    companion::local_override(ctx, &cmd);
+    let _local_action = matches!(
+        &cmd,
+        Command::Connect { .. }
+            | Command::Disconnect
+            | Command::RepairConnection
+            | Command::RebuildAudio
+            | Command::PairingCompleted { .. }
+            | Command::SetMicMode { .. }
+            | Command::SetMicPolicy { .. }
+            | Command::SetMicManualActive { .. }
+            | Command::ToggleMicManual
+            | Command::SetPlaybackMode { .. }
+            | Command::RetryPlayback
+            | Command::SetPlaybackBuffer { .. }
+            | Command::SetPlaybackBitrate { .. }
+            | Command::SetPlaybackLink { .. }
+            | Command::SetPlaybackGameMode { .. }
+            | Command::DongleControl {
+                opcode: 1 | 2 | 4,
+                ..
+            }
+    )
+        .then(|| ctx.local_actions.lock().unwrap());
     if let Command::PairingCompleted { address } = &cmd {
         #[cfg(feature = "hearing-test-research")]
         let _probe_reservation = pause_hearing_probe(ctx);
@@ -3676,11 +3682,8 @@ fn apply_prepared_command(
         Command::SetDongleAudioProfile { .. }
         | Command::SetDongleVolume { .. }
         | Command::SetDongleReconnectPolicy { .. }
-        | Command::GetDonglePerformance => {},
-        Command::CompanionLink { .. } | Command::CompanionStatus
-        | Command::CompanionBeginPairing { .. } | Command::CompanionCancelPairing { .. }
-        | Command::CompanionSwitch { .. } | Command::CompanionForget { .. }
-        | Command::CompanionSetPreference { .. } | Command::CompanionCallConsent { .. } => unreachable!(),
+        | Command::GetDonglePerformance | Command::ReadDongleReport { .. } => {},
+        Command::CompanionStatus | Command::CompanionSetPreference { .. } => return,
         Command::GetLoudSoundReduction => loud_sound_request(ctx, None),
         Command::GetTransparency => transparency_request(ctx, None, None),
         Command::SetTransparency { settings, expected } => {
@@ -4005,7 +4008,6 @@ fn apply_prepared_command(
                     state.playback_error = Some(error.to_string());
                     return;
                 }
-                companion::local_connected(ctx);
                 ctx.user_disconnected.store(false, Ordering::Release);
                 ctx.case_return.lock().unwrap().cancel();
                 ctx.connect_requested.store(true, Ordering::Release);
@@ -4050,7 +4052,6 @@ fn apply_prepared_command(
                 let Some(token) = bt::begin_audio_request(true) else {
                     return;
                 };
-                companion::local_connected(ctx);
                 reserve_native_playback_transition(&mut state);
                 let _ = pending.queue_connect(token);
             }
@@ -4439,7 +4440,7 @@ fn select_paired_device(ctx: &Ctx, mac: u64, name: &str, request: Option<u64>) -
     #[cfg(feature = "experimental-playback")]
     let native_bound = driver::native_audio_bound(mac);
     let connected = bt::is_connected(mac);
-    let _companion_action = ctx.companion_actions.lock().unwrap();
+    let _local_action = ctx.local_actions.lock().unwrap();
     let _write = ctx.settings_write.lock().unwrap();
     let _mic = ctx.mic_preference.lock().unwrap();
     let _hr = ctx.hr_commands.lock().unwrap();
@@ -4734,7 +4735,6 @@ fn run_receiver(ctx: Ctx) {
     let mut discovery_poll = None;
     loop {
         // No channel exists here, including before the first successful connect.
-        companion::control_closed(&ctx, ctx.mac(), true);
         finish_audio_disconnect(&ctx);
         if ctx.shutting_down.load(Ordering::Acquire) {
             ctx.receiver_done.store(true, Ordering::Release);
@@ -4803,7 +4803,7 @@ fn run_receiver(ctx: Ctx) {
                 resume_poll = Some(Instant::now());
                 let windows_connected = bt::is_connected(mac);
                 if windows_connected {
-                    let _companion_action = ctx.companion_actions.lock().unwrap();
+                    let _local_action = ctx.local_actions.lock().unwrap();
                     let _state = ctx.state.lock().unwrap();
                     let previous = ctx.connect_requested.snapshot();
                     if claim_windows_connection(
@@ -4922,7 +4922,7 @@ fn run_receiver(ctx: Ctx) {
         };
         reset_device_settings(&ctx);
         {
-            let _companion_action = ctx.companion_actions.lock().unwrap();
+            let _local_action = ctx.local_actions.lock().unwrap();
             let _state = ctx.state.lock().unwrap();
             if !ctx.connect_requested.is_current(connection_request)
                 || ctx.user_disconnected.load(Ordering::Acquire)
@@ -4954,7 +4954,7 @@ fn run_receiver(ctx: Ctx) {
                     Ok(false) => (), // Older drivers keep their existing outbound path.
                     Err(error) => {
                         drop(_state);
-                        drop(_companion_action);
+                        drop(_local_action);
                         log(&format!("run_receiver: signaling listener unavailable before AAP: {error}"));
                         give_up(&ctx, &mut reach_fails, connection_request);
                         thread::sleep(Duration::from_millis(1500));
@@ -5650,12 +5650,18 @@ fn run_receiver(ctx: Ctx) {
                                 ctx.conv_duck.lock().unwrap().restore();
                             } else {
                                 let target = ctx.volume_target();
-                                let guard = companion::ResumeGuard::capture(&ctx);
+                                let request = ctx.connect_requested.snapshot();
+                                let intent = bt::playback_intent();
+                                let address = ctx.mac();
                                 let resume_ctx = ctx.clone();
                                 ctx.conv_duck
                                     .lock()
                                     .unwrap()
-                                    .on_status(status, ctx.mac(), target, move || guard.is_some_and(|g| g.current(&resume_ctx)));
+                                    .on_status(status, ctx.mac(), target, move || {
+                                        native_media_route(&resume_ctx, address)
+                                            && resume_ctx.connect_requested.is_current(request)
+                                            && bt::playback_intent() == intent
+                                    });
                             }
                         }
                         if let Some((model, firmware, serial)) = aap::parse_metadata(data) {
@@ -5876,7 +5882,7 @@ fn run_receiver(ctx: Ctx) {
                     ctx.overlay("Disconnected");
                     ctx.hr_db.end_session();
                     {
-                        let _companion_action = ctx.companion_actions.lock().unwrap();
+                        let _local_action = ctx.local_actions.lock().unwrap();
                         let mut s = ctx.state.lock().unwrap();
                         s.connected = false;
                         clear_heart_rate(&mut s);
@@ -5990,7 +5996,6 @@ fn run_receiver(ctx: Ctx) {
             || driver.disconnect(),
             || finish_audio_disconnect(&ctx),
         );
-        companion::control_closed(&ctx, mac, close_result.is_ok());
         if close_result.is_ok() {
             // Confirmed channel closure retires even an unfinished receiver drain.
             let _preference = ctx.mic_preference.lock().unwrap();
@@ -6091,13 +6096,10 @@ fn poll_mic(ctx: Ctx, receiver: Option<thread::Thread>) {
         let active = status.is_some_and(|streams| streams > 0);
         let availability_changed = ctx.state.lock().unwrap().mic_available != status.is_some();
         let capture_changed = {
-            let _companion_action = active.then(|| ctx.companion_actions.lock().unwrap());
+            let _local_action = active.then(|| ctx.local_actions.lock().unwrap());
             let _preference = ctx.mic_preference.lock().unwrap();
             ctx.pipe.set_capture_active(active);
             let changed = ctx.capture_active.swap(active, Ordering::AcqRel) != active;
-            if changed && active {
-                companion::microphone_started(&ctx);
-            }
             let permitted = microphone_permitted(&ctx);
             let mut demand = ctx.mic_demand.lock().unwrap();
             if permitted {
@@ -6135,6 +6137,13 @@ fn poll_mic(ctx: Ctx, receiver: Option<thread::Thread>) {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--decode-report")) {
+        // Saved reports never require a running service, HID connection or device command.
+        if dongle_reports::decode_stdin().is_err() {
+            std::process::exit(2);
+        }
+        return;
+    }
     unsafe {
         let name = wide("Local\\NTPodsDongleDaemonSingleton");
         let _ = CreateMutexW(ptr::null(), 0, name.as_ptr());
@@ -6143,7 +6152,7 @@ fn main() {
         }
     }
 
-    // Create per-user storage before logging; the installer only creates machine-wide paths.
+    // The portable app creates its per-user storage on first launch.
     if let Ok(la) = std::env::var("LOCALAPPDATA") {
         let _ = std::fs::create_dir_all(format!("{la}\\NTPods"));
     }
@@ -6178,15 +6187,12 @@ fn main() {
     let playback_mode = ipc::PlaybackMode::Windows;
     pipe.set_feature_enabled(microphone_enabled);
     log(&format!("mic pipe opened: {}", pipe.is_open()));
-    let companion_state = companion::State::load();
-    let companion_held = companion_state.holds(mac);
     let ctx = Ctx {
         dongle: Arc::new(dongle::Controller::default()),
         dongle_volume: Arc::new(dongle_volume::Controller::default()),
         dongle_health: Arc::new(dongle_health::Controller::default()),
-        companion: Arc::new(Mutex::new(companion_state)),
         companion_preferences: Arc::new(Mutex::new(companion_prefs::Store::load())),
-        companion_actions: Arc::new(Mutex::new(())),
+        local_actions: Arc::new(Mutex::new(())),
         battery_keys: Arc::new(Mutex::new(battery_keys)),
         battery_cache: Arc::new(Mutex::new(battery_ble::Cache::default())),
         case_battery_cache: Arc::new(Mutex::new(battery_ble::CaseCache::default())),
@@ -6271,7 +6277,7 @@ fn main() {
         automatic_settings: Arc::default(),
         pipe,
         conv_duck: Arc::new(Mutex::new(volume::ConvDuck::new(conversation_volume))),
-        user_disconnected: Arc::new(AtomicBool::new(companion_held)),
+        user_disconnected: Arc::new(AtomicBool::new(false)),
         pending_audio_disconnect: Arc::new(Mutex::new(PendingAudioDisconnect::default())),
         last_repair: Arc::new(Mutex::new(None)),
         dev_name: Arc::new(Mutex::new(dev_name.clone())),
@@ -6283,7 +6289,6 @@ fn main() {
 
     // IPC: two one-directional pipe servers (events out, commands in).
     companion_prefs::initialize(&ctx);
-    companion::start(ctx.clone());
     {
         let c = ctx.clone();
         thread::spawn(move || unsafe { ipc_server::events_server(c) });

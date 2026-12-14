@@ -1,21 +1,13 @@
-# Windows documentation
-
-Start with the [Windows guide](../README.md) for setup and usage, or the
-[build guide](../../docs/BUILD-WINDOWS.md) for development.
+# Windows internals
 
 | Topic | Reference |
 | --- | --- |
-| Daemon ownership and named-pipe IPC | [Daemon and IPC](daemon-ipc/PLAN.md) |
-| Microphone decoding and recovery | [Microphone architecture](hires-mic/PLAN.md) |
-| Heart-rate channel, stream and report format | [Heart rate](heart-rate.md) |
-| Capturing and inspecting Bluetooth traffic | [Packet discovery](aap-packet-discovery.md) |
-| Current protocol implementation | [AirPods protocol](../../docs/AIRPODS-PROTOCOL.md) |
-| AAP commands and packet layouts | [AAP definitions](../../docs/AAP%20Definitions.md) |
+| USB control, audio, motion and accessory updates | [Protocol map](../../docs/AIRPODS-PROTOCOL.md) |
+| How WinUI talks to the daemon | [Named pipes](daemon-ipc/PLAN.md) |
+| How the update helper talks to WinUI and the Pico | [Firmware helper](../firmware/README.md) |
+| Working with existing AirPods captures | [Packet discovery](aap-packet-discovery.md) |
+| Building and checking a change | [Developer guide](../../CONTRIBUTING.md) |
 
-Driver contracts are documented in [AAP](../drivers/aap/README.md) and
-[microphone](../drivers/mic/README.md); the [playback guide](../playback/README.md)
-explains the AudioSink driver and codecs. The older `drivers/mic-portcls` source
-is retained for reference and is not supported by this build.
-
-Linux and Android development continues in
-[LibrePods](https://github.com/librepods-org/librepods).
+The old [microphone](https://github.com/Ripthulhu/ntpods/blob/93419b876d5cb438c8b589fdeff7f51cce948c96/windows/docs/hires-mic/PLAN.md)
+and [heart-rate](https://github.com/Ripthulhu/ntpods/blob/93419b876d5cb438c8b589fdeff7f51cce948c96/windows/docs/heart-rate.md)
+notes describe captures and host code from the earlier Bluetooth edition.

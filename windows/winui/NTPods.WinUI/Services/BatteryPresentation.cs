@@ -34,7 +34,7 @@ internal static class BatteryPresentation
         BatteryPart.Case => s.Battery.Case, _ => s.Battery.Headphone,
     });
 
-    public static byte? Reading(Snapshot s, BatteryPart part) => Reading(s, part, AppSettings.CacheDisconnectedBattery(s.DeviceId));
+    public static byte? Reading(Snapshot s, BatteryPart part) => Reading(s, part, AppSettings.CacheDisconnectedBattery(s.PreferenceDeviceId));
     internal static byte? Reading(Snapshot s, BatteryPart part, bool retainDisconnected) =>
         !retainDisconnected && ((part != BatteryPart.Case && Observation(s, part)?.Present == false) ||
             !s.Connected && !IsLive(s, part))

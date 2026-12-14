@@ -244,8 +244,10 @@ pub fn discover(previous_path: Option<&[u16]>) -> io::Result<Vec<Device>> {
                 uncertain = true;
                 continue;
             };
-            if !ntpods_ipc::valid_dongle_serial(&serial) || found.iter().any(|d| d.serial == serial)
-            {
+            if found.iter().any(|d| d.serial == serial) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Duplicate dongle serial"));
+            }
+            if !ntpods_ipc::valid_dongle_serial(&serial) {
                 uncertain = true;
                 continue;
             }

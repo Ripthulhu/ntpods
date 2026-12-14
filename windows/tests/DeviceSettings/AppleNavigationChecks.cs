@@ -33,10 +33,17 @@ internal static class AppleNavigationChecks
               "A waiting session can be stopped from the main page even when the dongle controls disappear.");
         check((string?)sections.Elements().First().Attribute(x + "Name") == "NameButton",
             "Name must be the first settings row after the compact battery hero.");
-        foreach (string optional in new[] { "CompanionCard", "VolumeCard" })
-            check(named.Single(e => (string?)e.Attribute(x + "Name") == optional).Ancestors()
-                .Any(e => (string?)e.Attribute(x + "Name") == "ExtraSections"),
-                "Windows-specific controls must follow the common Apple settings.");
+        check(named.Single(e => (string?)e.Attribute(x + "Name") == "VolumeCard").Ancestors()
+            .Any(e => (string?)e.Attribute(x + "Name") == "ExtraSections"),
+            "The Windows volume control must follow the common Apple settings.");
+        var settingsPage = XDocument.Load(Path.Combine(ui, "Pages", "SettingsPage.xaml"));
+        check(!page.Descendants().Concat(settingsPage.Descendants()).Any(e =>
+            e.Name.LocalName.StartsWith("Companion", StringComparison.Ordinal) ||
+            (string?)e.Attribute("Click") == "PhoneConnection_Click"),
+            "The USB dongle pages must not offer a separate phone link.");
+        var dongle = XDocument.Load(Path.Combine(ui, "Controls", "DongleCard.xaml"));
+        check(dongle.Descendants().Any(e => (string?)e.Attribute("Click") == "Phone_Click"),
+            "Bluetooth audio pairing remains available on the dongle.");
         var dongleCard = named.Single(e => (string?)e.Attribute(x + "Name") == "DongleCard");
         check((string?)dongleCard.ElementsBeforeSelf().Last().Attribute(x + "Name") == "DeviceBody",
             "Dongle setup must be reachable before a pair is selected and follow the device settings.");

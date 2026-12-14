@@ -693,13 +693,27 @@
     {"name": "query reconnect policy", "feature": "reconnect_policy", "payload": "17"},
     {"name": "set reconnect policy automatic", "feature": "reconnect_policy", "payload": "1701"},
     {"name": "read firmware version", "feature": "read_firmware_version", "payload": "18"},
-    {"name": "read routing status", "feature": "read_routing_status", "payload": "14"}
+    {"name": "read routing status", "feature": "read_routing_status", "payload": "14"},
+    {"name": "read raw battery state", "feature": "read_battery_state", "payload": "1c"},
+    {"name": "read Game Mode buffer", "feature": "game_buffer", "payload": "1d"},
+    {"name": "save 15 ms Game Mode buffer", "feature": "game_buffer", "payload": "1d0f"},
+    {"name": "save 30 ms Game Mode buffer", "feature": "game_buffer", "payload": "1d1e"},
+    {"name": "save 60 ms Game Mode buffer", "feature": "game_buffer", "payload": "1d3c"},
+    {"name": "read microphone timing", "feature": "mic_timing", "payload": "20"},
+    {"name": "read current link update route hints", "feature": "airpods_update_transport", "payload": "1a0811223344"},
+    {"name": "read primary without motion", "feature": "primary_status", "payload": "22"},
+    {"name": "read motion status", "feature": "motion_status", "payload": "1e"},
+    {"name": "open primary MTIC reader", "feature": "mtic_read", "payload": "1f01010102030405062a000000"},
+    {"name": "poll primary MTIC reader", "feature": "mtic_read", "payload": "1f0211223344"},
+    {"name": "read primary MTIC offset 448", "feature": "mtic_read", "payload": "1f0311223344c0010000"},
+    {"name": "finish primary MTIC", "feature": "mtic_read", "payload": "1f0411223344"},
+    {"name": "close primary MTIC reader", "feature": "mtic_read", "payload": "1f0511223344"}
   ],
   "aacp_readback": [
     {
-      "name": "battery report left 95 charging, right 91 not charging, case 62 optimized charging",
+      "name": "battery report left 95 charging, right 91 not charging, case 62 DEOC held",
       "hex": "0400040004000304015f010002015b020008013e0500",
-      "expect": {"listening_mode": "unknown", "battery_percent": [95, 91, 62], "charging_components": 5, "known": [true, true, true]}
+      "expect": {"listening_mode": "unknown", "battery_percent": [95, 91, 62], "charging_components": 1, "known": [true, true, true]}
     },
     {
       "name": "battery report right disconnected",
@@ -724,6 +738,21 @@
     {
       "name": "rejected: truncated battery report",
       "hex": "0400040004000204015f01000201",
+      "expect": {"listening_mode": "unknown", "battery_percent": [255, 255, 255], "charging_components": 0, "known": [false, false, false]}
+    },
+    {
+      "name": "battery report distinguishes DEOC and OBC without active charging",
+      "hex": "04000400040002040150050002014f0600",
+      "expect": {"listening_mode": "unknown", "battery_percent": [80, 79, 255], "charging_components": 0, "known": [true, true, false]}
+    },
+    {
+      "name": "rejected: duplicate known component invalidates whole battery report",
+      "hex": "04000400040002040150010004014f0600",
+      "expect": {"listening_mode": "unknown", "battery_percent": [255, 255, 255], "charging_components": 0, "known": [false, false, false]}
+    },
+    {
+      "name": "rejected: trailing byte after exact battery report",
+      "hex": "04000400040001040150010000",
       "expect": {"listening_mode": "unknown", "battery_percent": [255, 255, 255], "charging_components": 0, "known": [false, false, false]}
     }
   ],
@@ -819,11 +848,18 @@
     {"name": "rejected: response operation from host", "hex": "4150444701810200", "valid": false, "requests": 0}
   ],
   "layouts": [
+    {"name": "raw battery snapshot with separate DEOC and OBC observations", "layout": "battery_state", "hex": "012c03002a0000005005010064000000020000004f0601003200000001000000ffff0000ffffffff00000000", "fields": {"version": 1, "length": 44, "component_count": 3, "control_session": 42, "left_raw_level": 80, "left_raw_status": 5, "left_flags": 1, "left_age_milliseconds": 100, "left_revision": 2, "right_raw_level": 79, "right_raw_status": 6, "right_flags": 1, "right_age_milliseconds": 50, "right_revision": 1, "case_raw_level": 255, "case_raw_status": 255, "case_age_milliseconds": 4294967295}},
+    {"name": "raw DEOC observation", "layout": "battery_state_record", "hex": "500501006400000002000000", "fields": {"raw_level": 80, "raw_status": 5, "flags": ["observed"], "age_milliseconds": 100, "revision": 2}},
+    {"name": "raw OBC observation", "layout": "battery_state_record", "hex": "4f0601003200000001000000", "fields": {"raw_level": 79, "raw_status": 6, "flags": ["observed"], "age_milliseconds": 50, "revision": 1}},
+    {"name": "component never observed", "layout": "battery_state_record", "hex": "ffff0000ffffffff00000000", "fields": {"raw_level": 255, "raw_status": 255, "flags": [], "age_milliseconds": 4294967295}},
     {"name": "configure AAC-ELD variable bitrate 192000", "layout": "configure_audio_profile", "valid": true, "hex": "03030100ee0200", "fields": {"feature": 3, "requested_codec": "aac_eld", "rate_mode": "variable_bitrate", "requested_bitrate": 192000}},
     {"name": "configure automatic codec", "layout": "configure_audio_profile", "valid": true, "hex": "03000000000000", "fields": {"feature": 3, "requested_codec": "automatic", "rate_mode": "constant_bitrate", "requested_bitrate": 0}},
     {"name": "rejected: AAC with variable bitrate", "layout": "configure_audio_profile", "valid": false, "hex": "03020100f40100", "fields": {"feature": 3, "requested_codec": "aac", "rate_mode": "variable_bitrate", "requested_bitrate": 128000}},
     {"name": "rejected: SBC with a bitrate", "layout": "configure_audio_profile", "valid": false, "hex": "03010000f40100", "fields": {"feature": 3, "requested_codec": "sbc", "rate_mode": "constant_bitrate", "requested_bitrate": 128000}},
     {"name": "enable Game Mode", "layout": "set_game_mode", "hex": "0401", "fields": {"feature": 4, "enabled": 1}},
+    {"name": "request audio restart", "layout": "restart_audio", "hex": "1b0178563412", "fields": {"feature": 27, "action": "start", "request_id": 305419896}},
+    {"name": "query pending audio restart", "layout": "restart_audio", "hex": "1b0078563412", "fields": {"feature": 27, "action": "query", "request_id": 305419896}},
+    {"name": "relay accepted its first new audio packet", "layout": "restart_audio_status", "hex": "0104020078563412", "fields": {"version": 1, "phase": "submitted", "source": 2, "request_id": 305419896}},
     {"name": "audio profile: AAC-ELD streaming over USB, Game Mode confirmed at 60.0 ms", "layout": "audio_profile", "hex": "0103030100ee0200e0ea02000103010a58026400", "fields": {"version": 1, "requested_codec": "aac_eld", "actual_codec": "aac_eld", "rate_mode": "variable_bitrate", "requested_bitrate": 192000, "actual_bitrate": 191200, "game_mode_requested": 1, "game_mode_state": "confirmed", "input_ownership": "usb", "flags": ["streaming", "game_mode_supported"], "delay_tenths_milliseconds": 600, "startup_priming_milliseconds": 100}},
     {"name": "audio profile: idle on SBC, no delay report yet", "layout": "audio_profile", "hex": "01000100000000000000000000000000ffff6400", "fields": {"version": 1, "requested_codec": "automatic", "actual_codec": "sbc", "rate_mode": "constant_bitrate", "game_mode_state": "off", "input_ownership": "idle", "flags": [], "delay_tenths_milliseconds": 65535, "startup_priming_milliseconds": 100}},
     {"name": "audio profile: phone input, profile change pending, Game Mode restoring", "layout": "audio_profile", "hex": "01020200605b0300605b030000060205dc056400", "fields": {"version": 1, "requested_codec": "aac", "actual_codec": "aac", "rate_mode": "constant_bitrate", "requested_bitrate": 220000, "actual_bitrate": 220000, "game_mode_state": "restoring", "input_ownership": "phone", "flags": ["profile_pending", "microphone"], "delay_tenths_milliseconds": 1500, "startup_priming_milliseconds": 100}},
@@ -843,7 +879,20 @@
     {"name": "rejected: renew with a level", "layout": "volume_authority", "valid": false, "hex": "11010700000005", "fields": {"feature": 17, "action": "renew", "token": 7, "level": 5}},
     {"name": "rejected: set level 128", "layout": "volume_authority", "valid": false, "hex": "11030700000080", "fields": {"feature": 17, "action": "set_level", "token": 7, "level": 128}},
     {"name": "rejected: unknown action 4", "layout": "volume_authority", "valid": false, "hex": "11040700000000", "fields": {"feature": 17, "action": 4, "token": 7, "level": 0}},
+    {"name": "saved Game Mode buffer", "layout": "game_buffer", "hex": "011e", "fields": {"version": 1, "target": "ms_30"}},
+    {"name": "microphone timing, one boundary step", "layout": "mic_timing", "hex": "010101002a0000000800000049000000030000000c000000000000000000000000000000020000001d0000001f0000001e0000001e00000000000000000000000100000000000000010000000000000000000000b400000068010000000000000b0000000b000000000000000300000000000000680100001d0000001e00000000000000000000000000000000000000", "fields": {"version": 1, "running": 1, "owner": 1, "control_session": 42, "mic_session": 8, "elapsed_ms": 73, "packets": 3, "units": 12, "packet_pairs": 2, "arrival_last_ms": 29, "arrival_max_ms": 31, "header_last_ms": 30, "header_max_ms": 30, "max_spacing_difference_ms": 1, "across_uneven": 1, "within_max_ticks": 180, "across_max_ticks": 360, "decoded": 11, "published": 11, "first_uneven_packet": 3, "first_uneven_slot": 0, "first_uneven_ticks": 360, "first_uneven_arrival_ms": 29, "first_uneven_header_ms": 30}},
+    {"name": "primary after a role switch", "layout": "primary_status", "hex": "01020000290000002a000000", "fields": {"version": 1, "primary": 2, "generation": 41, "control_session": 42}},
+    {"name": "motion with late role and independent advertised value", "layout": "motion_status", "hex": "010210021e01320029000000ff030000de030000d9030000050000002a000000", "fields": {"version": 1, "primary": 2, "service": 16, "stage": 2, "applied_hz": 30, "advertised_valid": 1, "advertised": 50, "generation": 41, "envelopes": 1023, "accepted": 990, "published": 985, "withheld_no_role": 5, "control_session": 42}},
+    {"name": "MTIC waiting for model and offer", "layout": "mtic_status", "hex": "01000600000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", "fields": {"version": 1, "state": "waiting", "protocol": 6}},
     {"name": "firmware: standard 0.1.67", "layout": "firmware_version", "hex": "010001430000", "fields": {"version": 1, "major": 0, "minor": 1, "patch": 67, "variant": 0}},
-    {"name": "firmware: radio0076 with 16-bit patch", "layout": "firmware_version", "hex": "010102030101", "fields": {"version": 1, "major": 1, "minor": 2, "patch": 259, "variant": 1}}
+    {"name": "firmware: radio0076 with 16-bit patch", "layout": "firmware_version", "hex": "010102030101", "fields": {"version": 1, "major": 1, "minor": 2, "patch": 259, "variant": 1}},
+    {"name": "routing status: idle, no headset bound", "layout": "routing_status", "hex": "0120000001000000000000000000000000000000e80300000000000000000000", "fields": {"version": 1, "length": 32, "flags": [], "stage": "idle", "revision": 1, "control_session": 0, "last_action": "none", "uptime_milliseconds": 1000, "age_milliseconds": 0, "nonce": 0}},
+    {"name": "routing status: takeover pending before ownership", "layout": "routing_status", "hex": "012065030a00000044332211000000000000020040e20100c40900007a000000", "fields": {"version": 1, "length": 32, "flags": ["ownership_known", "takeover_pending", "a2dp_connected", "control_ready"], "stage": "ready_for_start", "revision": 10, "control_session": 287454020, "last_action": "takeover", "uptime_milliseconds": 123456, "age_milliseconds": 2500, "nonce": 122}},
+    {"name": "routing status: owned, microphone or call busy", "layout": "routing_status", "hex": "0120e3030a00000044332211000000000000020050e20100000000007a000000", "fields": {"version": 1, "length": 32, "flags": ["ownership_known", "audio_owned", "a2dp_connected", "control_ready", "microphone_or_call_busy"], "stage": "ready_for_start", "revision": 10, "control_session": 287454020, "last_action": "takeover", "uptime_milliseconds": 123472, "age_milliseconds": 0, "nonce": 122}},
+    {"name": "routing status: owned before release", "layout": "routing_status", "hex": "012063030a00000044332211000000000000020060e20100000000007a000000", "fields": {"version": 1, "length": 32, "flags": ["ownership_known", "audio_owned", "a2dp_connected", "control_ready"], "stage": "ready_for_start", "revision": 10, "control_session": 287454020, "last_action": "takeover", "uptime_milliseconds": 123488, "age_milliseconds": 0, "nonce": 122}},
+    {"name": "request routing release", "layout": "routing_handover", "hex": "15000a0000007b000000", "fields": {"feature": 21, "action": "release", "expected_revision": 10, "nonce": 123}},
+    {"name": "routing status: waiting for signaling to close", "layout": "routing_status", "hex": "012030000b00000045332211000000000000010070e20100000000007b000000", "fields": {"version": 1, "length": 32, "flags": ["release_pending", "a2dp_connected"], "stage": "idle", "revision": 11, "control_session": 287454021, "last_action": "release", "uptime_milliseconds": 123504, "age_milliseconds": 0, "nonce": 123}},
+    {"name": "routing status: released by dongle", "layout": "routing_status", "hex": "012008000b00000045332211000000000000010080e20100000000007b000000", "fields": {"version": 1, "length": 32, "flags": ["released"], "stage": "idle", "revision": 11, "control_session": 287454021, "last_action": "release", "uptime_milliseconds": 123520, "age_milliseconds": 0, "nonce": 123}},
+    {"name": "request routing takeover", "layout": "routing_handover", "hex": "15010b0000007c000000", "fields": {"feature": 21, "action": "takeover", "expected_revision": 11, "nonce": 124}}
   ]
 }

@@ -56,8 +56,12 @@ internal static class CompanionPreferenceChecks
         result.Add(Wire.ToLine(new CompanionSetPreferenceCmd { Key = "theme", Value = JsonSerializer.SerializeToElement("light"), RequestId = ulong.MaxValue }).TrimEnd('\n'));
         result.Add(Wire.ToLine(new CompanionSetPreferenceCmd { Key = "conversation_policy", Value = JsonSerializer.SerializeToElement(new ConversationPolicy
             { Mode = "abs_cap", First = "33", Second = "19.8" }), DeviceId = "001122334455", RequestId = 9_007_199_254_740_993UL }).TrimEnd('\n'));
-        result.Add(Wire.ToLine(new CompanionCallConsentCmd { Enabled = true, DeviceId = "001122334455", RequestId = ulong.MaxValue }).TrimEnd('\n'));
+        string query = Wire.ToLine(new CompanionStatusCmd());
+        Check(query == "{\"cmd\":\"companion_status\"}\n", "The local preference query retains its payload-free wire format.");
+        result.Add(query.TrimEnd('\n'));
+        Check(Wire.ParseEvent("""{"event":"companion_status","status":{"linked":true,"connected":true,"held_away":false,"phase":"idle"}}""") is null,
+            "An old phone-link status must not reach the application.");
         File.WriteAllLines(output, result);
-        Console.WriteLine("C#: typed shared preferences, consent separation, exact revisions/percentages and malformed input checks passed");
+        Console.WriteLine("C#: local preferences, exact revisions/percentages and malformed input checks passed");
     }
 }

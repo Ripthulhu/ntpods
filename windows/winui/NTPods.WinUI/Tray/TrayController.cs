@@ -21,7 +21,7 @@ public sealed class TrayController : IDisposable
     private readonly Action _onQuit;
     private readonly Action? _onBatteries;
 
-    private Snapshot? _lastSnapshot;
+    private TrayPresentation _lastSnapshot = new(new Snapshot(), 0);
     private TrayMenuWindow? _menuWindow;
 
     // Keep the base icon; release each generated badge's HICON when replacing it.
@@ -73,47 +73,19 @@ public sealed class TrayController : IDisposable
             var menu = new TrayMenuWindow(_client, _onOpen, _onQuit, _onBatteries);
             _menuWindow = menu;
             menu.Closed += (_, _) => { if (ReferenceEquals(_menuWindow, menu)) _menuWindow = null; };
-            menu.ShowAt(_lastSnapshot ?? new Snapshot());
+            menu.ShowAt(_lastSnapshot);
         }
         catch { }
     }
 
     /// Update the tooltip, badge and menu on the UI thread.
-    public void UpdateSnapshot(Snapshot s)
+    internal void UpdateSnapshot(TrayPresentation snapshot)
     {
-        _lastSnapshot = s;
-        _menuWindow?.UpdateSnapshot(s);
-
-        var name = string.IsNullOrWhiteSpace(s.DevName) ? "NTPods" : s.DevName;
-        bool live = BatteryPresentation.IsLive(s);
-        string statusKey = BatteryPresentation.StatusKey(s);
-        string status = Localize.Get(statusKey);
-        if (!live && BatteryPresentation.HasData(s)) status += " · " + Localize.Get("Battery.LastKnown");
-        else if (BatteryPresentation.IsCharging(s) && statusKey != "Battery.NearbyCharging")
-            status += " · " + Localize.Get("Battery_Charging");
-        var parts = new List<string>();
-        foreach (var (part, label) in new[] { (BatteryPart.Left, Localize.Get("Battery_LeftShort")),
-            (BatteryPart.Right, Localize.Get("Battery_RightShort")), (BatteryPart.Headphone, ""), (BatteryPart.Case, Localize.Get("Tray_CaseShort")) })
-            if (BatteryPresentation.ReadingText(s, part, label) is { Length: > 0 } text) parts.Add(text);
-        string tip = $"{status}\n{Clip(name, 40)}";
-        if (parts.Count > 0) tip += "\n" + string.Join("  ", parts);
-        if (s.Connected && !s.LinkStale && AncName(s.Anc) is string mode) tip += " · " + mode;
-        // Win32 NOTIFYICONDATA tooltip caps at 127 chars.
-        _icon.ToolTipText = Clip(tip, 127);
-
-        // Show the lowest live earbud or headphone reading; otherwise use the plain icon.
-        UpdateIconBadge(BatteryPresentation.LiveEarbudReading(s));
+        _lastSnapshot = snapshot;
+        _menuWindow?.UpdateSnapshot(snapshot);
+        _icon.ToolTipText = snapshot.Tooltip();
+        UpdateIconBadge(snapshot.Badge);
     }
-
-    /// The localized noise-control mode name for anc 1..4, or null if unknown.
-    private static string? AncName(byte anc) => anc switch
-    {
-        1 => Localize.Get("Anc_Off"),
-        2 => Localize.Get("Anc_NoiseCancellation"),
-        3 => Localize.Get("Anc_Transparency"),
-        4 => Localize.Get("Anc_Adaptive"),
-        _ => null,
-    };
 
     private void UpdateIconBadge(byte? level)
     {
@@ -135,14 +107,6 @@ public sealed class TrayController : IDisposable
             _badgeInitialized = false;
             if (_baseIcon is not null) SetIcon(_baseIcon, IntPtr.Zero);
         }
-    }
-
-    private static string Clip(string value, int limit)
-    {
-        if (value.Length <= limit) return value;
-        int length = limit - 1;
-        if (char.IsHighSurrogate(value[length - 1])) length--;
-        return value[..length] + "…";
     }
 
     private void RememberBadge(byte? level, bool light)

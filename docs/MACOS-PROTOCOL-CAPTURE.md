@@ -1,5 +1,8 @@
 # Comparing AirPods traffic with macOS
 
+This procedure uses a separate Mac Bluetooth controller. For the Pico itself,
+see [USB diagnostics](PICO-DONGLE.md#airpods-reports).
+
 Capture a complete connection and change one thing at a time. Compare handshakes,
 settings, codec negotiation and stream recovery with
 [NTPods' current protocol](AIRPODS-PROTOCOL.md).
@@ -90,10 +93,9 @@ Adaptive or newer sensors on Pro 1 is not a protocol failure.
 
 ### Custom Transparency and hearing settings
 
-Both settings are readable on AX200/Tahoe and on Windows with the
-[Apple host identity](BLUETOOTH-HOST-IDENTITY.md). Pro 3 Custom Transparency
-writes are verified; macOS hearing-adjustment writes and readback remain unverified.
-Use the layouts in the [ATT reference](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#att-settings).
+The original AX200/Tahoe captures contained reads of both settings. See the
+[recorded host conditions](https://github.com/Ripthulhu/ntpods/blob/93419b876d5cb438c8b589fdeff7f51cce948c96/docs/BLUETOOTH-HOST-IDENTITY.md)
+when comparing historical traces. Use the layouts in the [ATT reference](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#att-settings).
 
 1. Start capture before handover. Connect Pro 3 with both buds worn and other
    hosts disconnected. Leave hearing controls untouched for the baseline.

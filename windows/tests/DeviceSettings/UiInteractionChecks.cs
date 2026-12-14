@@ -81,6 +81,18 @@ internal static class UiInteractionChecks
             "Apple settings artwork must retain the same cached-model and unknown-model fallback rules.");
 
         var volume = new VolumeEditState();
+        var frame = new VolumeFrame();
+        for (byte value = 1; value <= 95; value++)
+        {
+            volume.Update(value, true);
+            check(!frame.Update(visible: false, changed: true), "Hidden edits should never schedule a paint.");
+        }
+        check(frame.Update(visible: true) && frame.Scheduled && volume.Displayed == 95,
+            "Reopening should schedule the latest level.");
+        check(!frame.Update(true, changed: true) && frame.Take() && !frame.Take(),
+            "Multiple updates before a frame need one paint.");
+        check(!frame.Update(true) && frame.Update(true, changed: true) && frame.Update(false) &&
+            !frame.Take() && frame.Update(true) && frame.Take(), "Hiding cancels a callback without losing the pending level.");
         var board = new DongleState { Present = true, Selected = true, Connected = true,
             Session = 3, Generation = 7, PairToken = 4, Serial = "pc", UsbAudioAvailable = true };
         check(!board.HasOutputVolume && SetDongleVolumeCmd.For(board, percent: 42) is null,
@@ -100,6 +112,16 @@ internal static class UiInteractionChecks
         board.Ambiguous = true;
         check(SetDongleVolumeCmd.For(board, muted: true) is null,
             "Multiple unselected USB boards must never receive a default-endpoint volume change.");
+        volume.Update(30, true);
+        volume.BeginInteraction();
+        volume.Request(42);
+        volume.RetireRoute();
+        volume.Update(25, true);
+        volume.RetireRoute();
+        check(!volume.Request(80) && volume.Requested is null && volume.Displayed == 25,
+            "A refused write followed by a connection change must not continue a drag on the new endpoint.");
+        volume.EndInteraction();
+        check(volume.Request(26) && volume.Displayed == 26, "After release a new gesture must work.");
         volume.Update(20, true);
         volume.BeginInteraction();
         volume.Request(40);
@@ -115,6 +137,20 @@ internal static class UiInteractionChecks
         check(volume.Requested is null && volume.Displayed == 70, "The final report releases the local edit.");
         volume.Update(65, true);
         check(volume.Displayed == 65, "Volume changes elsewhere must appear after the edit settles.");
+        volume.BeginInteraction();
+        volume.Request(70);
+        volume.Update(69, true);
+        check(volume.Displayed == 70, "Rounding must not interrupt a drag.");
+        volume.EndInteraction();
+        check(volume.Displayed == 69 && volume.Requested is null, "A rounded readback settles the gesture.");
+        volume.Request(70);
+        volume.Update(69, true);
+        check(volume.Requested is null, "A repeated rounded readback also settles a keyboard edit.");
+        volume.Update(55, true);
+        check(volume.Displayed == 55, "A stem edit follows a rounded volume reply immediately.");
+        volume.Request(70);
+        volume.Update(65, true);
+        check(volume.Displayed == 65 && volume.Requested is null, "A changed endpoint level supersedes an unconfirmed edit.");
         volume.Request(80);
         volume.Update(65, true);
         check(volume.Displayed == 80, "Keyboard and automation edits also survive delayed reports.");

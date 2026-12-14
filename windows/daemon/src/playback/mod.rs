@@ -840,7 +840,7 @@ fn run(
     let startup = Instant::now();
     let settings = settings::Settings::load()?;
     let generation = {
-        let _action = ctx.companion_actions.lock().unwrap();
+        let _action = ctx.local_actions.lock().unwrap();
         if stop.load(Ordering::Acquire) || ctx.shutting_down.load(Ordering::Acquire) ||
             !ctx.connect_requested.explicit() || ctx.user_disconnected.load(Ordering::Acquire) ||
             ctx.mac() != address || !bt::audio_request_is_current(intent) {
@@ -851,8 +851,6 @@ fn run(
     };
     render.set_ready(false)?;
     let session_ctx = ctx.clone();
-    let close_ctx = ctx.clone();
-    let close_serial = crate::companion::native_started(ctx, address, intent);
     let buffer_driver = driver.clone();
     let mut session = Session::open(
         driver,
@@ -872,7 +870,7 @@ fn run(
                 || !bt::audio_request_is_current(intent)
         },
         |mode| report_codec(mode, None),
-        move |closed| crate::companion::native_closed(&close_ctx, address, intent, close_serial, closed),
+        |_| {},
     )?;
     let mut buffer = buffer::Stream::new(ctx, address, intent, buffer_driver);
     let mode = session.mode;

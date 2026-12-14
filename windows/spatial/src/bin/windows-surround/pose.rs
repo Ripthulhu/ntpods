@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-const STALE: Duration = Duration::from_millis(250);
+pub(super) const STALE: Duration = Duration::from_millis(250);
 
 pub(crate) fn fade_yaw(degrees: f32, age: Duration) -> f32 {
     degrees * ((0.25 - age.as_secs_f32()) / 0.15).clamp(0.0, 1.0)

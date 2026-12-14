@@ -64,7 +64,7 @@ public sealed partial class DeviceHeader : UserControl
         string model = _artwork.Update(s, AppSettings.LastModel, AppSettings.LastDeviceId);
         // Don't clobber the name while the user is editing it.
         if (NameEdit.Visibility != Visibility.Visible)
-            DeviceName.Text = DeviceModels.DisplayName(s, DeviceModels.Find(model) is { Name.Length: > 0 } profile ? profile.Name : "NTPods");
+            DeviceName.Text = SelectedDevicePresentation.DisplayName(s, model);
 
         // Keep the normally hidden header image consistent with the battery artwork.
         var family = DeviceArt.Family(model, DeviceModels.Headphone(s));

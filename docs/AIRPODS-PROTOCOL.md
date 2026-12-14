@@ -1,81 +1,89 @@
-# AirPods protocol reference
+# NTPods USB protocol
 
-Wire formats, implementation links and hardware coverage for NTPods.
+Use this reference when changing how the Windows app talks to a Pico 2 W.
+The Pico owns the Bluetooth links. Read [setup and troubleshooting](PICO-DONGLE.md)
+for instructions on pairing, audio and updates.
 
-| Reference | Contents |
-| --- | --- |
-| [Controls, battery and sensors](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md) | AAP setup, settings, accessory reports, nearby BLE battery and signal finding, DULT case information, ATT and sensors |
-| [Playback and microphone](WINDOWS-AIRPODS-AUDIO-PROTOCOL.md) | AAC/AAC-ELD negotiation, media packets, mic uplink, recovery, and the limits of LE Audio/HDR findings |
-| [Apple Profile Fast Connect](APPLE-FAST-CONNECT.md) | Discovery, channel assignment, profile descriptors and the Windows driver boundary |
-| [macOS capture procedure](MACOS-PROTOCOL-CAPTURE.md) | Repeatable comparisons with Apple's implementation and a record for unknown traffic |
-| [macOS audio captures](MACOS-AUDIO-CAPTURE-2026-10-12.md) | Codec negotiation, gaming-audio buffer control and host timing |
-| [macOS case and sensor captures](MACOS-CASE-CAPTURE-2026-10-12.md) | Battery/charger checks, sensor descriptors, Transparency settings, UARP assets and a primary-bud handoff on Pro 3 |
-| [Model support](WINDOWS-MODEL-SUPPORT.md) | Capability profiles and which models have passed hardware checks |
-| [Hardware validation](WINDOWS-VALIDATION.md) | Test conditions, results and unresolved failures |
-| [Audio timing](WINDOWS-AUDIO-LATENCY.md) | Windows buffering, clocks and latency measurements |
-| [Windows volume bridge](WINDOWS-AVRCP-VOLUME.md) | Native endpoint/AVRCP synchronization, gain mapping and subscription lifetime |
-| [Microphone research](WINDOWS-MIC-PROTOCOL-RESEARCH.md) | Pinned upstream sources, clock assumptions and recovery constraints |
+## Which interface carries what?
 
-## Transport map
-
-| Layer | Traffic | NTPods implementation |
+| Interface | Contents | Implementation |
 | --- | --- | --- |
-| Bluetooth Classic L2CAP, PSM `0x1001` | Apple's accessory protocol, called AAP or AACP in these sources; controls, notifications and HQ microphone packets | [aap.rs](../windows/daemon/src/aap.rs), [AAP driver](../windows/drivers/aap) |
-| AVDTP signaling and media | Playback codec selection, stream control and encoded AAC/AAC-ELD | [playback](../windows/daemon/src/playback), [playback guide](../windows/playback/README.md) |
-| BLE manufacturer advertisements | Nearby battery, case and identity-verified signal reports without opening audio | [battery_ble.rs](../windows/daemon/src/battery_ble.rs), [nearby_finder.rs](../windows/daemon/src/nearby_finder.rs) |
-| BLE GATT, DULT non-owner service | Read-only information from a nearby charging case, separate from the Classic bud connection | [BluetoothCaseInformation.cs](../windows/winui/NTPods.WinUI/Services/BluetoothCaseInformation.cs), [DultCaseProtocol.cs](../windows/winui/NTPods.WinUI/Services/DultCaseProtocol.cs) |
-| BLE GATT, FD44 Hawkeye control points | Case sound/configuration research; separate framing and initialization from DULT | No production writer; [sound and bonding limits](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#case-sound-and-bonding-limits) |
-| ATT | Additional settings, including hearing-assistance data | [device settings](../windows/daemon/src/device_settings.rs), [hearing.rs](../windows/daemon/src/hearing.rs) |
-| Standard Bluetooth profiles | Service discovery, media controls and hands-free audio can also appear in a host capture | Mostly handled by Windows; NTPods leaves hands-free endpoints available for [manual configuration](WINDOWS-FEATURES.md#microphone) |
-| Windows driver/IPC | PCM handoff and application state; these formats are local to NTPods | [IPC](../windows/ipc/src/lib.rs), [driver source](../windows/drivers) |
-| USB HID to Pico 2 W | Bounded AACP/ATT settings transactions on the dongle's selected Classic link | [dongle_rpc.rs](../windows/daemon/src/dongle_rpc.rs), [dongle_health.rs](../windows/daemon/src/dongle_health.rs) |
+| Windows named pipes | Commands and snapshots between the app and daemon | [IPC contract](../windows/docs/daemon-ipc/PLAN.md) |
+| USB HID, usage `FF31:0001` | Board identity, status, commands and transactions | [Discovery](../windows/daemon/src/dongle_hid.rs), [status and receipts](../windows/daemon/src/dongle_protocol.rs) |
+| USB Audio Class 2 | Stereo PCM to the Pico, microphone PCM back to Windows | [Audio path](WINDOWS-AIRPODS-AUDIO-PROTOCOL.md) |
+| Motion reports in the same HID collection | Orientation, reporting ear and rate requests | [Motion reader](../windows/spatial/src/bin/windows-surround/motion.rs) |
+| USB HID and serial | Accessory discovery, package transfer, Apply and version checks | [Update helper](../windows/firmware/README.md) |
 
-The USB hearing/diagnostic path reuses the native record parsers and complete
-profile readback checks. It keeps separate state pinned to the USB session and
-Bluetooth generation. USB acceptance is not device confirmation. No test-signed
-Windows driver is required for this path, but Pico hardware validation remains
-pending; native Bluetooth results do not establish dongle support.
+The board starts as `CAFE:4005` with control only. In the audio personality
+it becomes `CAFE:4015`. Match the serial and HID usage across this change.
+Treat the reopened handle as a new session and check the active AirPods
+identity and connection generation again. A visible board, an active AACP
+link, a Windows output and ownership of playback are separate conditions.
 
-Hearing and diagnostic workflows require the dongle's settings-lease capability
-(`0x20`). One client holds it from baseline reads through writes, verification and
-mode cleanup, so concurrent phone edits cannot overwrite the PC's changes. An
-expired lease cannot be reacquired halfway through an edit. Older firmware needs
-an update; unlocked raw transactions are rejected. Queued typed setting writes
-complete only after local transmission and still need device readback.
+On USB revision `0x0102`, motion shares the audio board's vendor collection.
+Read input report `0x04` and request the rate with feature report `0x05`.
+The separate motion interface on usage `0x03` belongs to revision `0x0101`.
+The control-only board has no motion reports. Check the sample timestamps
+to measure the delivered rate. Game Mode caps it at 50 Hz.
 
-An HCI trace shows the host/controller boundary. It can expose L2CAP and media
-payloads after Bluetooth link decryption, but it does not reveal all traffic
-between the earbuds or the earbuds and case. Case state reported through a bud
-is evidence of that report, not a capture of the case's own radio exchange.
+## HID feature reports
 
-## How to read the evidence
+The [generated Rust definition](../windows/daemon/src/dongle_control_protocol.rs)
+contains the exact offsets for this checkout. Offsets below include the
+report ID. Control and RPC feature reports are 64 bytes. Bytes 1–4 are
+`APDG`, byte 5 is protocol version 1 and byte 6 is length 64. Multi-byte
+integers are little-endian.
 
-- **Implemented:** the current parser, sender or state machine handles it.
-  A regression test establishes that code's behavior on its supplied input.
-- **Hardware checked:** the validation record names the model, firmware and
-  observed outcome. A successful write alone does not confirm a setting changed.
-- **Reference-derived:** the mapping comes from a named upstream implementation
-  or capture. It still needs hardware comparison when marked unverified.
-- **Unknown:** bytes or a suspected purpose without enough evidence to assign
-  semantics. Keep the uncertainty with the field or command.
+| ID | Direction | Fields after the header |
+| --- | --- | --- |
+| 2 | Read status | Byte 7 contains independent flags for the A2DP link, AACP readiness, streaming, phone, mic, phone pairing and USB playback. Generation starts at 8, selected address at 12 and capabilities at 42. |
+| 2 | Send command | Opcode at 7, generation at 8, address at 12, sequence at 18 and argument at 22. Match the result in status bytes 36–41 against the pending sequence and opcode. |
+| 3 | RPC | Operation at 7, generation at 8, transaction sequence at 12, total length at 16, fragment offset at 18, fragment length at 20, phase at 21 and up to 42 payload bytes at 22. |
 
-Recorded hardware checks cover Pro 3 on firmware 9A348 and selected first-generation
-Pro features. A shared parser or catalog entry does not establish the same
-behavior on every AirPods generation. Consult the model table for each feature.
+Report 2 covers reconnect, pairing, listening mode and phone pairing.
+[RPC](../windows/daemon/src/dongle_rpc.rs) carries ATT requests, AACP
+packets, cached records and typed features. A report ID, capability bit and
+typed feature number belong to different namespaces. For example, feature
+26 selects the update transport and capability `0x0400` advertises it.
 
-The older [AAP definitions](AAP%20Definitions.md), [opcode list](opcodes.md),
-[control list](control_commands.md) and [device information](device-info.md)
-retain useful upstream material. Prefer the current Windows references above
-when those older tables differ from the implementation.
+## Confirming a change
 
-## Updating a decoded field
+1. Check the selected board, bond, generation and advertised capabilities.
+   Reject an old reply even if the command name matches.
+2. Serialize transactions for the board. A multi-step hearing or diagnostics
+   operation requires a settings lease (capability `0x0020`, feature 10)
+   held from baseline through verification and cleanup. Abort on lease loss.
+3. Check the receipt and then the relevant device state. For a setting, read
+   back the affected fields. For Game Mode, check the fresh receiver report
+   and transition state. For an update, read the active build after reconnect.
+   Avoid repeating a write just because the reply was lost.
 
-Record its direction, transport, opcode, offset, width, byte order, valid values
-and length checks. Link the parser or sender and its regression case. For a
-hardware claim, add the model/firmware and capture frame numbers to the private
-evidence record, then publish a sanitized result in the validation matrix.
-Use synthetic fixtures for keys, addresses and audio-bearing packets.
+See [setting layouts and evidence](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md)
+and [firmware update stages](../windows/firmware/README.md).
 
-Keep unresolved fields visible in the protocol reference. Do not infer a
-field's meaning from one correlated event or copy a dissector label into the
-supported-feature list without checking the bytes.
+## Maintaining compatibility
+
+The [firmware specification](https://github.com/Ripthulhu/airpods-dongle/blob/main/protocol/dongle-protocol.json)
+and [USB guide](https://github.com/Ripthulhu/airpods-dongle/blob/main/docs/USB-CONTROL.md)
+track the firmware repository. This client pins a particular export in
+[dongle-protocol.lock.json](../dongle-protocol.lock.json). Regenerate
+bindings, [vectors](../windows/daemon/tests/fixtures/dongle-protocol-vectors.json)
+and the verifier together from the firmware checkout. Run
+`python tools/check_dongle_protocol.py` and the [regression checks](../windows/tests/README.md).
+The Python [maintenance helper](../windows/firmware/README.md) has its own
+protocol copy to check during a refresh.
+
+## Bluetooth references
+
+Use decoded packet fields to compare firmware behavior. Host captures
+cannot show all traffic between the buds or prove what a listener heard.
+Keep device identifiers, hearing records and audio-bearing packets private.
+
+- [AAP observations and attribution](AAP%20Definitions.md), [opcodes](opcodes.md),
+  [control commands](control_commands.md) and [device information](device-info.md).
+- [Apple Profile Fast Connect](APPLE-FAST-CONNECT.md) and the [native sensor contract](SENSOR-PROTOCOL.md).
+  These describe Bluetooth formats underneath the USB interface.
+- [macOS capture procedure](MACOS-PROTOCOL-CAPTURE.md), [audio](MACOS-AUDIO-CAPTURE-2026-10-12.md),
+  [case and sensors](MACOS-CASE-CAPTURE-2026-10-12.md), [Headphone Accommodations](MACOS-ACCOMMODATIONS-CAPTURE-2026-10-24.md)
+  and [ATT writes](NOTE8-ATT-WRITES-2026-10-24.md).
+- [Hardware validation](WINDOWS-VALIDATION.md) separates software tests from checks on a connected pair.

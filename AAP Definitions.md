@@ -1,5 +1,5 @@
-# AAP protocol documentation
+# AirPods protocol documentation
 
-See the [protocol index](docs/AIRPODS-PROTOCOL.md) for NTPods' current wire formats
-and the [AAP observations](docs/AAP%20Definitions.md) for historical LibrePods
-findings and their license notice.
+Start with the [Windows USB interface](docs/AIRPODS-PROTOCOL.md) for the
+Pico dongle. The [historical AAP observations](docs/AAP%20Definitions.md)
+cover the underlying Bluetooth packets and include their attribution.

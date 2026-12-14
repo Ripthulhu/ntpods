@@ -21,16 +21,16 @@ try {
     if ($LASTEXITCODE) { throw 'Dongle protocol check failed.' }
     & python.exe windows/tests/test-localization.py
     if ($LASTEXITCODE) { throw 'Localization check failed.' }
+    & python.exe -B -m unittest discover -s windows/firmware/tests
+    if ($LASTEXITCODE) { throw 'AirPods firmware checks failed.' }
     & $cargo test --locked --manifest-path windows/daemon/Cargo.toml
     if ($LASTEXITCODE) { throw 'Daemon tests failed.' }
     & pwsh -NoProfile -File windows/tests/test-ipc.ps1
     if ($LASTEXITCODE) { throw 'IPC checks failed.' }
-    & dotnet run --project windows/tests/DeviceSettings --configuration Release
-    if ($LASTEXITCODE) { throw 'Device controls checks failed.' }
-    & dotnet run --project windows/tests/Startup --configuration Release
-    if ($LASTEXITCODE) { throw 'Startup checks failed.' }
-    & dotnet run --project windows/tests/ClientSession --configuration Release
-    if ($LASTEXITCODE) { throw 'Client session checks failed.' }
+    foreach ($suite in 'DeviceSettings', 'ListeningMode', 'Hotkey', 'IslandMotion', 'SensorUi', 'Startup', 'ClientSession') {
+        & dotnet run --project "windows/tests/$suite" --configuration Release
+        if ($LASTEXITCODE) { throw "$suite checks failed." }
+    }
     & $cargo build --locked --release --manifest-path windows/daemon/Cargo.toml
     if ($LASTEXITCODE) { throw 'Daemon build failed.' }
     & $msbuild windows/winui/NTPods.WinUI/NTPods.WinUI.csproj -restore -t:Build -p:Configuration=Release -p:Platform=x64 -p:VisualStudioVersion=18.0 -p:RestorePackagesWithLockFile=true -p:RestoreLockedMode=true -nr:false -v:minimal "-p:OutDir=$package/"
@@ -44,6 +44,8 @@ try {
             throw "Missing listening room asset: $sceneFile"
         }
     }
+    & python.exe -B windows/firmware/prepare.py (Join-Path $package 'firmware')
+    if ($LASTEXITCODE) { throw 'AirPods service packaging failed.' }
     $spatial = Join-Path $PSScriptRoot 'spatial'
     $manifest = Join-Path $spatial 'Cargo.toml'
     $target = Join-Path $spatial 'target'

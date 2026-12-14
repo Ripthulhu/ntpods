@@ -49,6 +49,13 @@ internal sealed class ListeningModeMotion
         else _left.Target = left;
     }
 
+    public (uint Mode, uint Strength, double Left) BeginDrag(uint mode, uint strength, double now, bool animate)
+    {
+        Press(true, now, animate);
+        // While expanding, the painted thumb need not represent the chosen strength.
+        return (mode, strength, Layout.ClampLeft(Left));
+    }
+
     public void Press(bool pressed, double now, bool animate)
     {
         Tick(now);

@@ -52,9 +52,8 @@ fn main() {
                 if key == "theme" && value == json!("light")));
             assert!(matches!(from_line::<Command>(lines[3]), Some(Command::CompanionSetPreference { key, value, device_id: Some(id), request_id: 9_007_199_254_740_993 })
                 if key == "conversation_policy" && value == json!({"mode":"abs_cap","first":"33","second":"19.8","pause_media":false}) && id == "001122334455"));
-            assert!(matches!(from_line::<Command>(lines[4]), Some(Command::CompanionCallConsent { enabled: true, device_id, request_id: u64::MAX })
-                if device_id == "001122334455"));
-            println!("Rust: shared preference and local call-consent IPC roundtrips passed");
+            assert!(matches!(from_line::<Command>(lines[4]), Some(Command::CompanionStatus)));
+            println!("Rust: local preference IPC roundtrips passed");
         }
         _ => panic!("expected emit or check"),
     }

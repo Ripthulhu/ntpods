@@ -53,6 +53,51 @@ impl Edit {
             edit.muted = muted;
         }
     }
+
+    fn current(&self, ctx: &Ctx) -> bool {
+        let state = ctx.state.lock().unwrap();
+        !ctx.shutting_down.load(Ordering::Acquire)
+            && ctx.dongle.inventory_ready()
+            && Target::current(&state.dongle).as_ref() == Some(&self.target)
+            && ctx.dongle_volume.pending.lock().unwrap().is_none()
+    }
+
+    fn apply<E>(
+        &self,
+        ctx: &Ctx,
+        set_level: impl Fn(u8) -> Result<(), E>,
+        get_mute: impl FnOnce() -> Result<bool, E>,
+        set_mute: impl FnOnce(bool) -> Result<(), E>,
+    ) -> Result<(), E> {
+        // Change gain on the muted side of a transition. A COM call can outlive
+        // the selected pair or the user's intent, so recheck before each setter.
+        if !self.current(ctx) {
+            return Ok(());
+        }
+        if self.muted != Some(true) {
+            if let Some(percent) = self.percent {
+                set_level(percent)?;
+            }
+        }
+        if let Some(muted) = self.muted {
+            if !self.current(ctx) {
+                return Ok(());
+            }
+            let observed = get_mute()?;
+            if !self.current(ctx) {
+                return Ok(());
+            }
+            if observed != muted {
+                set_mute(muted)?;
+            }
+            if muted && self.current(ctx) {
+                if let Some(percent) = self.percent {
+                    set_level(percent)?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -74,7 +119,8 @@ pub(super) fn apply(ctx: &Ctx, command: &Command) -> bool {
     };
     let state = ctx.state.lock().unwrap();
     let d = &state.dongle;
-    if d.session == session
+    if ctx.dongle.inventory_ready()
+        && d.session == session
         && d.generation == generation
         && d.pair_token == pair_token
         && d.output_volume.is_some()
@@ -110,18 +156,15 @@ fn read(endpoint: &IAudioEndpointVolume) -> Option<DongleVolume> {
     }
 }
 
-fn write(endpoint: &IAudioEndpointVolume, edit: Edit) -> windows::core::Result<()> {
-    unsafe {
-        if let Some(percent) = edit.percent {
-            endpoint.SetMasterVolumeLevelScalar(f32::from(percent) / 100.0, std::ptr::null())?;
-        }
-        if let Some(muted) = edit.muted {
-            if endpoint.GetMute()?.as_bool() != muted {
-                endpoint.SetMute(muted, std::ptr::null())?;
-            }
-        }
-    }
-    Ok(())
+fn write(ctx: &Ctx, endpoint: &IAudioEndpointVolume, edit: Edit) -> windows::core::Result<()> {
+    edit.apply(
+        ctx,
+        |percent| unsafe {
+            endpoint.SetMasterVolumeLevelScalar(f32::from(percent) / 100.0, std::ptr::null())
+        },
+        || unsafe { Ok(endpoint.GetMute()?.as_bool()) },
+        |muted| unsafe { endpoint.SetMute(muted, std::ptr::null()) },
+    )
 }
 
 pub(super) fn start(ctx: Ctx) {
@@ -148,10 +191,9 @@ pub(super) fn start(ctx: Ctx) {
             let edit = controller.pending.lock().unwrap().take();
             let observed = endpoint.as_ref().and_then(|endpoint| {
                 if let Some(edit) = edit {
-                    if Some(&edit.target) == target.as_ref()
-                        && Target::current(&ctx.state.lock().unwrap().dongle) == target
-                    {
-                        write(endpoint, edit).ok()?;
+                    if Some(&edit.target) == target.as_ref() {
+                        // Even a failed edit can have applied the first of two setters.
+                        let _ = write(&ctx, endpoint, edit);
                     }
                 }
                 read(endpoint)
@@ -251,6 +293,119 @@ mod tests {
     }
 
     #[test]
+    fn coalesced_edits_change_level_only_on_the_muted_side_and_stop_on_failure() {
+        let ctx = connected_ctx();
+        for (muted, expected) in [(true, ["mute", "level"]), (false, ["level", "unmute"])] {
+            for failure in [None, Some(expected[0]), Some(expected[1])] {
+                let mut slot = None;
+                let target = Target::current(&ctx.state.lock().unwrap().dongle).unwrap();
+                Edit::queue(&mut slot, target.clone(), Some(90), None);
+                Edit::queue(&mut slot, target, None, Some(muted));
+                let calls = std::cell::RefCell::new(Vec::new());
+                let record = |name| {
+                    calls.borrow_mut().push(name);
+                    if failure == Some(name) {
+                        Err(name)
+                    } else {
+                        Ok(())
+                    }
+                };
+                let result = slot.unwrap().apply(
+                    &ctx,
+                    |percent| {
+                        assert_eq!(percent, 90);
+                        record("level")
+                    },
+                    || Ok(!muted),
+                    |on| record(if on { "mute" } else { "unmute" }),
+                );
+                assert_eq!(result.err(), failure);
+                let count = if failure == Some(expected[0]) { 1 } else { 2 };
+                assert_eq!(calls.into_inner(), &expected[..count]);
+            }
+        }
+    }
+
+    #[test]
+    fn blocked_level_or_mute_read_cannot_unmute_a_newer_edit_or_replacement_pair() {
+        for during_level in [true, false] {
+            for replace in [true, false] {
+                let ctx = connected_ctx();
+                let target = Target::current(&ctx.state.lock().unwrap().dongle).unwrap();
+                let edit = Edit {
+                    target,
+                    percent: Some(90),
+                    muted: Some(false),
+                };
+                let interrupt = || {
+                    if replace {
+                        ctx.state.lock().unwrap().dongle.pair_token += 1;
+                    } else {
+                        Edit::queue(
+                            &mut ctx.dongle_volume.pending.lock().unwrap(),
+                            edit.target.clone(),
+                            None,
+                            Some(true),
+                        );
+                    }
+                };
+                edit.apply(
+                    &ctx,
+                    |_| {
+                        if during_level {
+                            interrupt()
+                        }
+                        Ok::<_, ()>(())
+                    },
+                    || {
+                        assert!(!during_level);
+                        interrupt();
+                        Ok(true)
+                    },
+                    |_| panic!("Stale unmute"),
+                )
+                .unwrap();
+                assert_eq!(
+                    ctx.dongle_volume
+                        .pending
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|e| e.muted),
+                    (!replace).then_some(true)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_newer_change_during_mute_prevents_a_late_gain_write() {
+        let ctx = connected_ctx();
+        let target = Target::current(&ctx.state.lock().unwrap().dongle).unwrap();
+        let edit = Edit {
+            target,
+            percent: Some(90),
+            muted: Some(true),
+        };
+        edit.apply(
+            &ctx,
+            |_| panic!("Stale level"),
+            || Ok::<_, ()>(false),
+            |on| {
+                assert!(on);
+                Edit::queue(
+                    &mut ctx.dongle_volume.pending.lock().unwrap(),
+                    edit.target.clone(),
+                    Some(20),
+                    None,
+                );
+                Ok(())
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn rapid_edits_keep_latest_gain_and_mute_intent_on_the_same_board_only() {
         let mut slot = None;
         let mut target = Target {
@@ -273,8 +428,7 @@ mod tests {
         assert_eq!(slot.unwrap().percent, None);
     }
 
-    #[test]
-    fn ipc_dispatch_accepts_only_explicit_edits_for_the_current_readable_output() {
+    fn connected_ctx() -> Ctx {
         let ctx = Ctx::for_test();
         ctx.state.lock().unwrap().dongle = DongleState {
             session: 7,
@@ -287,6 +441,12 @@ mod tests {
             usb_audio_available: true,
             ..Default::default()
         };
+        ctx
+    }
+
+    #[test]
+    fn ipc_dispatch_accepts_only_explicit_edits_for_the_current_readable_output() {
+        let ctx = connected_ctx();
         let send = |session, generation, pair_token, percent, muted| {
             crate::apply_dongle_command(
                 &ctx,

@@ -128,6 +128,10 @@ fn state() -> DongleState {
                 reported_delay_tenths_ms: Some(65534),
                 priming_ms: 100,
             }),
+            motion_status: Some(ntpods_ipc::DongleMotionStatus {
+                primary: 2, applied_hz: 50, advertised: Some(25), generation: u32::MAX,
+                envelopes: 49, accepted: 96, published: 72, withheld: 24, control_session: 13,
+            }),
             performance: Some(DonglePerformanceState {
                 input: 1,
                 codec: 3,
@@ -175,13 +179,18 @@ fn main() {
                         ..Default::default()
                     }))
                 })
-                .collect::<String>(),
+                .chain([to_line(&Event::DongleReport {
+                    session: u64::MAX, generation: u32::MAX, request_id: 91,
+                    report: ntpods_ipc::DongleReport { skipped: 0, completion_unconfirmed: true, rows: vec![ntpods_ipc::DongleReportRow {
+                        event: 0x230000, fields: [("force_peak".into(), -34)].into(),
+                    }] },
+                })]).collect::<String>(),
         )
         .unwrap(),
         "check" => {
             let text = std::fs::read_to_string(&args[2]).unwrap();
             let lines: Vec<_> = text.lines().collect();
-            assert_eq!(lines.len(), 12);
+            assert_eq!(lines.len(), 13);
             for (line, expected) in lines[..2].iter().zip([state(), DongleState::default()]) {
                 let Some(Event::State(snapshot)) = from_line::<Event>(line) else {
                     panic!("wrong event")
@@ -198,7 +207,7 @@ fn main() {
                 })
             ));
             let target = format!("dongle:{}:{}", u64::MAX, u32::MAX);
-            for (line, kind) in lines[3..9].iter().zip(0..6) {
+            for (line, kind) in lines[3..10].iter().zip(0..7) {
                 let Some(Command::DongleHealth {
                     session: u64::MAX,
                     generation: u32::MAX,
@@ -234,12 +243,13 @@ fn main() {
                     ) => {}
                     (4, Command::GetDonglePerformance) => {}
                     (5, Command::SetDongleReconnectPolicy { automatic: false }) => {}
+                    (6, Command::ReadDongleReport { request_id: 91 }) => {}
                     _ => panic!("health command changed"),
                 }
             }
-            assert!(matches!(from_line::<Command>(lines[9]),
+            assert!(matches!(from_line::<Command>(lines[10]),
                 Some(Command::SelectDongle { serial }) if serial == "BOARD-B"));
-            for (line, expected) in lines[10..].iter().zip([(Some(59), None), (None, Some(false))]) {
+            for (line, expected) in lines[11..].iter().zip([(Some(59), None), (None, Some(false))]) {
                 let Some(Command::SetDongleVolume { session: u64::MAX, generation: u32::MAX, pair_token,
                     percent, muted }) = from_line(line) else { panic!("volume command lost its target") };
                 assert_eq!(pair_token, u64::MAX - 2);

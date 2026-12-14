@@ -89,7 +89,7 @@ foreach (var model in new[] { "A2083", "A2084", "A2096", "A3184" })
         Check(ListeningModePolicy.CanSend(legacy, false, 0x0D, mode), "Legacy ANC models expose Off, Transparency and Noise Cancellation.");
     Check(!ListeningModePolicy.CanSend(legacy, false, 0x0D, 4), "Pro 1 and Max 1 must never send Adaptive.");
     var unsupported = new ListeningModeRequest();
-    unsupported.QueueGesture(4, 50);
+    unsupported.QueueGesture(4, 50, selectMode: true);
     Check(unsupported.TakeNext(legacy) is null && !unsupported.HasTarget, "An unsupported queued mode must be discarded, not retried forever.");
 }
 foreach (double width in new[] { 268d, 640d })
@@ -175,10 +175,36 @@ Check(offGesture.TakeNext(silentOff) is null && !offGesture.HasTarget, "Disablin
 silentOff.AllowOffRequested = true;
 silentOff.DeviceControlsPending[Feature.AllowOff] = 2;
 Check(!ListeningModePolicy.CanSend(silentOff, false, 0x0D, 1), "A pending Allow Off change blocks an Off command");
+var scoped = new ListeningModeRequest();
+var board = Ready();
+board.DeviceId = "dongle:4:2";
+board.Dongle.PairToken = 7;
+scoped.Bind(board, 1);
+board.Dongle.Health.DeviceSettingsPending = true;
+scoped.QueueGesture(4, 66);
+Check(scoped.TakeNext(board) is null && scoped.HasWork, "A setting operation holds back the latest Adaptive drag.");
+board.Dongle.Health.DeviceSettingsPending = false;
+Check(scoped.TakeNext(board) == (ControlId.AdaptiveNoiseStrength, 66u), "The gesture proceeds when the daemon can accept it.");
+Check(!scoped.TrySend(1, _ => false) && !scoped.HasWork, "A refused write must release both the mode and queued gesture immediately.");
+scoped.QueueGesture(2, 0);
+Check(scoped.TakeNext(board) is not null && !scoped.TrySend(2, _ => throw new Exception("Stale daemon")) &&
+    !scoped.HasWork, "A timer cannot send to a replacement daemon before the new snapshot arrives.");
+scoped.Bind(board, 2);
+scoped.QueueGesture(2, 0);
+board.Dongle.PairToken++;
+Check(scoped.Bind(board, 2) && !scoped.HasWork, "A new pair must never inherit an unsent drag even on the same board.");
+scoped.QueueGesture(2, 0);
+Check(scoped.TakeNext(board) is not null && scoped.TrySend(2, cmd =>
+    cmd is SetDeviceControlCmd { Id: 0x0D, Value: 2, DeviceId: "dongle:4:2" }) && scoped.IsPending,
+    "The next gesture uses the correct selected target and awaits acknowledgement.");
+board.Dongle.MicrophoneActive = true;
+scoped.Update(board, false);
+Check(!scoped.HasWork, "Opening the mic cancels the unsent part of a dongle gesture.");
+
 var request = new ListeningModeRequest();
 var device = Ready();
 device.DeviceControls[0x0D] = 3;
-request.QueueGesture(4, 75);
+request.QueueGesture(4, 75, selectMode: true);
 Check(request.TakeNext(device) == (0x0D, 4u), "Entering Adaptive sends its mode first");
 Check(request.DisplayMode(3) == 4 && request.DisplayStrength(50) == 75, "Pending selection must stay where the user left it");
 Check(device.DeviceControls[0x0D] == 3 && device.DeviceControls[ControlId.AdaptiveNoiseStrength] == 50, "Preview must never replace confirmed state");
@@ -199,11 +225,55 @@ device.AdaptiveStrengthRequested = 75;
 request.Update(device, false);
 Check(!request.IsPending && request.TakeNext(device) is null && !request.HasTarget, "Successful silent send completes the target without another write");
 
+foreach (bool sent in new[] { false, true })
+{
+    device = Ready();
+    request.QueueGesture(4, 75, selectMode: false);
+    if (sent)
+    {
+        Check(request.TakeNext(device) == (ControlId.AdaptiveNoiseStrength, 75u), "Strength edits send no mode command.");
+        request.QueueGesture(4, 80, selectMode: false);
+        device.AdaptiveStrengthRequested = 75;
+    }
+    device.DeviceControls[0x0D] = 2;
+    request.Update(device, false);
+    Check(request.TakeNext(device) is null && !request.HasTarget && !request.IsPending && request.DisplayMode(2) == 2,
+        "A stem press cancels both an unsent strength and any successor to an acknowledged strength.");
+}
+device = Ready();
+device.DeviceControls[0x0D] = 3;
+request.QueueGesture(4, 40, selectMode: true);
+request.QueueGesture(4, 75, selectMode: false);
+Check(request.TakeNext(device) == (0x0D, 4u), "A rail crossing survives movement before the first send.");
+device.DeviceControls[0x0D] = 4;
+request.Update(device, false);
+device.DeviceControls[0x0D] = 2;
+Check(request.TakeNext(device) is null && !request.HasTarget,
+    "A confirmed crossing cannot be replayed after the mode changes before strength is sent.");
+
+foreach (uint from in new uint[] { 2, 3 })
+{
+    var thumb = new ListeningModeMotion();
+    var original = ListeningModeLayout.Create(480, from, true);
+    var goal = ListeningModeLayout.Create(480, 4, true);
+    thumb.SetTarget(original, original.LeftFor(from, 50), 0, false, false);
+    thumb.SetTarget(goal, goal.LeftFor(4, 50), 25, false, true);
+    var press = thumb.BeginDrag(4, 50, 75, true);
+    Check(thumb.Layout.StrengthAt(press.Left) != 50 && press.Strength == 50,
+        "Pressing during expansion preserves the chosen strength despite the moving thumb.");
+    thumb.Press(false, 80, true);
+    Check(request.TakeNext(Ready()) is null, "Releasing without movement sends no setting.");
+    var moved = goal.ResolveDrag(goal.LeftFor(4, press.Strength) + 2, press.Strength, true);
+    request.QueueGesture(moved.Mode, moved.Strength, selectMode: moved.Mode != press.Mode);
+    Check(request.TakeNext(Ready()) == (ControlId.AdaptiveNoiseStrength, 51u), "Small deliberate movements still apply.");
+    request.Cancel();
+}
+
 foreach (var failure in new[] { "disconnect", "stale", "error", "missing", "superseded", "rejected", "unconfirmed", "cancel" })
 {
     device = Ready();
     device.DeviceControls[0x0D] = 3;
-    request.QueueGesture(4, 25);
+    request.QueueGesture(4, 25, selectMode: true);
     Check(request.TakeNext(device) == (0x0D, 4u), "Each cancellation check starts with a queued strength");
     device.DeviceControlsPending[0x0D] = 4;
     request.Update(device, false);
@@ -245,7 +315,7 @@ Check(request.TakeNext(device) is null && !request.HasTarget, "No intermediate v
 // A late Adaptive acknowledgement must not replay a strength after the gesture leaves it.
 device = Ready();
 device.DeviceControls[0x0D] = 3;
-request.QueueGesture(4, 25);
+request.QueueGesture(4, 25, selectMode: true);
 Check(request.TakeNext(device) == (0x0D, 4u), "Cross-mode drag starts with mode request");
 request.QueueGesture(2, 25);
 device.DeviceControls[0x0D] = 4;
@@ -259,14 +329,14 @@ Check(request.TakeNext(device) is null && !request.HasTarget, "Leaving Adaptive 
 device = Ready();
 device.DeviceControls[0x0D] = 3;
 device.DeviceControls.Remove(ControlId.AdaptiveNoiseStrength);
-request.QueueGesture(4, 25);
+request.QueueGesture(4, 25, selectMode: true);
 Check(request.TakeNext(device) == (0x0D, 4u), "Missing strength readback must not prevent selecting Adaptive");
 device.DeviceControls[0x0D] = 4;
 request.Update(device, false);
 Check(request.TakeNext(device) is null && !request.HasTarget, "Unavailable strength must not strand an otherwise completed mode gesture");
 device = Ready();
 device.AncUnconfirmed = true;
-request.QueueGesture(4, 25);
+request.QueueGesture(4, 25, selectMode: true);
 Check(request.TakeNext(device) == (0x0D, 4u),
     "A fresh gesture must reassert an uncertain mode even if its old readback matches");
 request.Update(device, false);

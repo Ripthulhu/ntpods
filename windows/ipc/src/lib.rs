@@ -421,6 +421,34 @@ impl Default for NearbyFinderState {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DongleMotionStatus {
+    pub primary: u8,
+    pub applied_hz: u8,
+    pub advertised: Option<u8>,
+    pub generation: u32,
+    pub envelopes: u32,
+    pub accepted: u32,
+    pub published: u32,
+    pub withheld: u32,
+    pub control_session: u32,
+}
+
+/// Only known numeric fields cross the pipe. A report can contain device identifiers elsewhere.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DongleReportRow {
+    pub event: u32,
+    pub fields: BTreeMap<String, i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DongleReport {
+    pub rows: Vec<DongleReportRow>,
+    pub skipped: usize,
+    #[serde(default)]
+    pub completion_unconfirmed: bool,
+}
+
 /// USB health data belongs to its dongle session, never the native Bluetooth target.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -485,10 +513,12 @@ pub struct DongleHealthState {
     pub allow_off_requested: Option<bool>,
     pub adaptive_strength_requested: Option<u32>,
     pub anc_unconfirmed: bool,
+    pub firmware_auto_pause: bool,
     pub reconnect_automatically: Option<bool>,
     pub reconnect_policy_error: bool,
     pub audio: Option<DongleAudioState>,
     pub performance: Option<DonglePerformanceState>,
+    pub motion_status: Option<DongleMotionStatus>,
     pub nearby_finder: NearbyFinderState,
     pub hearing_aid_enabled: Option<bool>,
     pub hearing_aid_revision: u64,
@@ -1057,44 +1087,15 @@ pub enum Command {
         muted: Option<bool>,
     },
     GetDonglePerformance,
+    ReadDongleReport { request_id: u64 },
     SetDongleReconnectPolicy { automatic: bool },
-    /// Approve one already-bonded companion app. The secret is never published in events.
-    CompanionLink {
-        peer_address: String,
-        secret_hex: String,
-        device_id: String,
-        #[serde(default)]
-        request_id: u64,
-    },
+    /// Legacy query name for the local preference snapshot.
     CompanionStatus,
-    CompanionBeginPairing {
-        peer_address: String,
-        device_id: String,
-        code: String,
-        request_id: u64,
-    },
-    CompanionCancelPairing { request_id: u64 },
-    CompanionSwitch {
-        target: CompanionTarget,
-        device_id: String,
-        #[serde(default)]
-        request_id: u64,
-    },
-    CompanionForget {
-        #[serde(default)]
-        request_id: u64,
-    },
     CompanionSetPreference {
         key: String,
         value: serde_json::Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         device_id: Option<String>,
-        #[serde(default)]
-        request_id: u64,
-    },
-    CompanionCallConsent {
-        enabled: bool,
-        device_id: String,
         #[serde(default)]
         request_id: u64,
     },
@@ -1314,36 +1315,6 @@ pub enum Command {
     Shutdown,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CompanionTarget {
-    Pc,
-    Android,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CompanionStatus {
-    pub linked: bool,
-    pub connected: bool,
-    pub device_id: Option<String>,
-    pub peer_address: Option<String>,
-    pub held_away: bool,
-    pub phase: String,
-    pub error: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pairing: Option<CompanionPairingStatus>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CompanionPairingStatus {
-    pub request_id: u64,
-    pub device_id: String,
-    pub peer_address: String,
-    pub phase: String,
-    pub remaining_ms: u32,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompanionPreference {
@@ -1400,8 +1371,11 @@ fn motion_timestamp<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
-    CompanionStatus {
-        status: CompanionStatus,
+    DongleReport {
+        request_id: u64,
+        session: u64,
+        generation: u32,
+        report: DongleReport,
     },
     CompanionPreferences {
         preferences: CompanionPreferences,
@@ -2306,31 +2280,24 @@ mod tests {
     }
 
     #[test]
-    fn companion_setup_request_ids_accept_legacy_and_preserve_u64() {
-        for kind in ["companion_link", "companion_forget"] {
-            let mut command = serde_json::json!({ "cmd": kind });
-            if kind == "companion_link" {
-                command["peer_address"] = "AA:BB:CC:DD:EE:FF".into();
-                command["secret_hex"] = "ab".repeat(32).into();
-                command["device_id"] = "001122334455".into();
-            }
-            for request in [None, Some(0), Some(u64::MAX)] {
-                if let Some(request) = request {
-                    command["request_id"] = request.into();
-                }
-                let parsed = from_line::<Command>(&command.to_string()).unwrap();
-                let actual = match parsed {
-                    Command::CompanionLink { request_id, .. }
-                    | Command::CompanionForget { request_id } => request_id,
-                    _ => panic!("wrong setup command"),
-                };
-                assert_eq!(actual, request.unwrap_or(0));
-            }
-            for invalid in ["-1", "18446744073709551616", "1.5", "true", "null", "\"1\""] {
-                command["request_id"] = serde_json::from_str(invalid).unwrap();
-                assert!(from_line::<Command>(&command.to_string()).is_none());
-            }
+    fn retired_phone_link_messages_are_rejected() {
+        for line in [
+            r#"{"cmd":"companion_link","peer_address":"AA:BB:CC:DD:EE:FF","device_id":"001122334455","secret_hex":"00"}"#,
+            r#"{"cmd":"companion_begin_pairing","peer_address":"AA:BB:CC:DD:EE:FF","device_id":"001122334455","code":"01234567","request_id":1}"#,
+            r#"{"cmd":"companion_cancel_pairing","request_id":1}"#,
+            r#"{"cmd":"companion_switch","target":"android","device_id":"001122334455","request_id":2}"#,
+            r#"{"cmd":"companion_forget"}"#,
+            r#"{"cmd":"companion_call_consent","device_id":"001122334455","enabled":true,"request_id":3}"#,
+        ] {
+            assert!(from_line::<Command>(line).is_none(), "{line}");
         }
+
+        let event = r#"{"event":"companion_status","status":{"linked":true,"connected":true,"held_away":false,"phase":"idle"}}"#;
+        assert!(from_line::<Event>(event).is_none());
+        assert!(matches!(
+            from_line::<Command>(r#"{"cmd":"companion_status"}"#),
+            Some(Command::CompanionStatus)
+        ));
     }
 
     #[test]

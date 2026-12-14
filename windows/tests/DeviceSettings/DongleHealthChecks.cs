@@ -6,6 +6,25 @@ internal static class DongleHealthChecks
 {
     public static void Run(Action<bool, string> check)
     {
+        var pairing = new DongleState { Present = true, Serial = "BOARD-A", Session = 4, Generation = 3, Capabilities = 1 };
+        var unchanged = new DongleState { Present = true, Serial = "BOARD-A", Session = 4, Generation = 3, Capabilities = 1 };
+        check(DongleHealthPresentation.CanPair(pairing) && DongleHealthPresentation.SamePairingTarget(pairing, 6, unchanged, 6),
+            "An unchanged idle board can finish the open pairing dialog.");
+        check(!DongleHealthPresentation.SamePairingTarget(pairing, 6, unchanged, 7),
+            "Restarting the daemon while the dialog is open invalidates the consent.");
+        unchanged.PairToken = 7;
+        check(!DongleHealthPresentation.SamePairingTarget(pairing, 6, unchanged, 6),
+            "A different pair on the same board needs its own confirmation.");
+        unchanged.PairToken = 0;
+        unchanged.Serial = "BOARD-B";
+        check(!DongleHealthPresentation.SamePairingTarget(pairing, 6, unchanged, 6),
+            "Confirmation cannot follow the picker to a different board.");
+        pairing.UsbPlayback = true;
+        check(!DongleHealthPresentation.CanPair(pairing), "Playback starting while pairing is open must block replacement.");
+        var pause = new Snapshot { Dongle = pairing };
+        check(DongleHealthPresentation.HostAutoPause(pause), "Legacy dongles keep their host pause preference.");
+        pairing.Health.FirmwareAutoPause = true;
+        check(!DongleHealthPresentation.HostAutoPause(pause), "Firmware ear detection must not expose a competing host pause switch.");
         var controlOnly = new DongleState { Present = true, Serial = "BOARD-A", AvailableDevices = [new() { Serial = "BOARD-A" }] };
         check(DongleHealthPresentation.Attached(controlOnly) && !controlOnly.UsbAudioAvailable &&
             DongleHealthPresentation.ConnectionKey(controlOnly) == "Dongle_NotConnected",
@@ -46,6 +65,11 @@ internal static class DongleHealthChecks
         var native = new Snapshot { DeviceId = "native", DevName = "Native pair", Serial = "NATIVE-SERIAL", Model = "A2084", Connected = true, HearingAidError = "native error" };
         var board = new DongleState { UsbAudioAvailable = false };
         check(DongleHealthPresentation.ReconnectPolicyIdle(board), "The control-only dongle can change its reconnect preference.");
+        board.Health.Audio = new() { Streaming = true };
+        check(!DongleHealthPresentation.ReconnectPolicyIdle(board), "Fresh audio activity blocks policy writes even if the status page still shows idle.");
+        board.Health.Audio = new() { MicrophoneActive = true };
+        check(!DongleHealthPresentation.ReconnectPolicyIdle(board), "A live microphone blocks policy writes before its status flag catches up.");
+        board.Health.Audio = null;
         board.UsbPlayback = true;
         check(!DongleHealthPresentation.ReconnectPolicyIdle(board), "A silent open USB output also blocks the flash write.");
         board.UsbPlayback = false;
@@ -184,6 +208,53 @@ internal static class DongleHealthChecks
         check(DongleHealthPresentation.Route(native, projected.DeviceId, new SetDongleAudioProfileCmd { Codec = 1 }) is DongleHealthCmd &&
             DongleHealthPresentation.Route(native, projected.DeviceId, new SetDeviceControlCmd { Id = 0x16, Value = 0x0501 }) is DongleHealthCmd,
             "Codec and device controls share the bounded dongle transport.");
+        var off = new SetPlaybackGameModeCmd { Enabled = false };
+        var on = new SetPlaybackGameModeCmd { Enabled = true };
+        dongle.Health.TransparencyPending = true;
+        check(!DongleHealthPresentation.CanSetGameMode(dongle, false),
+            "Starting a Game Mode request must wait for active settings transactions.");
+        dongle.Health.TransparencyPending = false;
+        dongle.Health.Available = false;
+        var missedMetadata = DongleHealthPresentation.Project(native);
+        check(!missedMetadata.Connected && missedMetadata.PlaybackAvailable && missedMetadata.PlaybackGameMode == true &&
+            DongleHealthPresentation.Route(native, projected.DeviceId, off) is DongleHealthCmd &&
+            DongleHealthPresentation.Route(native, projected.DeviceId, read) is null,
+            "A missed metadata read keeps a fresh audio request usable without enabling stale hearing controls.");
+        dongle.Health.Audio = null;
+        var expiredAudio = DongleHealthPresentation.Project(native);
+        check(!expiredAudio.PlaybackAvailable && expiredAudio.PlaybackGameMode is null && expiredAudio.PlaybackState == "waiting_audio" &&
+            DongleHealthPresentation.GameModeHelpKey(dongle.Health.Audio, null) == "Playback_WaitingForAudio" &&
+            DongleHealthPresentation.Route(native, projected.DeviceId, off) is null,
+            "Expired audio cannot leave an old switch active or authorize a write.");
+        foreach (bool requested in new[] { true, false })
+        {
+            dongle.Health.Audio = new() { GameModeRequested = requested, GameModeSupported = true, GameModeState = "failed" };
+            var failure = DongleHealthPresentation.Project(native);
+            check(failure.PlaybackGameMode == requested &&
+                DongleHealthPresentation.GameModeHelpKey(dongle.Health.Audio, null) ==
+                    (requested ? "Playback_GameModeOnFailed" : "Playback_GameModeOffFailed") &&
+                DongleHealthPresentation.Route(native, projected.DeviceId, requested ? on : off) is DongleHealthCmd,
+                "A matching request echo retains the failure direction, and Try again can resend the same setting.");
+            dongle.Health.DeviceSettingsPending = true;
+            check(DongleHealthPresentation.Route(native, projected.DeviceId, requested ? on : off) is null &&
+                DongleHealthPresentation.GameModeHelpKey(dongle.Health.Audio, requested) == "DeviceSetting.Pending",
+                "The old failure is superseded while a new attempt is pending and cannot trigger another request.");
+            dongle.Health.DeviceSettingsPending = false;
+        }
+        dongle.Health.Audio = new() { GameModeState = "unsupported", GameModeRequested = true };
+        check(DongleHealthPresentation.GameModeHelpKey(dongle.Health.Audio, null) == "Playback_GameModeUnsupported" &&
+            DongleHealthPresentation.Route(native, projected.DeviceId, on) is null &&
+            DongleHealthPresentation.Route(native, projected.DeviceId, off) is DongleHealthCmd,
+            "The unsupported route still allows clearing the requested setting.");
+        dongle.Health.Available = true;
+        dongle.Health.Audio = new() { GameModeSupported = true, GameModeRequested = true, GameModeState = "confirmed" };
+        check(DongleHealthPresentation.GameModeHelpKey(dongle.Health.Audio, null) == "Playback_GameModeActive",
+            "Confirmed Game Mode has a distinct active status.");
+        dongle.Pending = true;
+        check(DongleHealthPresentation.Project(native).PlaybackGameMode is null &&
+            DongleHealthPresentation.Route(native, projected.DeviceId, off) is null,
+            "A connection change invalidates the last Game Mode report and action.");
+        dongle.Pending = false;
         string finderId = DongleHealthPresentation.FinderProject(native).DeviceId;
         dongle.Generation++;
         dongle.Connected = false;

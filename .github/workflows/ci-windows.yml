@@ -100,9 +100,18 @@ jobs:
           tag=dongle-nightly
           title="NTPods USB dongle nightly (build $GITHUB_RUN_NUMBER)"
           notes="$RUNNER_TEMP/dongle-release.md"
-          echo 'Extract NTPods-Dongle-Windows-x64.zip and open `ntpods-winui.exe`. Windows supplies the USB audio and HID drivers.' > "$notes"
-          echo >> "$notes"
-          echo "[Source]($GITHUB_SERVER_URL/$GH_REPO/tree/$GITHUB_SHA) · [Build]($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID)" >> "$notes"
+          guide="$GITHUB_SERVER_URL/$GH_REPO/blob/$GITHUB_SHA/docs/PICO-DONGLE.md"
+          {
+            echo "# NTPods for the AirPods Dongle"
+            echo
+            echo 'Extract `NTPods-Dongle-Windows-x64.zip` and open `ntpods-winui.exe` on Windows 11 x64. Windows supplies the USB drivers.'
+            echo
+            echo "[Connect your dongle]($guide#connection-lifecycle) · [Set up spatial audio]($guide#spatial-audio) · [Check AirPods firmware]($guide#airpods-firmware)"
+            echo
+            echo '---'
+            echo
+            echo "[Validation notes]($GITHUB_SERVER_URL/$GH_REPO/blob/$GITHUB_SHA/docs/WINDOWS-VALIDATION.md) · [Source]($GITHUB_SERVER_URL/$GH_REPO/tree/$GITHUB_SHA) · [Build]($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$GITHUB_RUN_ID)"
+          } > "$notes"
           assets=(NTPods-Dongle-Windows-x64.zip NTPods-Dongle-source.zip SHA256SUMS.txt)
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" "${assets[@]}" --clobber

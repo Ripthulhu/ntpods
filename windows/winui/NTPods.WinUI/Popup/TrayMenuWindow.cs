@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.InteropServices;
 using NTPods.WinUI.Ipc;
+using NTPods.WinUI.Tray;
 using NTPods.WinUI.Services;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
@@ -34,8 +35,7 @@ public sealed class TrayMenuWindow : Window
         Content = _view;
         Title = "NTPods menu";
 
-        _view.OnAnc = (mode, deviceId) => _client.SetAnc(mode, deviceId);
-        _view.OnMute = command => _client.Send(command);
+        _view.OnCommand = command => _client.Send(command);
         _view.OnOpen = () => _onOpen();
         _view.OnBatteries = onBatteries;
         _view.OnQuit = () => _onQuit();
@@ -56,14 +56,14 @@ public sealed class TrayMenuWindow : Window
     }
 
     /// Refresh and resize an already visible menu.
-    public void UpdateSnapshot(Snapshot snapshot)
+    internal void UpdateSnapshot(TrayPresentation snapshot)
     {
         if (_closed) return;
         _view.Apply(snapshot);
         if (_positioned) PositionMenu();
     }
 
-    public void ShowAt(Snapshot snapshot)
+    internal void ShowAt(TrayPresentation snapshot)
     {
         if (_closed) return;
         try

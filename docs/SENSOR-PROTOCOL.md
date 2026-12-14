@@ -1,10 +1,11 @@
 # Sensor protocol contract v1
 
-NTPods and LibrePods Android share this contract for the opt-in native AACP sensor
-path. Both repositories carry identical `sensor-wire-v1.json` fixtures and this
-document; update both copies together. Each implementation tests its local copy,
-without requiring another checkout or a network connection. Audio, volume,
-handover, microphone transport and dongle HID are separate contracts.
+This is the native AACP reference used by the shared parser fixtures.
+It describes the inputs to the Bluetooth implementation. For the USB
+renderer’s rate request, reporting ear and calibration, see
+[dongle motion](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#sensors).
+The [original shared contract](https://github.com/Ripthulhu/ntpods/blob/93419b876d5cb438c8b589fdeff7f51cce948c96/docs/SENSOR-PROTOCOL.md)
+records the host implementations tested against fixture v1.
 
 ## Supported transports
 
@@ -138,10 +139,8 @@ frame. The dongle declares AACP 4096, but its HCI buffers cap actual receive MTU
 Apple identity requirements have not been measured by this change. MTU, audio
 buffers and identity policy are unchanged.
 
-Current dongle HID does not expose this motion model. This patch adds no sensor
-capability bit or firmware subscription. A future bridge must explicitly own a
-stream, return generation/freshness, stop on owner loss and demonstrate audio/mic
-coexistence. Native parser support does not imply dongle motion support.
+The dongle exposes processed motion through a separate HID contract.
+Native parser coverage alone cannot establish compatibility with that path.
 
 ## Fixtures, attribution and limits
 

@@ -30,7 +30,8 @@ public sealed partial class TransparencyCard : UserControl
 
     private bool Available => Client?.IsReady == true && _snapshot.Connected && !_snapshot.LinkStale &&
         DeviceModels.Find(_snapshot.Model).CustomTransparency;
-    private bool OtherBusy => _snapshot.HeadphoneAccommodations?.Pending == true || _snapshot.HearingAidPending ||
+    private bool Dongle => _snapshot.Dongle.Present && _snapshot.DeviceId.StartsWith("dongle:", StringComparison.Ordinal);
+    private bool OtherBusy => _snapshot.Dongle.Health.DeviceSettingsPending || _snapshot.HeadphoneAccommodations?.Pending == true || _snapshot.HearingAidPending ||
         _snapshot.HardwareDiagnosticsPending || _snapshot.HearingMetadataPending || _snapshot.LoudSoundReductionPending ||
         _snapshot.MicCaptureActive || _snapshot.MicUplinkActive ||
         _snapshot.MicState is not ("idle" or "unavailable") ||
@@ -66,13 +67,18 @@ public sealed partial class TransparencyCard : UserControl
             if (value is not null)
             {
                 EnableSwitch.IsOn = value.Enabled;
-                Amplification.Maximum = Math.Max(100, 100 * TransparencyTuning.Amplification(value));
-                Amplification.Value = 100 * TransparencyTuning.Amplification(value);
-                Balance.Minimum = Math.Min(-100, 100 * TransparencyTuning.Balance(value));
-                Balance.Maximum = Math.Max(100, 100 * TransparencyTuning.Balance(value));
-                Balance.Value = 100 * TransparencyTuning.Balance(value);
-                bool canonical = TransparencyTuning.CanEditCombined(value);
-                Amplification.IsEnabled = Balance.IsEnabled = editable && canonical;
+                float gain = TransparencyTuning.Amplification(value);
+                float balance = TransparencyTuning.Balance(value);
+                bool canonical = TransparencyTuning.CanEditCombined(value, Dongle);
+                float gainLimit = Dongle && canonical ? TransparencyTuning.AmplificationLimit(value) : 1;
+                float balanceLimit = Dongle && canonical ? TransparencyTuning.BalanceLimit(value) : 1;
+                Amplification.Maximum = 100 * Math.Max(gain, gainLimit);
+                Amplification.Value = 100 * gain;
+                Balance.Minimum = 100 * Math.Min(-balanceLimit, balance);
+                Balance.Maximum = 100 * Math.Max(balanceLimit, balance);
+                Balance.Value = 100 * balance;
+                Amplification.IsEnabled = editable && canonical && gainLimit > -1;
+                Balance.IsEnabled = editable && canonical && balanceLimit > 0;
                 string gainHelp = canonical ? "" : Localize.Get("Transparency.CustomGainRange");
                 AutomationProperties.SetHelpText(Balance, gainHelp);
                 AutomationProperties.SetHelpText(Amplification, gainHelp);
@@ -102,8 +108,8 @@ public sealed partial class TransparencyCard : UserControl
         if (ReferenceEquals(sender, EnableSwitch)) value = value with { Enabled = EnableSwitch.IsOn };
         else if (ReferenceEquals(sender, BoostSwitch)) value = value with
             { LeftConversationBoost = BoostSwitch.IsOn, RightConversationBoost = BoostSwitch.IsOn };
-        else if (ReferenceEquals(sender, Amplification)) value = TransparencyTuning.WithAmplification(value, (float)(Amplification.Value / 100));
-        else if (ReferenceEquals(sender, Balance)) value = TransparencyTuning.WithBalance(value, (float)(Balance.Value / 100));
+        else if (ReferenceEquals(sender, Amplification)) value = TransparencyTuning.WithAmplification(value, (float)(Amplification.Value / 100), Dongle);
+        else if (ReferenceEquals(sender, Balance)) value = TransparencyTuning.WithBalance(value, (float)(Balance.Value / 100), Dongle);
         else if (ReferenceEquals(sender, Tone)) value = value with
             { LeftTone = (float)(Tone.Value / 100), RightTone = (float)(Tone.Value / 100) };
         else if (ReferenceEquals(sender, Ambient)) value = value with

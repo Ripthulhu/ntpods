@@ -3,6 +3,7 @@ using NTPods.WinUI.Services;
 using NTPods.WinUI.Controls;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
 
 namespace NTPods.WinUI.Pages;
 
@@ -11,7 +12,6 @@ public sealed partial class DevicePage : UserControl
 {
     public event Action? SettingsRequested;
     public event Action? PairingRequested;
-    public event Action? PhoneConnectionRequested;
     private DaemonClient? _client;
     private readonly AutoHideScrollbars _scrollbars;
     private readonly DeviceViewIdentity _identity = new();
@@ -22,6 +22,8 @@ public sealed partial class DevicePage : UserControl
     private long _caseInformationDeadline;
     private string _page = "main";
     private bool _daemonReady;
+    private bool _visible;
+    private readonly VolumeFrame _volumeFrame = new();
     private Button? _lastMainNavigation;
     private readonly Dictionary<string, (StackPanel Panel, string Title)> _pages;
 
@@ -37,7 +39,6 @@ public sealed partial class DevicePage : UserControl
             VolumeCard.Client = value;
             EqualizerCard.Client = value;
             DeviceSettingsCard.Client = value;
-            CompanionCard.Client = value;
             NoiseControlCard.Client = value;
             FeaturesCard.Client = value;
             MicCard.Client = value;
@@ -82,8 +83,7 @@ public sealed partial class DevicePage : UserControl
         ProtectionHost.Content = DeviceSettingsCard.TakeHearingProtection();
         OffListeningHost.Content = FeaturesCard.TakeOffListeningMode();
         AccommodationsCard.TransparencyRequested += () => ShowPage("transparency", true);
-        CompanionCard.LocalBusy = () => DeviceSettingsCard.PlaybackPending;
-        DeviceSettingsCard.PlaybackPendingChanged += CompanionCard.RefreshLocalBusy;
+        HeadTrackingCard.MotionRate += DongleCard.ShowMotionRate;
         Header.SettingsRequested += () => SettingsRequested?.Invoke();
         Header.PairingRequested += () => PairingRequested?.Invoke();
         _scrollbars = new AutoHideScrollbars(PageScrollViewer);
@@ -97,6 +97,7 @@ public sealed partial class DevicePage : UserControl
     public void RefreshExperimentalVisibility()
     {
         _sections.Capture();
+        DongleCard.RefreshDiagnostics();
         ApplyExperimentalVisibility();
         _sections.AnimateChanges();
     }
@@ -156,8 +157,7 @@ public sealed partial class DevicePage : UserControl
         ApplyExperimentalVisibility();
         Header.Update(s);
         BatteryCard.Update(s);
-        CompanionCard.Update(s);
-        VolumeCard.Update(s);
+        UpdateVolume(s);
         EqualizerCard.Update(s);
         DeviceSettingsCard.Update(health);
         NoiseControlCard.Update(health);
@@ -234,7 +234,35 @@ public sealed partial class DevicePage : UserControl
         ShowPage(route, true);
     }
 
-    internal void SetRoomWindowVisible(bool visible) => HeadTrackingCard.SetRoomWindowVisible(visible);
+    internal void SetWindowVisible(bool visible)
+    {
+        _visible = visible;
+        HeadTrackingCard.SetRoomWindowVisible(visible);
+        ScheduleVolumeFrame();
+    }
+
+    internal void UpdateVolume(Snapshot s)
+    {
+        // Every acknowledgement matters to the edit state. Paint only the latest value.
+        _snapshot = s;
+        VolumeCard.Update(s, render: false);
+        ScheduleVolumeFrame(changed: true);
+    }
+
+    private void ScheduleVolumeFrame(bool changed = false)
+    {
+        bool visible = _visible && _page == "main" && DeviceBody.Visibility == Visibility.Visible;
+        if (!_volumeFrame.Update(visible, changed)) return;
+        if (_volumeFrame.Scheduled) CompositionTarget.Rendering += RenderVolume;
+        else CompositionTarget.Rendering -= RenderVolume;
+    }
+
+    private void RenderVolume(object? sender, object args)
+    {
+        if (!_volumeFrame.Take()) return;
+        CompositionTarget.Rendering -= RenderVolume;
+        VolumeCard.Render();
+    }
     internal void StopHeadTracking() => HeadTrackingCard.Stop();
 
     private void OfflineSpatialStop_Click(object sender, RoutedEventArgs args)
@@ -255,6 +283,7 @@ public sealed partial class DevicePage : UserControl
     {
         if (_page == "finder" && route != "finder") NearbyFinderCard.Stop();
         _page = route;
+        ScheduleVolumeFrame();
         bool main = route == "main";
         Header.Visibility = main ? Visibility.Visible : Visibility.Collapsed;
         MainSections.Visibility = main ? Visibility.Visible : Visibility.Collapsed;
@@ -293,6 +322,13 @@ public sealed partial class DevicePage : UserControl
     /// The events pipe dropped — surface it in the header.
     public void ShowWaitingForDaemon()
     {
+        // Retire pending gestures before the next daemon can accept commands.
+        HearingAidCard.StopEditing();
+        TransparencyCard.StopEditing();
+        AccommodationsCard.StopEditing();
+        VolumeCard.Update(new Snapshot());
+        DeviceSettingsCard.Update(new Snapshot());
+        NoiseControlCard.Update(new Snapshot());
         DongleCard.Disconnected();
         HeadTrackingCard.Update(new DongleState());
         RefreshSpatialStop();
@@ -354,22 +390,10 @@ public sealed partial class DevicePage : UserControl
         Header.SetDaemonReady(ready);
     }
 
-    public void SetCompanionSession(ulong epoch, bool ready) => CompanionCard.SetCompanionSession(epoch, ready);
-    private void PhoneConnection_Click(object sender, RoutedEventArgs e) => PhoneConnectionRequested?.Invoke();
-    public void UpdateCompanionStatus(CompanionStatus status, long receivedAtMs)
+    public void CompletePreference(DaemonEvent.CommandResult result) => FeaturesCard.CompletePreference(result);
+
+    public void UpdatePreferences(CompanionPreferences preferences)
     {
-        _sections.Capture();
-        CompanionCard.UpdateCompanionStatus(status, receivedAtMs);
-        _sections.AnimateChanges();
-    }
-    public void CompleteCompanion(DaemonEvent.CommandResult result, ulong epoch)
-    {
-        CompanionCard.CompleteCompanion(result, epoch);
-        FeaturesCard.CompletePreference(result);
-    }
-    public void UpdateCompanionPreferences(CompanionPreferences preferences)
-    {
-        CompanionCard.UpdatePreferences(preferences);
         FeaturesCard.UpdatePreferences(preferences);
         BatteryCard.Update(_snapshot);
     }

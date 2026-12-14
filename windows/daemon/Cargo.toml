@@ -2,7 +2,7 @@
 name = "ntpodsd"
 version = "0.1.0"
 edition = "2021"
-description = "NTPods Windows daemon — owns the AAP driver + hi-res mic, serves the tray/app over IPC."
+description = "Windows daemon that connects the NTPods app and tray to the AirPods Dongle over USB."
 
 [features]
 experimental-playback = []

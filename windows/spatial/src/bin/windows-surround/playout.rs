@@ -8,6 +8,51 @@ const TAPS: usize = 48;
 const LEFT: usize = TAPS / 2 - 1;
 const PHASES: usize = 256;
 
+// Protect the final mix after clock correction, which can add peaks of its own.
+// Both ears follow the same gain so limiting preserves the directional cues.
+pub(super) struct StereoPeaks {
+    gain: f32,
+}
+
+impl Default for StereoPeaks {
+    fn default() -> Self {
+        Self { gain: 1.0 }
+    }
+}
+
+impl StereoPeaks {
+    pub(super) fn protect(&mut self, packet: &mut [[f32; 2]]) {
+        let mut peak = 0.0_f32;
+        let mut attack = packet.len();
+        for (i, [l, r]) in packet.iter().enumerate() {
+            let level = l.abs().max(r.abs());
+            if level * self.gain > 1.0 {
+                attack = attack.min(i + 1);
+            }
+            peak = peak.max(level);
+        }
+        if peak <= 1.0 && self.gain == 1.0 {
+            return;
+        }
+        // Use the packet already due at the sink as lookahead. Finish the ramp at
+        // the first overload and recover over up to 100 ms without buffering audio.
+        let target = if peak > 1.0 { 0.999 / peak } else { 1.0 };
+        let start = self.gain;
+        let step = (target - start) / attack.max(1) as f32;
+        for (i, frame) in packet.iter_mut().enumerate() {
+            self.gain = if target >= start {
+                (start + (i + 1) as f32 / (RATE / 10) as f32).min(target)
+            } else if i + 1 >= attack {
+                target
+            } else {
+                start + step * (i + 1) as f32
+            };
+            frame[0] *= self.gain;
+            frame[1] *= self.gain;
+        }
+    }
+}
+
 #[derive(Default)]
 struct Clock {
     anchor: Option<((u64, u64), (u64, u64))>,
@@ -265,6 +310,27 @@ impl Playout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stereo_peaks_preserve_balance_and_release_across_short_writes() {
+        let mut peaks = StereoPeaks::default();
+        let quiet = [[0.123, -0.456]; 480];
+        let mut packet = quiet;
+        peaks.protect(&mut packet);
+        assert_eq!(packet, quiet);
+        let mut loud = [[0.25, -0.5], [0.6, -1.2], [1.5, -3.0]];
+        peaks.protect(&mut loud);
+        assert!(loud[0][0] > loud[1][0] / 2.4 && loud[0][0] < 0.25);
+        assert!(loud.iter().all(|[l, r]| *r == -2.0 * l && r.abs() <= 1.0));
+        let reduced = peaks.gain;
+        peaks.protect(&mut [[2., -0.125]]);
+        assert!(peaks.gain > reduced && peaks.gain - reduced < 0.001);
+        for _ in 0..10 {
+            packet = quiet;
+            peaks.protect(&mut packet);
+        }
+        assert_eq!(packet, quiet);
+    }
 
     #[test]
     fn independent_clocks_remain_bounded_for_45_minutes() {

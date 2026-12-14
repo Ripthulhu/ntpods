@@ -30,6 +30,8 @@ mod device_settings;
 mod dongle;
 #[path = "../src/dongle_features.rs"]
 mod dongle_features;
+#[path = "../src/dongle_reports.rs"]
+mod dongle_reports;
 #[path = "../src/dongle_health.rs"]
 mod dongle_health;
 #[path = "../src/dongle_protocol.rs"]
@@ -56,7 +58,7 @@ struct Ctx {
     companion_preferences: Arc<Mutex<companion_prefs::Store>>,
     dongle: Arc<dongle::Controller>,
     dongle_health: Arc<dongle_health::Controller>,
-    companion_actions: Arc<Mutex<()>>,
+    local_actions: Arc<Mutex<()>>,
     case_return: Arc<Mutex<case_return::CaseReturn>>,
     connect_requested: Arc<connection_request::ConnectionRequest>,
     mac: Arc<AtomicU64>,
@@ -71,7 +73,7 @@ impl Ctx {
             companion_preferences: Arc::default(),
             dongle: Arc::default(),
             dongle_health: Arc::default(),
-            companion_actions: Arc::default(),
+            local_actions: Arc::default(),
             case_return: Arc::default(),
             connect_requested: Arc::new(connection_request::ConnectionRequest::new(false)),
             mac: Arc::default(),
@@ -117,10 +119,6 @@ mod diagnostic_controls {
     pub fn in_case(_: [crate::aap::EarStatus; 2]) -> Option<bool> {
         None
     }
-}
-
-mod companion {
-    pub fn local_override(_: &super::Ctx, _: &ntpods_ipc::Command) {}
 }
 
 mod media {
@@ -182,6 +180,8 @@ static USB: Mutex<Option<Arc<Mutex<Hardware>>>> = Mutex::new(None);
 
 struct Hardware {
     path: u16,
+    discovery_errors: std::collections::VecDeque<std::io::ErrorKind>,
+    retry_block: Option<Arc<CommitBlock>>,
     basic_peer: [u8; 6],
     basic_receipt: (u32, u8),
     basic_writes: Vec<(u32, u8)>,
@@ -192,6 +192,8 @@ struct Hardware {
     usb_playback: bool,
     input: u8,
     game_requested: bool,
+    lose_game_reply: bool,
+    firmware_patch: Option<u8>,
     audio_error: bool,
     stop_status_error: bool,
     ears: [u8; 2],
@@ -201,6 +203,7 @@ struct Hardware {
     features: Vec<u8>,
     reconnect_automatically: bool,
     finder: bool,
+    finder_session: u32,
     reply: [u8; 64],
     legacy_replies: std::collections::VecDeque<[u8; 64]>,
     request: Vec<u8>,
@@ -211,6 +214,8 @@ struct Hardware {
     cached: std::collections::BTreeMap<u8, Vec<u8>>,
     op: u8,
     commit_block: Option<Arc<CommitBlock>>,
+    stage_block: Option<Arc<CommitBlock>>,
+    block_feature: Option<u8>,
     sequences: Vec<u32>,
     commits: Vec<(u8, Vec<u8>)>,
     lease: Option<u32>,
@@ -237,6 +242,8 @@ impl Hardware {
         reply[8..12].copy_from_slice(&1u32.to_le_bytes());
         Self {
             path: 1,
+            discovery_errors: Default::default(),
+            retry_block: None,
             basic_peer: [1, 2, 3, 4, 5, 6],
             basic_receipt: (0, 0),
             basic_writes: Vec::new(),
@@ -247,6 +254,8 @@ impl Hardware {
             usb_playback: true,
             input: 1,
             game_requested: false,
+            lose_game_reply: false,
+            firmware_patch: None,
             audio_error: false,
             stop_status_error: false,
             ears: [0, 0],
@@ -256,6 +265,7 @@ impl Hardware {
             features: Vec::new(),
             reconnect_automatically: false,
             finder: false,
+            finder_session: 1,
             reply,
             legacy_replies: Default::default(),
             request: Vec::new(),
@@ -266,6 +276,8 @@ impl Hardware {
             cached: Default::default(),
             op: 0,
             commit_block: None,
+            stage_block: None,
+            block_feature: None,
             sequences: Vec::new(),
             commits: Vec::new(),
             lease: None,
@@ -346,6 +358,23 @@ impl Hardware {
         let feature = self.request[0];
         self.features.push(feature);
         match feature {
+            24 => match self.firmware_patch {
+                Some(patch) => vec![1, 0, 1, patch, 0, 0],
+                None => {
+                    self.failure = 7;
+                    Vec::new()
+                }
+            },
+            5 => {
+                let mut counters = vec![0; 64];
+                counters[0] = 1;
+                counters
+            }
+            30 => {
+                let mut status = vec![1, 2, 4, 2, 50, 1, 25, 0];
+                for n in [8u32, 50, 100, 60, 40, 9] { status.extend(n.to_le_bytes()); }
+                status
+            }
             10 => {
                 assert_eq!(self.request.len(), 6);
                 let action = self.request[1];
@@ -385,10 +414,12 @@ impl Hardware {
             6 | 7 => {
                 if feature == 6 {
                     self.finder = true;
+                    self.finder_session += 1;
                 }
                 let mut bytes = vec![0; 24];
                 bytes[0] = 1;
                 bytes[1] = 0x80 | u8::from(self.finder);
+                bytes[16..20].copy_from_slice(&self.finder_session.to_le_bytes());
                 bytes[2] = 127;
                 bytes[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
                 bytes[20..24].copy_from_slice(&i32::MIN.to_le_bytes());
@@ -444,6 +475,17 @@ mod dongle_hid {
     }
     pub fn discover(_: Option<&[u16]>) -> std::io::Result<Vec<Device>> {
         let hardware = USB.lock().unwrap().as_ref().unwrap().clone();
+        let retry = {
+            let mut h = hardware.lock().unwrap();
+            if let Some(error) = h.discovery_errors.pop_front() {
+                return Err(error.into());
+            }
+            h.retry_block.take()
+        };
+        if let Some(block) = retry {
+            block.entered.store(true, Ordering::Release);
+            until(|| block.release.load(Ordering::Acquire));
+        }
         let h = hardware.lock().unwrap();
         Ok(vec![Device {
             path: vec![h.path],
@@ -498,6 +540,10 @@ mod dongle_hid {
             {
                 h.stop_status_error = false;
                 return Err(std::io::Error::other("Simulated post-Stop status error"));
+            }
+            if h.lose_game_reply && h.op == 7 && h.request.first() == Some(&4) && h.reply[21] == 3 {
+                h.lose_game_reply = false;
+                return Err(std::io::Error::other("Simulated lost Game Mode receipt"));
             }
             if h.audio_error && h.op == 7 && h.request == [9] && h.reply[21] == 3 {
                 return Err(std::io::Error::other("Simulated USB error"));
@@ -572,7 +618,13 @@ mod dongle_hid {
                 }
                 _ => panic!("Unexpected RPC operation {op}"),
             }
-            let block = if op == 6 { h.commit_block.take() } else { None };
+            let block = if op == 6 && h.block_feature.is_none_or(|id| h.op == 7 && h.request[0] == id) {
+                h.commit_block.take()
+            } else if op == 7 {
+                h.stage_block.take()
+            } else {
+                None
+            };
             drop(h);
             if let Some(block) = block {
                 block.entered.store(true, Ordering::Release);
@@ -680,8 +732,7 @@ fn basic_command_uses_the_last_receipt_under_the_shared_board_lock() {
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.ctx.shutting_down.store(true, Ordering::Release);
-        let d = self.ctx.state.lock().unwrap().dongle.clone();
-        until(|| dongle::research_device(&self.ctx, d.session, d.generation).is_none());
+        until(|| self.ctx.dongle.stopped.load(Ordering::Acquire));
         *USB.lock().unwrap() = None;
     }
 }
@@ -697,6 +748,205 @@ fn until_within(timeout: Duration, mut condition: impl FnMut() -> bool) {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[test]
+fn incomplete_hid_inventory_keeps_the_session_and_one_pending_receipt() {
+    use ntpods_ipc::Command;
+    let f = Fixture::start_config(false, |h| h.capabilities |= 1);
+    let d = f.ctx.state.lock().unwrap().dongle.clone();
+    let block = Arc::new(CommitBlock::default());
+    {
+        let mut h = f.hardware.lock().unwrap();
+        h.discovery_errors.push_back(std::io::ErrorKind::WouldBlock);
+        h.retry_block = Some(block.clone());
+    }
+    // The next inventory is two seconds after boot. Keep a live receipt across it.
+    std::thread::sleep(Duration::from_millis(850));
+    let control = Command::DongleControl {
+        session: d.session, generation: d.generation, opcode: 1, argument: 0,
+    };
+    dongle::apply(&f.ctx, &control);
+    until(|| !f.hardware.lock().unwrap().basic_writes.is_empty());
+    until(|| block.entered.load(Ordering::Acquire));
+    assert!(!f.ctx.dongle.inventory_ready());
+    assert!(f.ctx.state.lock().unwrap().dongle.pending);
+    assert!(settings_session(&f).feature(&[9]).is_err());
+    dongle::apply(&f.ctx, &Command::SelectDongle { serial: "test-board".into() });
+    assert_eq!(f.ctx.state.lock().unwrap().dongle.error.as_deref(), Some("stale"));
+    f.hardware.lock().unwrap().basic_receipt = (1, 1);
+    block.release.store(true, Ordering::Release);
+    until(|| !f.ctx.state.lock().unwrap().dongle.pending);
+    let after = f.ctx.state.lock().unwrap().dongle.clone();
+    assert_eq!(after.session, d.session);
+    assert!(after.error.is_none());
+    assert!(f.ctx.dongle.inventory_ready());
+    assert_eq!(f.hardware.lock().unwrap().basic_writes, [(1, 1)]);
+}
+
+#[test]
+fn incomplete_hid_inventory_cancels_staged_writes_but_preserves_committed_receipts() {
+    for committed in [false, true] {
+        let f = Fixture::start(false);
+        let command = Arc::new(CommitBlock::default());
+        let retry = Arc::new(CommitBlock::default());
+        {
+            let mut h = f.hardware.lock().unwrap();
+            h.discovery_errors.push_back(std::io::ErrorKind::WouldBlock);
+            h.retry_block = Some(retry.clone());
+            if committed {
+                h.commit_block = Some(command.clone());
+            } else {
+                h.stage_block = Some(command.clone());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(850));
+        let mut rpc = settings_session(&f);
+        let job = std::thread::spawn(move || rpc.feature(&[4, 1]));
+        until(|| command.entered.load(Ordering::Acquire));
+        until(|| retry.entered.load(Ordering::Acquire));
+        command.release.store(true, Ordering::Release);
+        let result = job.join().unwrap();
+        retry.release.store(true, Ordering::Release);
+        assert_eq!(result.is_ok(), committed);
+        let h = f.hardware.lock().unwrap();
+        assert_eq!(h.game_requested, committed);
+        assert_eq!(h.commits.len(), usize::from(committed));
+    }
+}
+
+#[test]
+fn duplicate_serial_or_persistently_incomplete_inventory_retires_the_handle() {
+    use std::io::ErrorKind::{InvalidData, WouldBlock};
+    for errors in [vec![InvalidData], vec![WouldBlock, WouldBlock]] {
+        let f = Fixture::start(false);
+        let d = f.ctx.state.lock().unwrap().dongle.clone();
+        let mut rpc = settings_session(&f);
+        f.hardware.lock().unwrap().discovery_errors = errors.into();
+        until_within(Duration::from_secs(3), || {
+            f.ctx.state.lock().unwrap().dongle.error.as_deref() == Some("discovery")
+        });
+        assert!(f.ctx.state.lock().unwrap().dongle.available_devices.is_empty());
+        assert!(rpc.feature(&[9]).is_err());
+        assert!(dongle::research_device(&f.ctx, d.session, d.generation).is_none());
+        until(|| f.ctx.state.lock().unwrap().dongle.connected);
+        assert_ne!(f.ctx.state.lock().unwrap().dongle.session, d.session);
+        assert!(rpc.feature(&[9]).is_err());
+    }
+}
+
+fn hold_first_initial_read() -> (Fixture, Arc<CommitBlock>) {
+    let block = Arc::new(CommitBlock::default());
+    let f = Fixture::start_config(false, |h| {
+        let mut metadata = vec![4, 0, 4, 0, 0x1d, 0, 2, 0, 0, 4, 0];
+        for field in ["", "A3063", "", "", "9A348", "", "", "", "", "", ""] {
+            metadata.extend_from_slice(field.as_bytes());
+            metadata.push(0);
+        }
+        h.capabilities |= 1;
+        h.metadata = Some(metadata);
+        h.block_feature = Some(10);
+        h.commit_block = Some(block.clone());
+    });
+    dongle_health::start(f.ctx.clone());
+    until(|| block.entered.load(Ordering::Acquire));
+    (f, block)
+}
+
+#[test]
+fn game_mode_waits_for_the_initial_read_once_and_never_crosses_a_pair_change() {
+    use ntpods_ipc::Command;
+    for replace in [false, true] {
+        let (f, block) = hold_first_initial_read();
+        let d = f.ctx.state.lock().unwrap().dongle.clone();
+        let command = Command::DongleHealth {
+            session: d.session, generation: d.generation,
+            command: Box::new(Command::SetPlaybackGameMode { enabled: true }),
+        };
+        dongle_health::apply(&f.ctx, &command);
+        assert!(f.ctx.state.lock().unwrap().dongle.health.device_settings_pending);
+        assert!(!f.hardware.lock().unwrap().features.contains(&4));
+        if replace {
+            {
+                let mut h = f.hardware.lock().unwrap();
+                h.basic_peer[0] += 1;
+                h.metadata = None;
+                h.lease = None;
+            }
+            until(|| f.ctx.state.lock().unwrap().dongle.pair_token != d.pair_token);
+        }
+        block.release.store(true, Ordering::Release);
+        until(|| !dongle_health::busy(&f.ctx));
+        if !replace {
+            until(|| f.ctx.state.lock().unwrap().dongle.health.audio.as_ref()
+                .is_some_and(|audio| audio.game_mode_requested));
+        }
+        let h = f.hardware.lock().unwrap();
+        assert_eq!(h.features.iter().filter(|id| **id == 4).count(), usize::from(!replace));
+        if !replace {
+            let sent = h.commits.iter().position(|(op, body)| *op == 7 && body == &[4, 1]).unwrap();
+            assert_eq!(h.commits[..sent].iter()
+                .filter(|(op, body)| *op == 7 && body.starts_with(&[10, 0])).count(), 1);
+        }
+    }
+}
+
+#[test]
+fn reconnect_click_gets_the_next_turn_after_an_initial_read() {
+    let (f, block) = hold_first_initial_read();
+    let d = f.ctx.state.lock().unwrap().dongle.clone();
+    dongle::apply(&f.ctx, &ntpods_ipc::Command::DongleControl {
+        session: d.session, generation: d.generation, opcode: 1, argument: 0,
+    });
+    assert!(f.ctx.state.lock().unwrap().dongle.pending);
+    let reads = f.hardware.lock().unwrap().ear_reads;
+    block.release.store(true, Ordering::Release);
+    until(|| !f.hardware.lock().unwrap().basic_writes.is_empty());
+    assert_eq!(f.hardware.lock().unwrap().ear_reads, reads);
+    f.hardware.lock().unwrap().basic_receipt = (1, 1);
+    until(|| !f.ctx.state.lock().unwrap().dongle.pending);
+    assert_eq!(f.hardware.lock().unwrap().basic_writes, [(1, 1)]);
+}
+
+#[test]
+fn audio_refresh_survives_bad_metadata_and_expires_on_audio_failure() {
+    let f = Fixture::new();
+    let audio = || f.ctx.state.lock().unwrap().dongle.health.audio.clone();
+    assert!(!audio().unwrap().game_mode_requested);
+    {
+        let mut h = f.hardware.lock().unwrap();
+        h.metadata = Some(Vec::new());
+        h.game_requested = true;
+    }
+    until_within(Duration::from_secs(3), || {
+        let state = f.ctx.state.lock().unwrap();
+        let health = &state.dongle.health;
+        !health.available && health.audio.as_ref().is_some_and(|a| a.game_mode_requested)
+    });
+    f.hardware.lock().unwrap().audio_error = true;
+    until_within(Duration::from_secs(3), || audio().is_none());
+}
+
+#[test]
+fn opt_in_motion_read_is_separate_from_idle_only_bud_reports() {
+    use ntpods_ipc::Command;
+    let f = Fixture::new();
+    let d = f.ctx.state.lock().unwrap().dongle.clone();
+    assert!(d.usb_playback);
+    assert!(!f.hardware.lock().unwrap().features.contains(&30));
+    let send = |command| dongle_health::apply(&f.ctx, &Command::DongleHealth {
+        session: d.session, generation: d.generation, command: Box::new(command),
+    });
+    assert!(send(Command::GetDonglePerformance));
+    until(|| f.ctx.state.lock().unwrap().dongle.health.motion_status.is_some());
+    let health = f.ctx.state.lock().unwrap().dongle.health.clone();
+    assert!(health.performance.is_some());
+    assert_eq!(health.motion_status.unwrap().published, 60);
+    assert!(send(Command::ReadDongleReport { request_id: 1 }));
+    until(|| !dongle_health::busy(&f.ctx));
+    let hw = f.hardware.lock().unwrap();
+    assert_eq!(hw.features.iter().filter(|id| **id == 30).count(), 1);
+    assert!(!hw.features.contains(&31));
 }
 
 #[test]
@@ -723,6 +973,31 @@ fn control_only_board_reads_and_changes_its_reconnect_policy_without_airpods() {
     until_within(Duration::from_secs(5), || {
         fixture.ctx.state.lock().unwrap().dongle.health.reconnect_automatically == Some(false)
     });
+}
+
+#[test]
+fn lost_game_reply_is_reconciled_without_replaying_the_write() {
+    use ntpods_ipc::Command;
+    let f = Fixture::new();
+    let d = f.ctx.state.lock().unwrap().dongle.clone();
+    for enabled in [true, false] {
+        f.hardware.lock().unwrap().lose_game_reply = true;
+        assert!(dongle_health::apply(&f.ctx, &Command::DongleHealth {
+            session: d.session,
+            generation: d.generation,
+            command: Box::new(Command::SetPlaybackGameMode { enabled }),
+        }));
+        until(|| {
+            let state = f.ctx.state.lock().unwrap();
+            let health = &state.dongle.health;
+            !health.device_settings_pending && health.device_settings_error.is_none()
+                && health.audio.as_ref().is_some_and(|a| a.game_mode_requested == enabled)
+        });
+        let h = f.hardware.lock().unwrap();
+        assert!(!h.lose_game_reply);
+        let write = vec![4, u8::from(enabled)];
+        assert_eq!(h.commits.iter().filter(|(op, body)| *op == 7 && body == &write).count(), 1);
+    }
 }
 
 #[test]
@@ -1002,6 +1277,26 @@ fn regression_async_resume_rechecks_ownership_after_it_was_queued() {
 }
 
 #[test]
+fn firmware_media_keys_exclude_host_pause_and_resume() {
+    let f = Fixture::start_config(false, |h| h.firmware_patch = Some(79));
+    dongle_health::start(f.ctx.clone());
+    until(|| f.ctx.state.lock().unwrap().dongle.health.firmware_auto_pause);
+    until(|| f.hardware.lock().unwrap().ear_reads > 0);
+    f.wear([1, 0]);
+    // Wait for the next regular case read. A second 250 ms worker would
+    // have paused the Windows player between these two reads.
+    until_within(Duration::from_secs(4), || f.hardware.lock().unwrap().ear_reads >= 2);
+    let player = PLAYER.lock().unwrap();
+    assert_eq!(player.pauses, 0);
+    assert!(player.resumes.is_empty());
+    drop(player);
+    let h = f.hardware.lock().unwrap();
+    assert_eq!(h.features.iter().filter(|id| **id == 24).count(), 1);
+    drop(h);
+    assert!(f.ctx.state.lock().unwrap().dongle.health.firmware_auto_pause);
+}
+
+#[test]
 fn unchanged_ear_report_preserves_the_pause_until_a_fresh_reinsertion() {
     let fixture = Fixture::new();
     fixture.pause();
@@ -1105,6 +1400,80 @@ fn regression_uncertain_ownership_revokes_the_retained_pause() {
         });
         assert!(PLAYER.lock().unwrap().resumes.is_empty());
     }
+}
+
+#[test]
+fn finder_shutdown_preserves_foreign_search_even_when_our_start_was_cancelled() {
+    let f = Fixture::start_config(false, |h| h.finder = true);
+    let hardware = f.hardware.clone();
+    let d = f.ctx.state.lock().unwrap().dongle.clone();
+    let finder = format!("dongle-finder:{}:{}", d.session, d.pair_token);
+    let owner = dongle_health::start_finder(&f.ctx, &finder).unwrap();
+    assert!(dongle_health::stop_finder(&f.ctx, &finder, owner));
+    dongle_health::start(f.ctx.clone());
+    until(|| !dongle_health::busy(&f.ctx));
+    drop(f);
+    let h = hardware.lock().unwrap();
+    assert!(h.finder);
+    assert!(!h.features.contains(&6));
+    assert!(!h.features.contains(&8));
+}
+
+#[test]
+fn finder_cleanup_respects_a_new_usb_search_on_the_same_board_and_pair() {
+    for shutdown in [true, false] {
+        let f = Fixture::new();
+        let hardware = f.hardware.clone();
+        let d = f.ctx.state.lock().unwrap().dongle.clone();
+        let id = format!("dongle-finder:{}:{}", d.session, d.pair_token);
+        let owner = dongle_health::start_finder(&f.ctx, &id).unwrap();
+        until(|| f.ctx.state.lock().unwrap().dongle.health.nearby_finder.active);
+        hardware.lock().unwrap().finder_session += 1;
+        if !shutdown {
+            assert!(dongle_health::stop_finder(&f.ctx, &id, owner));
+            until(|| !f.ctx.state.lock().unwrap().dongle.health.nearby_finder.active);
+        }
+        drop(f);
+        let h = hardware.lock().unwrap();
+        assert!(h.finder);
+        assert!(!h.features.contains(&8));
+    }
+}
+
+#[test]
+fn a_failed_finder_read_after_stop_cannot_rearm_cleanup() {
+    let f = Fixture::new();
+    let hardware = f.hardware.clone();
+    let d = f.ctx.state.lock().unwrap().dongle.clone();
+    let finder = format!("dongle-finder:{}:{}", d.session, d.pair_token);
+    let owner = dongle_health::start_finder(&f.ctx, &finder).unwrap();
+    until(|| f.ctx.state.lock().unwrap().dongle.health.nearby_finder.active);
+    hardware.lock().unwrap().stop_status_error = true;
+    assert!(dongle_health::stop_finder(&f.ctx, &finder, owner));
+    until(|| !hardware.lock().unwrap().stop_status_error);
+    hardware.lock().unwrap().finder = true;
+    let reads = hardware.lock().unwrap().ear_reads;
+    until(|| hardware.lock().unwrap().ear_reads >= reads + 2);
+    drop(f);
+    let h = hardware.lock().unwrap();
+    assert!(h.finder);
+    assert_eq!(h.features.iter().filter(|id| **id == 8).count(), 1);
+}
+
+#[test]
+fn finder_cleanup_never_crosses_a_pair_change() {
+    let f = Fixture::new();
+    let hardware = f.hardware.clone();
+    let d = f.ctx.state.lock().unwrap().dongle.clone();
+    let finder = format!("dongle-finder:{}:{}", d.session, d.pair_token);
+    let owner = dongle_health::start_finder(&f.ctx, &finder).unwrap();
+    until(|| f.ctx.state.lock().unwrap().dongle.health.nearby_finder.active);
+    f.hardware.lock().unwrap().basic_peer[0] += 1;
+    assert!(dongle_health::stop_finder(&f.ctx, &finder, owner));
+    until(|| f.ctx.state.lock().unwrap().dongle.pair_token != d.pair_token);
+    drop(f);
+    let h = hardware.lock().unwrap();
+    assert!(!h.features.contains(&8));
 }
 
 #[test]
@@ -1407,6 +1776,22 @@ fn settings_lease_generation_change_never_releases_or_writes_to_the_new_target()
     let h = fixture.hardware.lock().unwrap();
     assert_eq!(h.lease_calls, [(0, 0)]);
     assert_eq!(h.raw_requests.len(), 1);
+}
+
+#[test]
+fn bounded_feature_cannot_commit_after_shutdown_started() {
+    let f = Fixture::start(false);
+    let mut rpc = settings_session(&f);
+    let block = Arc::new(CommitBlock::default());
+    f.hardware.lock().unwrap().stage_block = Some(block.clone());
+    let command = std::thread::spawn(move || {
+        rpc.feature_until(&[4, 1], Instant::now() + Duration::from_secs(2))
+    });
+    until(|| block.entered.load(Ordering::Acquire));
+    f.ctx.shutting_down.store(true, Ordering::Release);
+    block.release.store(true, Ordering::Release);
+    assert!(command.join().unwrap().is_err());
+    assert!(f.hardware.lock().unwrap().commits.is_empty());
 }
 
 #[test]

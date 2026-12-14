@@ -75,10 +75,17 @@ internal static class LiveDeviceChoices
     public static int HoldIndex(uint? value, bool right) => value is uint raw
         ? ((raw >> (right ? 0 : 8)) & 0xFF) switch { 5 => 0, 1 => 1, _ => -1 } : -1;
     public static uint? NoiseCycle(uint mask) => mask <= 15 && System.Numerics.BitOperations.PopCount(mask) >= 2 ? mask : null;
+    public static bool CanToggleNoiseMode(uint mask, int index) =>
+        (mask & (1u << index)) == 0 || NoiseCycle(mask & ~(1u << index)) is not null;
 }
 
 internal static class LiveSettingScope
 {
+    public static bool CanSubmit(Snapshot snapshot, IEnumerable<LiveSettingEdit<LiveControlValue>> rows, bool playbackPending) =>
+        !playbackPending && (!snapshot.Dongle.Present ||
+            !snapshot.Dongle.MicrophoneActive && !DongleHealthPresentation.Busy(snapshot.Dongle.Health) &&
+            !System.Linq.Enumerable.Any(rows, edit => edit.Requested is not null));
+
     public static string For(Snapshot snapshot, ulong clientEpoch = 0) =>
         $"{snapshot.DeviceId}/{clientEpoch}/{snapshot.HeadphoneAccommodations?.Session ?? 0}/" +
         $"{snapshot.Dongle.Session}/{snapshot.Dongle.Generation}/{snapshot.Dongle.PairToken}";

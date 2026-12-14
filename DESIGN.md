@@ -125,13 +125,10 @@ In the listening room, highlight each selected speaker. Ctrl-click toggles
 individual channels, and the native speaker picker exposes the same selection.
 Keep firmware counters behind the experimental settings preference.
 
-Use native acrylic for the round Back and Settings buttons, the header Connect action
-and the phone setup action. A one-DIP directional rim catches light along the
-upper edge. The two dongle pairing actions share one material, as do the Phone
-and This PC handoff actions. Keep their hit targets independent. A native
-connection with device actions uses More in the Settings slot. The dongle
-shows the pair name once in the header. App Settings puts appearance and local
-preferences before phone linking.
+Use native acrylic for the round Back and Settings buttons and the header
+Connect action. A one-DIP rim catches light along the upper edge. Keep the two
+dongle pairing actions in one group with independent hit targets. Show the pair
+name once in the header. Keep appearance and local preferences in App Settings.
 A 16-DIP fade at the top of each scrolling page softens content passing the
 fixed header. High contrast removes the fade and uses system colors for glass
 surfaces. Windows selects the solid material fallback when transparency is off.
@@ -146,7 +143,7 @@ The scaffold has a centered 22-DIP title and 48-DIP round navigation or action b
 
 Navigation rows use filled 28-DIP groups, a 58-DIP minimum height and 16-DIP horizontal insets. Name shows its current value before the chevron. Hearing Health and Press and Hold each share one filled group with inset dividers. Standalone navigation rows use the same fill and radius. Text and trailing values remain vertically centered; long labels can grow the row.
 
-The battery hero is capped at 350 DIP. Bud artwork shares the left column and the case occupies the right, separated by 16 DIP. Independent left and right gauges sit together below the buds; the case gauge sits below the case. Keep every reported percentage and freshness independent, including near-equal readings. Individual artwork wrappers preserve per-ear availability dimming. Headphones span the hero with one reading. Do not add a second large device title or put Windows companion tools between the hero and Name.
+The battery hero is capped at 350 DIP. Bud artwork shares the left column and the case occupies the right, separated by 16 DIP. Independent left and right gauges sit together below the buds; the case gauge sits below the case. Keep every reported percentage and freshness independent, including near-equal readings. Individual artwork wrappers preserve per-ear availability dimming. Headphones span the hero with one reading. Do not add a second large device title or put Windows controls between the hero and Name.
 
 Filled groups have 16-DIP content insets, 28-DIP corners and no outer border. Repeated switch rows use a 58-DIP minimum height and a 12-DIP text/control gap. Switch tracks are 64 by 28 DIP with 39 by 24-DIP white knobs. Ordinary sliders use a six-DIP track and a white pill thumb; the listening-mode rail retains its separate glass control and motion. Standard inset dividers stop 16 DIP short of each side. Expanders use 16-DIP side padding and a 16-DIP header inset.
 
@@ -156,7 +153,7 @@ The window opens at 820 × 880 physical pixels. Its minimum outer size remains a
 
 Use the same Apple section names, order and destinations as LibrePods. Immediately after the battery hero, show Name, Hearing Health, Listening Mode, Heart Rate, Press and Hold AirPods (Left and Right), Call Controls, Audio, Automatic Ear Detection, Microphone Mode, Pause media when falling asleep, Optimized Charge Limit, Accessibility, Off Listening Mode and About. Omit unsupported sections. Do not substitute head tracking for Head Gestures or label microphone controls Recorder when recording is unavailable.
 
-Open settings in real subpages with a round Back action and centered scaffold title. Hearing Health opens Hearing Protection or Hearing Aid. Audio keeps Personalized Volume and Conversation Awareness together and opens Equalizer. Accessibility contains Press Speed, Press and Hold Duration, Listening Mode options, Headphone Accommodations, Tone Volume, Volume Control and Volume Swipe Speed. Headphone Accommodations opens Transparency. Keep Listen on, shared companion settings, Windows volume, playback, microphone, sensors, nearby features and hardware checks under the NTPods section after the common device sections. Reuse existing controls and their pending, identity, cleanup and command behavior; navigation must not duplicate them or send settings.
+Open settings in real subpages with a round Back action and centered scaffold title. Hearing Health opens Hearing Protection or Hearing Aid. Audio keeps Personalized Volume and Conversation Awareness together and opens Equalizer. Accessibility contains Press Speed, Press and Hold Duration, Listening Mode options, Headphone Accommodations, Tone Volume, Volume Control and Volume Swipe Speed. Headphone Accommodations opens Transparency. Keep Windows volume, playback, microphone, sensors, nearby features and hardware checks under the NTPods section after the common device sections. Reuse existing controls and their pending, identity, cleanup and command behavior; navigation must not duplicate them or send settings.
 
 Equalizer's Recommended sound or Custom EQ label follows the displayed live choice, including while a write is pending. Keep confirmation status in the existing accessibility help and tooltip. Do not show the old device preset beside newly edited bands. Explanatory and value text uses the shared 12-DIP helper size.
 
@@ -164,24 +161,17 @@ Headphone Accommodations follows the shared Apple screen: master toggle, Audio t
 
 Transparency has an independent master group and five separate slider groups in order: Amplification, Balance, Tone, Ambient Noise Reduction and Own Voice Amplification, followed by a separate Conversation Boost group. The subpage has no redundant expander. Use the source-backed PersonalAudio conversion described in the protocol reference. Noncanonical per-ear gains remain visible but disable the combined gain controls; other adjustments preserve them. Preserve separate per-ear values and both EQ curves until the user edits the corresponding control. Read automatically on connection and send valid changes live, with one write in flight and the latest gesture retained until it can be sent. Transparency and Optimization share the inset glass slider style. Their slider groups use 24-DIP horizontal and 16-DIP vertical padding, with an eight-DIP caption-to-track gap. The enlarged pressed thumb stays within the horizontal inset. Its 40-by-24-DIP white resting thumb reveals a refracting lens, directional rim and restrained shadow during a press, using the existing AndroidLiquidGlass lens math and native rendering. Keep its keyboard and RangeValue automation exposed; availability gates each input directly, with no focusable content wrapper. See [the protocol reference](docs/WINDOWS-AIRPODS-CONTROL-PROTOCOL.md) for verified layouts and limits.
 
-## Phone connection and selected route
+## Selected dongle
 
-Phone connection is always available in App Settings and under NTPods on the
-device page. Keep system Bluetooth pairing and app linking distinct. Setup opens
-Windows Bluetooth settings, refreshes bonded phones on return, then creates a
-linking code only after an explicit action for the selected phone and AirPods.
-Explain that the phone uses the PC's Bluetooth adapter while AirPods may stay on
-the USB dongle. Match LibrePods' PC connection terminology and Apple groups.
-Show waiting separately from an authenticated connection. Opening or rendering
-setup must never replace an existing link or change call consent. Clear temporary
-codes on dismissal, selection or session changes; exclude copied codes from
-clipboard history and roaming. Keep transfer controls in the existing Listen on card.
+The header, battery card, tray and connection popup all follow the selected
+dongle. Keep each component's freshness separate. Retain the artwork for the
+same board and AirPods across a reconnect. Only send commands for the current
+session and control generation. Keep AirPods pairing and Bluetooth audio input
+pairing distinct. Reveal the board picker when selection needs attention.
 
-The header and battery hero follow the selected native or dongle route. Retain
-each component's freshness and artwork identity. Header Connect targets that
-route explicitly. Keep dongle pairing, Bluetooth audio input and diagnostics in
-one collapsed dongle group; reveal its picker when selection needs attention.
-Do not repeat ordinary battery, listening-mode or reconnect controls there.
+Keep the firmware updater in the AirPods Dongle group. Show the earbuds and
+charging case as separate targets. Distinguish installed and staged versions,
+and check the installed version again after reconnection.
 
 ## Elevation & Depth
 
@@ -197,7 +187,6 @@ Groups have no outer border. Internal dividers are one DIP high. Battery gauges 
 
 - **Inset groups and expanders.** Reuse `Card`, `GroupExpander`, `SectionTitle` and `InsetDivider`. A card normally owns its padding; a group of rows sets card padding to zero so each row and divider controls its inset. Equalizer, device adjustments and additional sensor controls use native expanders. Keep one rounded outer surface throughout expansion; the header must not abruptly change from rounded to square. Reveal content at its natural size through an animated viewport, with nearby cards moving alongside it. Open over 240 ms and close over 180 ms, continuing from the current height when interrupted. Disable closing content's interaction immediately, keep native expand/collapse events and keyboard behavior, and snap to the final layout when Windows animations are off.
 - **Switch rows.** `SettingToggle` retains `DefaultToggleSwitchStyle`, aligns right, and removes the redundant on/off captions. Labels and accessible names come from the same localization resource. On, hover and pressed fills use the toggle color tokens. Routine confirmation, pending and unavailable explanations belong in tooltips and accessibility help, not repeated lines beneath every label.
-- **Listen on.** Keep this Windows companion group below the common device sections. Place the Phone and This PC actions together inside one `GlassActionGroup`. Use equal-width `QuietButton` controls with native icons and wrapping labels. Reserve a 20-DIP progress slot beside the title during a transfer. Keep routine guidance in tooltips and accessible help and show a failed transfer once below the actions.
 - **Unreported preferences.** Known supported preferences can accept an explicit choice without a current report. Automatic ear detection always uses the standard switch, including saved choices. An unknown charging-case sounds setting uses an unselected native On/Off chooser in the same 144 DIP control slot as the reported switch. Show sent choices separately from confirmed reports in tooltips and accessibility help. Send paired hold actions only after both choices are valid; never guess the other side. Saved choices belong to their pair and never send automatically when loaded.
 - **Hearing edits.** Commit complete validated audiogram edits automatically; debounce tuning gestures and preserve untouched settings from the current pair's confirmed profile.
 - **Hearing profile presentation.** Load the validated stored profile automatically. Do not display a blanket missing-audiogram or Experimental warning above a loaded fitting. Keep missing-profile and failed-write handling tied to the actual state, with editing and enrollment safeguards enforced by the backend.

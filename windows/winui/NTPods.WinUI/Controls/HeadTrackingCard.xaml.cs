@@ -17,6 +17,7 @@ public sealed partial class HeadTrackingCard : UserControl
     private SpatialTrackingStatus _tracking = new();
     private string? _returningPair;
     internal bool WaitingForRoute => _return.Waiting;
+    internal event Action<double?>? MotionRate;
     private Process? _session;
     private Activity _activity;
     private string? _status;
@@ -162,6 +163,7 @@ public sealed partial class HeadTrackingCard : UserControl
     {
         if (_session is not { } session || _stopping) return;
         _stopping = true;
+        MotionRate?.Invoke(null);
         try { session.StandardInput.Close(); }
         catch (IOException) { }
         Render();
@@ -181,6 +183,17 @@ public sealed partial class HeadTrackingCard : UserControl
     private void OnRendererOutput(Process process, string? line)
     {
         if (line is null) return;
+        if (line.StartsWith("MOTION_RATE ", StringComparison.Ordinal))
+        {
+            if (double.TryParse(line.AsSpan(12), System.Globalization.NumberStyles.AllowDecimalPoint,
+                    System.Globalization.CultureInfo.InvariantCulture, out double rate) && rate is >= 0 and <= 200)
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (ReferenceEquals(_session, process) && !_stopping && _activity == Activity.Playback)
+                        MotionRate?.Invoke(rate);
+                });
+            return;
+        }
         if (line.StartsWith("ROOM_POSE ", StringComparison.Ordinal))
         {
             if (RoomFrame.Parse(line) is not { } frame) return;
@@ -271,6 +284,7 @@ public sealed partial class HeadTrackingCard : UserControl
             StandardInputEncoding = new System.Text.UTF8Encoding(false),
             RedirectStandardOutput = true,
         };
+        info.Environment["NTPODS_MOUNT_FIRMWARE"] = _dongle.Health.Firmware.Trim();
         info.ArgumentList.Add("--dongle-serial");
         info.ArgumentList.Add(serial);
         info.ArgumentList.Add(command);
@@ -291,6 +305,7 @@ public sealed partial class HeadTrackingCard : UserControl
                     : _activity == Activity.Calibration ? _tracking.SavedKey : _profileSaved ? "Spatial_ProfileSaved" : null;
                 if (_return.Armed) _return.Exited(Environment.TickCount64);
                 _session = null;
+                MotionRate?.Invoke(null);
                 _returningPair = null;
                 Room.ShowFrame(null);
                 _stopping = _profileReady = _saving = false;

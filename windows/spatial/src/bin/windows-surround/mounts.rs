@@ -60,10 +60,35 @@ fn key(pair: Pair, role: [u8; 4]) -> String {
         .collect()
 }
 
-fn decode(text: &str, pair: Pair, role: [u8; 4]) -> Option<Calibration> {
+// The final two role bytes are secondary-connected and quick-disconnect
+// flags on the observed Pro 3 layout. Keep unrecognized layouts exact.
+fn storage_key(pair: Pair, role: [u8; 4]) -> String {
+    let full = key(pair, role);
+    if matches!(role, [1 | 2, 0, 0..=1, 0..=1]) {
+        format!("bud-{}", &full[..16])
+    } else {
+        full
+    }
+}
+
+// Managed playback and calibration get the accessory build from the selected
+// pair's cached health snapshot. Standalone tools have no firmware identity.
+fn mount_firmware() -> Option<String> {
+    let build = std::env::var("NTPODS_MOUNT_FIRMWARE").ok()?;
+    (!build.is_empty() && build.len() <= 32 && build.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then_some(build)
+}
+
+fn decode(text: &str, id: &str, role: [u8; 4], firmware: Option<&str>) -> Option<Calibration> {
     let mut fields = text.split_whitespace();
-    if fields.next() != Some("mount-v1") || fields.next()? != key(pair, role) {
+    let version = fields.next()?;
+    if fields.next()? != id {
         return None;
+    }
+    match version {
+        "mount-v1" => (), // Unversioned legacy file. A new calibration binds the build.
+        "mount-v2" if fields.next()? == firmware? => (),
+        _ => return None,
     }
     let mut rows = [[0.; 3]; 3];
     for n in rows.iter_mut().flatten() {
@@ -76,20 +101,49 @@ fn decode(text: &str, pair: Pair, role: [u8; 4]) -> Option<Calibration> {
 }
 
 fn load(root: &Path, pair: Pair, role: [u8; 4]) -> Option<Calibration> {
-    let mut text = String::new();
-    File::open(root.join(key(pair, role)))
-        .ok()?
-        .take(1025)
-        .read_to_string(&mut text)
-        .ok()?;
-    (text.len() <= 1024)
-        .then(|| decode(&text, pair, role))
-        .flatten()
+    let firmware = mount_firmware();
+    let read = |id: &str| {
+        let mut text = String::new();
+        File::open(root.join(id))
+            .ok()?
+            .take(1025)
+            .read_to_string(&mut text)
+            .ok()?;
+        if text.len() > 1024 {
+            return None;
+        }
+        decode(&text, id, role, firmware.as_deref())
+    };
+    let id = storage_key(pair, role);
+    if !id.starts_with("bud-") || root.join(&id).try_exists().ok()? {
+        return read(&id);
+    }
+
+    // Before the stable key was introduced users could save several
+    // different mounts for one bud. Never guess which basis to use.
+    let mut found: Option<Calibration> = None;
+    for secondary in 0..=1 {
+        for quick in 0..=1 {
+            let legacy = key(pair, [role[0], role[1], secondary, quick]);
+            if !root.join(&legacy).try_exists().ok()? {
+                continue;
+            }
+            let candidate = read(&legacy)?;
+            if found
+                .as_ref()
+                .is_some_and(|prior| prior.rows() != candidate.rows())
+            {
+                return None;
+            }
+            found = Some(candidate);
+        }
+    }
+    found
 }
 
 fn save(root: &Path, pair: Pair, calibration: &Calibration) -> Result<()> {
     fs::create_dir_all(root)?;
-    let id = key(pair, calibration.role);
+    let id = storage_key(pair, calibration.role);
     let target = root.join(&id);
     let temp = target.with_extension(format!("{}.tmp", std::process::id()));
     let mut file = File::options()
@@ -98,7 +152,11 @@ fn save(root: &Path, pair: Pair, calibration: &Calibration) -> Result<()> {
         .write(true)
         .open(&temp)?;
     let write = (|| -> Result<()> {
-        writeln!(file, "mount-v1 {id}")?;
+        if let Some(build) = mount_firmware() {
+            writeln!(file, "mount-v2 {id} {build}")?;
+        } else {
+            writeln!(file, "mount-v1 {id}")?;
+        }
         for [x, y, z] in calibration.rows() {
             writeln!(file, "{x} {y} {z}")?;
         }
@@ -356,7 +414,58 @@ mod tests {
     }
 
     #[test]
-    fn profiles_bind_to_pair_and_all_role_bytes_but_survive_a_new_session() {
+    fn firmware_scoped_basis_requires_the_same_known_build() {
+        let role = [1, 0, 0, 1];
+        let text = "mount-v2 example 9B47 1 0 0 0 1 0 0 0 1";
+        assert!(decode(text, "example", role, Some("9B47")).is_some());
+        assert!(decode(text, "example", role, Some("9B48")).is_none());
+        assert!(decode(text, "example", role, None).is_none());
+        assert!(decode(text, "other", role, Some("9B47")).is_none());
+    }
+
+    #[test]
+    fn profile_ignores_only_known_flags_and_requires_agreeing_legacy_mounts() {
+        let root = std::env::temp_dir().join(format!("mount-flags-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let pair = Pair {
+            address: [7; 6],
+            session: 8,
+        };
+        let role = [1, 0, 1, 1];
+        let first = key(pair, [1, 0, 1, 0]);
+        let second = key(pair, [1, 0, 0, 0]);
+        fs::write(
+            root.join(&first),
+            format!("mount-v1 {first} 1 0 0 0 1 0 0 0 1"),
+        )
+        .unwrap();
+        let old = load(&root, pair, role).unwrap();
+        assert_eq!(old.role, role);
+        for unknown in [[2, 0, 1, 1], [1, 1, 1, 1], [1, 0, 1, 3], [1, 0, 2, 1]] {
+            assert!(load(&root, pair, unknown).is_none());
+        }
+        fs::write(
+            root.join(&second),
+            format!("mount-v1 {second} 0 1 0 -1 0 0 0 0 1"),
+        )
+        .unwrap();
+        assert!(load(&root, pair, role).is_none());
+        save(&root, pair, &old).unwrap();
+        let next = [1, 0, 0, 0];
+        let bound = load(&root, Pair { session: 9, ..pair }, next).unwrap();
+        assert_eq!(bound.role, next);
+        assert_eq!(bound.rows(), old.rows());
+        assert!(load(&root, pair, [2, 0, 0, 0]).is_none());
+        for file in [first, second, storage_key(pair, role)] {
+            fs::remove_file(root.join(file)).unwrap();
+        }
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn unknown_roles_bind_to_pair_and_all_role_bytes_but_survive_a_new_session() {
+        let decode =
+            |text: &str, pair, role| super::decode(text, &storage_key(pair, role), role, None);
         let pair = Pair {
             address: [1, 2, 3, 4, 5, 6],
             session: 2,
