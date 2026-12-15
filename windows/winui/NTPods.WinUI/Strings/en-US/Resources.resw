@@ -200,6 +200,12 @@
   <data name="Status_Connected" xml:space="preserve"><value>Connected</value></data>
   <data name="Status_Disconnected" xml:space="preserve"><value>Disconnected</value></data>
   <data name="Status_Connecting" xml:space="preserve"><value>Connecting…</value></data>
+  <data name="Island_Title" xml:space="preserve"><value>Dynamic Island</value></data>
+  <data name="Island_Connections" xml:space="preserve"><value>Case openings and connections</value></data>
+  <data name="Island_Handoffs" xml:space="preserve"><value>Audio handoffs</value></data>
+  <data name="Island_Modes" xml:space="preserve"><value>Listening mode changes</value></data>
+  <data name="Island_Moved" xml:space="preserve"><value>Moved to another device</value></data>
+  <data name="Island_Returned" xml:space="preserve"><value>Back on this PC</value></data>
   <data name="Island_ConnectFailed" xml:space="preserve"><value>Connection failed</value></data>
   <data name="Status_WaitingForDaemon" xml:space="preserve"><value>Connecting to NTPods…</value></data>
 
@@ -376,11 +382,12 @@
   <data name="Battery.NearbyCharging" xml:space="preserve"><value>Charging nearby</value></data>
   <data name="Battery.LiveHelp" xml:space="preserve"><value>Battery levels received nearby. Connect to use audio controls.</value></data>
   <data name="Battery.LastSeen" xml:space="preserve"><value>Last seen {0}</value></data>
+  <data name="Battery.AgeRecent" xml:space="preserve"><value>just now</value></data>
+  <data name="Battery.AgeMinutes" xml:space="preserve"><value>{0}m ago</value></data>
+  <data name="Battery.AgeHours" xml:space="preserve"><value>{0}h ago</value></data>
+  <data name="Battery.AgeDays" xml:space="preserve"><value>{0}d ago</value></data>
   <data name="Battery.LastKnown" xml:space="preserve"><value>Last known battery levels</value></data>
   <data name="Tray.ShowBatteries" xml:space="preserve"><value>Show batteries</value></data>
-  <data name="SettingsNearbyBattery.Title" xml:space="preserve"><value>Nearby battery updates</value></data>
-  <data name="SettingsNearbyBattery.Help" xml:space="preserve"><value>Keep receiving battery reports while listening. Turn off if playback stutters. Pauses during microphone use.</value></data>
-  <data name="SettingsNearbyBattery.UpdateFailed" xml:space="preserve"><value>Could not confirm the nearby battery setting. Try again.</value></data>
   <data name="HeadTracking.Title" xml:space="preserve"><value>Head tracking</value></data>
   <data name="HeadTracking.LiveMovement" xml:space="preserve"><value>Live movement</value></data>
   <data name="HeadTracking.Horizontal" xml:space="preserve"><value>Horizontal</value></data>

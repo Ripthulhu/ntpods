@@ -28,18 +28,48 @@
                         <InfoBar x:Name="PairingError" IsOpen="False" Visibility="Collapsed" Severity="Error" Closed="PairingError_Closed" />
                         <ContentControl x:Name="DeviceBody" IsTabStop="False" HorizontalContentAlignment="Stretch">
                             <StackPanel x:Name="DeviceSections" Spacing="16">
-                                <Button x:Name="NameButton" Tag="rename" Click="Navigate_Click" Style="{StaticResource AppleNavigationButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="16,0" MinHeight="58" AutomationProperties.Name="{Binding [Apple_Name], Source={StaticResource Loc}}">
-                                    <Grid ColumnSpacing="6">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="Auto" />
-                                            <ColumnDefinition Width="Auto" />
-                                        </Grid.ColumnDefinitions>
-                                        <TextBlock Text="{Binding [Apple_Name], Source={StaticResource Loc}}" FontSize="14" TextWrapping="Wrap" VerticalAlignment="Center" />
-                                        <TextBlock x:Name="NameValue" Grid.Column="1" MaxWidth="220" FontSize="14" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Foreground="{ThemeResource AppleSecondaryBrush}" />
-                                        <FontIcon Grid.Column="2" Glyph="" FontSize="14" Foreground="{ThemeResource AppleSecondaryBrush}" />
-                                    </Grid>
-                                </Button>
+                                <controls:NoiseControlCard x:Name="NoiseControlCard" />
+                                <controls:VolumeCard x:Name="VolumeCard" />
+                                <Border Style="{StaticResource Card}" Padding="0">
+                                    <StackPanel>
+                                        <Button x:Name="PlaybackButton" Tag="playback" Click="Navigate_Click" Style="{StaticResource AppleGroupedNavigationButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="16,0" MinHeight="58" AutomationProperties.Name="{Binding [DeviceControls_Playback], Source={StaticResource Loc}}">
+                                            <Grid ColumnSpacing="16">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Text="{Binding [DeviceControls_Playback], Source={StaticResource Loc}}" FontSize="14" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                                <TextBlock x:Name="PlaybackSummary" Grid.Column="1" FontSize="14" VerticalAlignment="Center" Foreground="{ThemeResource AppleSecondaryBrush}" />
+                                                <FontIcon Grid.Column="2" Glyph="" FontSize="14" Foreground="{ThemeResource AppleSecondaryBrush}" />
+                                            </Grid>
+                                        </Button>
+                                        <Border Style="{StaticResource InsetDivider}" x:Name="SpatialDivider" />
+                                        <Button x:Name="HeadTrackingButton" Tag="headtracking" Click="Navigate_Click" Style="{StaticResource AppleGroupedNavigationButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="16,0" MinHeight="58" AutomationProperties.Name="{Binding [Spatial_Title], Source={StaticResource Loc}}">
+                                            <Grid ColumnSpacing="16">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*" />
+                                                    <ColumnDefinition Width="Auto" />
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Text="{Binding [Spatial_Title], Source={StaticResource Loc}}" FontSize="14" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                                <FontIcon Grid.Column="1" Glyph="" FontSize="14" Foreground="{ThemeResource AppleSecondaryBrush}" />
+                                            </Grid>
+                                        </Button>
+                                    </StackPanel>
+                                </Border>
+                                <controls:FeaturesCard x:Name="FeaturesCard" />
+                                <StackPanel x:Name="VolumeSections" Spacing="12">
+                                    <Button x:Name="EqualizerButton" Tag="equalizer" Click="Navigate_Click" Style="{StaticResource AppleNavigationButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="16,0" MinHeight="58" AutomationProperties.Name="{Binding [Apple_Equalizer], Source={StaticResource Loc}}">
+                                        <Grid ColumnSpacing="16">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Text="{Binding [Apple_Equalizer], Source={StaticResource Loc}}" FontSize="14" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                            <FontIcon Grid.Column="1" Glyph="" FontSize="14" Foreground="{ThemeResource AppleSecondaryBrush}" />
+                                        </Grid>
+                                    </Button>
+                                </StackPanel>
                                 <StackPanel x:Name="HealthSections" Spacing="0">
                                     <TextBlock Text="{Binding [Apple_HearingHealth], Source={StaticResource Loc}}" Style="{StaticResource SectionTitle}" />
                                     <Border Style="{StaticResource Card}" Padding="0">
@@ -68,7 +98,6 @@
                                         </StackPanel>
                                     </Border>
                                 </StackPanel>
-                                <controls:NoiseControlCard x:Name="NoiseControlCard" />
                                 <Button x:Name="HeartRateButton" Tag="heart" Click="Navigate_Click" Style="{StaticResource AppleNavigationButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="16,0" MinHeight="58" AutomationProperties.Name="{Binding [HeartRateTitle_Text], Source={StaticResource Loc}}">
                                     <Grid ColumnSpacing="16">
                                         <Grid.ColumnDefinitions>
@@ -121,19 +150,16 @@
                                         <FontIcon Grid.Column="1" Glyph="" FontSize="14" Foreground="{ThemeResource AppleSecondaryBrush}" />
                                     </Grid>
                                 </Button>
-                                <controls:FeaturesCard x:Name="FeaturesCard" />
-                                <StackPanel x:Name="VolumeSections" Spacing="12">
-                                    <Button x:Name="EqualizerButton" Tag="equalizer" Click="Navigate_Click" Style="{StaticResource AppleNavigationButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="16,0" MinHeight="58" AutomationProperties.Name="{Binding [Apple_Equalizer], Source={StaticResource Loc}}">
-                                        <Grid ColumnSpacing="16">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*" />
-                                                <ColumnDefinition Width="Auto" />
-                                            </Grid.ColumnDefinitions>
-                                            <TextBlock Text="{Binding [Apple_Equalizer], Source={StaticResource Loc}}" FontSize="14" TextWrapping="Wrap" VerticalAlignment="Center" />
-                                            <FontIcon Grid.Column="1" Glyph="" FontSize="14" Foreground="{ThemeResource AppleSecondaryBrush}" />
-                                        </Grid>
-                                    </Button>
-                                </StackPanel>
+                                <Button x:Name="MicrophoneControlsButton" Tag="recorder" Click="Navigate_Click" Style="{StaticResource AppleNavigationButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="16,0" MinHeight="58" AutomationProperties.Name="{Binding [MicTitle_Text], Source={StaticResource Loc}}">
+                                    <Grid ColumnSpacing="16">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="{Binding [MicTitle_Text], Source={StaticResource Loc}}" FontSize="14" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                        <FontIcon Grid.Column="1" Glyph="" FontSize="14" Foreground="{ThemeResource AppleSecondaryBrush}" />
+                                    </Grid>
+                                </Button>
                                 <Border x:Name="EarDetectionGroup" Style="{StaticResource Card}" Padding="16,0">
                                     <StackPanel x:Name="EarDetectionRows" />
                                 </Border>
@@ -166,49 +192,7 @@
                                 <Border x:Name="OffListeningGroup" Style="{StaticResource Card}" Padding="0">
                                     <ContentControl x:Name="OffListeningHost" HorizontalContentAlignment="Stretch" />
                                 </Border>
-                                <Button x:Name="AboutButton" Tag="about" Click="Navigate_Click" Style="{StaticResource AppleNavigationButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="16,0" MinHeight="58" AutomationProperties.Name="{Binding [SettingsAbout_Text], Source={StaticResource Loc}}">
-                                    <Grid ColumnSpacing="16">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*" />
-                                            <ColumnDefinition Width="Auto" />
-                                        </Grid.ColumnDefinitions>
-                                        <TextBlock Text="{Binding [SettingsAbout_Text], Source={StaticResource Loc}}" FontSize="14" TextWrapping="Wrap" VerticalAlignment="Center" />
-                                        <FontIcon Grid.Column="1" Glyph="" FontSize="14" Foreground="{ThemeResource AppleSecondaryBrush}" />
-                                    </Grid>
-                                </Button>
                                 <StackPanel x:Name="ExtraSections" Spacing="16">
-                                    <TextBlock Text="NTPods" Style="{StaticResource SectionTitle}" />
-                                    <controls:VolumeCard x:Name="VolumeCard" />
-                                    <Button x:Name="PlaybackButton" Tag="playback" Click="Navigate_Click" Style="{StaticResource AppleNavigationButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="16,0" MinHeight="58" AutomationProperties.Name="{Binding [DeviceControls_Playback], Source={StaticResource Loc}}">
-                                        <Grid ColumnSpacing="16">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*" />
-                                                <ColumnDefinition Width="Auto" />
-                                            </Grid.ColumnDefinitions>
-                                            <TextBlock Text="{Binding [DeviceControls_Playback], Source={StaticResource Loc}}" FontSize="14" TextWrapping="Wrap" VerticalAlignment="Center" />
-                                            <FontIcon Grid.Column="1" Glyph="" FontSize="14" Foreground="{ThemeResource AppleSecondaryBrush}" />
-                                        </Grid>
-                                    </Button>
-                                    <Button x:Name="MicrophoneControlsButton" Tag="recorder" Click="Navigate_Click" Style="{StaticResource AppleNavigationButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="16,0" MinHeight="58" AutomationProperties.Name="{Binding [MicTitle_Text], Source={StaticResource Loc}}">
-                                        <Grid ColumnSpacing="16">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*" />
-                                                <ColumnDefinition Width="Auto" />
-                                            </Grid.ColumnDefinitions>
-                                            <TextBlock Text="{Binding [MicTitle_Text], Source={StaticResource Loc}}" FontSize="14" TextWrapping="Wrap" VerticalAlignment="Center" />
-                                            <FontIcon Grid.Column="1" Glyph="" FontSize="14" Foreground="{ThemeResource AppleSecondaryBrush}" />
-                                        </Grid>
-                                    </Button>
-                                    <Button x:Name="HeadTrackingButton" Tag="headtracking" Click="Navigate_Click" Style="{StaticResource AppleNavigationButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="16,0" MinHeight="58" AutomationProperties.Name="{Binding [Spatial_Title], Source={StaticResource Loc}}">
-                                        <Grid ColumnSpacing="16">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*" />
-                                                <ColumnDefinition Width="Auto" />
-                                            </Grid.ColumnDefinitions>
-                                            <TextBlock Text="{Binding [Spatial_Title], Source={StaticResource Loc}}" FontSize="14" TextWrapping="Wrap" VerticalAlignment="Center" />
-                                            <FontIcon Grid.Column="1" Glyph="" FontSize="14" Foreground="{ThemeResource AppleSecondaryBrush}" />
-                                        </Grid>
-                                    </Button>
                                     <Button x:Name="FinderButton" Tag="finder" Click="Navigate_Click" Style="{StaticResource AppleNavigationButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="16,0" MinHeight="58" AutomationProperties.Name="{Binding [NearbyFinder_Title], Source={StaticResource Loc}}">
                                         <Grid ColumnSpacing="16">
                                             <Grid.ColumnDefinitions>
@@ -250,6 +234,28 @@
                                         </Grid>
                                     </Button>
                                 </StackPanel>
+                                <Button x:Name="NameButton" Tag="rename" Click="Navigate_Click" Style="{StaticResource AppleNavigationButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="16,0" MinHeight="58" AutomationProperties.Name="{Binding [Apple_Name], Source={StaticResource Loc}}">
+                                    <Grid ColumnSpacing="6">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="{Binding [Apple_Name], Source={StaticResource Loc}}" FontSize="14" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="NameValue" Grid.Column="1" MaxWidth="220" FontSize="14" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Foreground="{ThemeResource AppleSecondaryBrush}" />
+                                        <FontIcon Grid.Column="2" Glyph="" FontSize="14" Foreground="{ThemeResource AppleSecondaryBrush}" />
+                                    </Grid>
+                                </Button>
+                                <Button x:Name="AboutButton" Tag="about" Click="Navigate_Click" Style="{StaticResource AppleNavigationButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="16,0" MinHeight="58" AutomationProperties.Name="{Binding [SettingsAbout_Text], Source={StaticResource Loc}}">
+                                    <Grid ColumnSpacing="16">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="{Binding [SettingsAbout_Text], Source={StaticResource Loc}}" FontSize="14" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                        <FontIcon Grid.Column="1" Glyph="" FontSize="14" Foreground="{ThemeResource AppleSecondaryBrush}" />
+                                    </Grid>
+                                </Button>
                             </StackPanel>
                         </ContentControl>
                         <controls:DongleCard x:Name="DongleCard" />

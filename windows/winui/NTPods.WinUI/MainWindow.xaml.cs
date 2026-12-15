@@ -8,7 +8,6 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Media;
-using Windows.Graphics;
 using Windows.UI.ViewManagement;
 
 namespace NTPods.WinUI;
@@ -23,7 +22,6 @@ public sealed partial class MainWindow : Window
     private bool _showingSettings;
     private int _navigationVersion;
     private ulong? _preferencesQueriedEpoch;
-    private XamlRoot? _sizingRoot;
 
     public MainWindow(DaemonClient client)
     {
@@ -33,14 +31,9 @@ public sealed partial class MainWindow : Window
         DevicePageView.GettingFocus += (_, args) => { if (_showingSettings) args.TryCancel(); };
         SettingsView.GettingFocus += (_, args) => { if (!_showingSettings) args.TryCancel(); };
 
+        WindowDisplay.Observe(this, RootGrid, () => FitWindow());
         RootGrid.Loaded += (_, _) =>
         {
-            if (_sizingRoot is null)
-            {
-                _sizingRoot = RootGrid.XamlRoot;
-                if (_sizingRoot is not null) _sizingRoot.Changed += OnRootChanged;
-            }
-            EnforceMinimumSize();
             if (_entrancePending && AppWindow.IsVisible) AnimateEntrance();
         };
         if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041))
@@ -51,7 +44,6 @@ public sealed partial class MainWindow : Window
             DevicePageView.SetWindowVisible(false);
             DevicePageView.StopHeadTracking();
             DevicePageView.StopNearbyFinder();
-            if (_sizingRoot is not null) _sizingRoot.Changed -= OnRootChanged;
             FinishEntrance();
             FinishNavigation();
             if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041))
@@ -77,7 +69,7 @@ public sealed partial class MainWindow : Window
         SettingsPageView.ExperimentalVisibilityChanged += () => DevicePageView.RefreshExperimentalVisibility();
         SettingsPageView.InitExperimentalSetting();
 
-        AppWindow.Resize(new SizeInt32(820, 880));
+        FitWindow(opening: true);
         ApplyTitleBarTheme();
         AppWindow.Changed += (sender, e) =>
         {
@@ -87,7 +79,8 @@ public sealed partial class MainWindow : Window
                 DevicePageView.CancelShortcutCapture();
                 DevicePageView.StopNearbyFinder();
             }
-            if (e.DidSizeChange) EnforceMinimumSize();
+            if (e.DidVisibilityChange && sender.IsVisible) FitWindow();
+            else if (e.DidSizeChange) FitWindow(minimumOnly: true);
         };
         TrySetWindowIcon();
 
@@ -108,18 +101,22 @@ public sealed partial class MainWindow : Window
         _client.CommandResultReceived += OnPreferenceResult;
     }
 
-    private void OnRootChanged(XamlRoot sender, XamlRootChangedEventArgs args) => EnforceMinimumSize();
-
-    private void EnforceMinimumSize()
+    private void FitWindow(bool opening = false, bool minimumOnly = false)
     {
-        if (_closed || _sizingRoot is null) return;
+        if (_closed || AppWindow.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Restored }) return;
         var size = AppWindow.Size;
         var client = AppWindow.ClientSize;
-        var work = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Nearest).WorkArea;
-        var minimum = WindowSizing.Minimum(_sizingRoot.RasterizationScale,
-            size.Width - client.Width, size.Height - client.Height, work.Width, work.Height);
-        if (size.Width < minimum.Width || size.Height < minimum.Height)
-            AppWindow.Resize(new SizeInt32(Math.Max(size.Width, minimum.Width), Math.Max(size.Height, minimum.Height)));
+        var work = WindowDisplay.WorkArea(DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Nearest));
+        if (work.Width <= 0 || work.Height <= 0) return;
+        var minimum = WindowSizing.Minimum(WindowDisplay.Scale(this), client.Width > 0 ? size.Width - client.Width : 0,
+            client.Height > 0 ? size.Height - client.Height : 0, work.Width, work.Height);
+        // Leave ordinary user resizes alone. Apply the full work-area bounds at launch and on display changes.
+        if (minimumOnly && size.Width >= minimum.Width && size.Height >= minimum.Height) return;
+        var position = AppWindow.Position;
+        var bounds = WindowSizing.Fit(position.X, position.Y,
+            Math.Max(opening ? 820 : size.Width, minimum.Width), Math.Max(opening ? 880 : size.Height, minimum.Height),
+            work.X, work.Y, work.Width, work.Height);
+        WindowDisplay.Place(AppWindow, bounds.X, bounds.Y, bounds.Width, bounds.Height);
     }
 
     private void ApplyTitleBarTheme()

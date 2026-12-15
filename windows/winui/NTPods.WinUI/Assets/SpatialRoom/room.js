@@ -20,20 +20,20 @@
   let studio = null, frame = 0, view = G.defaultView(), cam = null, boxes = [], gesture = null,
       pinch = 0;
   const pointers = new Map();
+  let pixelSize;
   function invalidate() {
     if (!frame && studio)
       frame = requestAnimationFrame(render);
   }
   function updateCanvas() {
-    const width = viewport.clientWidth, height = viewport.clientHeight,
-          scale = Math.min(devicePixelRatio || 1, 2);
+    const width = viewport.clientWidth, height = viewport.clientHeight;
     if (width < 1 || height < 1)
       return false;
-    const w = Math.max(1, Math.round(width * scale)), h = Math.max(1, Math.round(height * scale));
-    if (w !== canvas.width || h !== canvas.height) {
-      canvas.width = w;
-      canvas.height = h;
-    }
+    // Keep projection and pointer coordinates in CSS pixels. Only WebGL needs physical pixels.
+    const w = pixelSize?.inlineSize ?? Math.round(width * devicePixelRatio);
+    const h = pixelSize?.blockSize ?? Math.round(height * devicePixelRatio);
+    if (w !== canvas.width) canvas.width = w;
+    if (h !== canvas.height) canvas.height = h;
     cam = G.camera(view, width, height);
     return true;
   }
@@ -332,7 +332,15 @@
     }
     e.preventDefault();
   });
-  new ResizeObserver(invalidate).observe(viewport);
+  // A monitor change can alter the pixel count while the room's layout stays fixed.
+  const resize = new ResizeObserver(([entry]) => {
+    pixelSize = entry.devicePixelContentBoxSize?.[0];
+    invalidate();
+  });
+  resize.observe(viewport, {
+    box: "devicePixelContentBoxSize" in ResizeObserverEntry.prototype ? "device-pixel-content-box" : "content-box"
+  });
+  window.addEventListener("resize", invalidate);
   function init() {
     try {
       studio = createStudio(canvas);

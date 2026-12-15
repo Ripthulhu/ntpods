@@ -29,10 +29,10 @@ internal static class BatteryFreshnessChecks
             "Case help must use the case timestamp, not a newer bud report.");
         Check(BatteryPresentation.ReadingText(state, BatteryPart.Case, "Case").Contains("Battery.LastKnown"),
             "A mixed tray summary must identify its cached case value.");
-        Check(BatteryPresentation.LiveEarbudReading(state) == 70, "Only live earbuds contribute to the tray badge.");
+        Check(BatteryPresentation.DisplayedEarbudReading(state) == 70, "Only live earbuds contribute to the tray badge.");
         state.BatteryFreshness.Left.Live = state.BatteryFreshness.Right.Live = false;
         state.BatteryFreshness.Case.Live = true;
-        Check(BatteryPresentation.LiveEarbudReading(state) is null && BatteryPresentation.IsCharging(state),
+        Check(BatteryPresentation.DisplayedEarbudReading(state) is null && BatteryPresentation.IsCharging(state),
             "A fresh case must not rejuvenate cached earbuds.");
         var summaryPart = BatteryPresentation.EarbudSummaryPart(state);
         Check(summaryPart == BatteryPart.Left && BatteryPresentation.FreshnessText(state, summaryPart.Value)

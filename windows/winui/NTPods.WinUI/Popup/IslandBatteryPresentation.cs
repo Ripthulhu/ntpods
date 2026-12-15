@@ -8,14 +8,14 @@ internal static class IslandBatteryPresentation
     private const ulong CaseGraceMs = 90_000;
 
     public static bool IsCurrentForDisplay(Snapshot snapshot, BatteryPart part, DateTimeOffset utcNow) =>
-        BatteryPresentation.IsLive(snapshot, part) ||
+        BatteryPresentation.CurrentForDisplay(snapshot, part) ||
         part == BatteryPart.Case && CaseGraceExpiresAt(snapshot, utcNow).HasValue;
 
     public static DateTimeOffset? CaseGraceExpiresAt(Snapshot snapshot, DateTimeOffset utcNow)
     {
         // The case may go silent while the buds remain available; its charging state stays strict.
         if (string.IsNullOrEmpty(snapshot.DeviceId) || snapshot.BatterySource is not ("aap" or "ble" or "ble_case") ||
-            !snapshot.BatteryLive || BatteryPresentation.Reading(snapshot, BatteryPart.Case) is null ||
+            !BatteryPresentation.HasCurrentReading(snapshot) || BatteryPresentation.Reading(snapshot, BatteryPart.Case) is null ||
             snapshot.BatteryFreshness?.Case is not { Present: false, TimestampMs: > 0 } observation)
             return null;
         ulong stamp = observation.TimestampMs.Value;
@@ -31,12 +31,17 @@ internal static class IslandBatteryPresentation
             ? snapshot.Connected ? "" : Localize.Get("Battery.LiveHelp")
             : BatteryPresentation.FreshnessText(snapshot, part);
 
-    public static string SharedFreshnessText(Snapshot snapshot, bool headphone, DateTimeOffset utcNow)
+    public static string AgeText(Snapshot s, BatteryPart part, DateTimeOffset now)
     {
-        BatteryPart[] parts = headphone ? [BatteryPart.Headphone] : [BatteryPart.Left, BatteryPart.Right, BatteryPart.Case];
-        var known = parts.Where(part => BatteryPresentation.Reading(snapshot, part).HasValue).ToArray();
-        if (known.Length == 0 || known.Any(part => IsCurrentForDisplay(snapshot, part, utcNow))) return "";
-        var labels = known.Select(part => FreshnessText(snapshot, part, utcNow)).Distinct().ToArray();
-        return labels.Length == 1 ? labels[0] : "";
+        if (IsCurrentForDisplay(s, part, now) || BatteryPresentation.Reading(s, part) is null ||
+            BatteryPresentation.LastSeen(s, part) is not { } seen || seen > now) return "";
+        var age = now - seen;
+        if (age.Days > 0) return Localize.Get("Battery.AgeDays", age.Days);
+        if (age.Hours > 0) return Localize.Get("Battery.AgeHours", age.Hours);
+        if (age.Minutes > 0) return Localize.Get("Battery.AgeMinutes", age.Minutes);
+        return Localize.Get("Battery.AgeRecent");
     }
+
+    public static string SharedFreshnessText(string left, string right, string caseAge) =>
+        left.Length > 0 && left == right && left == caseAge ? Localize.Get("Battery.LastSeen", left) : "";
 }

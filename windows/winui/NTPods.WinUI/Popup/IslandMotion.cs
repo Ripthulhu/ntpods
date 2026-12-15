@@ -8,28 +8,34 @@ internal sealed class IslandMotion(double holdMilliseconds = 4000, double openin
     private Phase _phase;
     private double _started;
     private double _from;
+    private double _widthFrom;
     private bool _animate;
     private bool _pinned;
     private double _heightFrom, _heightTarget, _heightStarted;
 
     public double Expansion { get; private set; }
+    public double WidthExpansion { get; private set; }
     public double Height { get; private set; }
     public bool Resizing { get; private set; }
     public bool Visible => _phase != Phase.Hidden;
     public bool Closing => _phase == Phase.Closing;
+    public bool AcceptsUpdate(double now) => _phase == Phase.Opening ||
+        _phase == Phase.Holding && (_pinned || now - _started < holdMilliseconds);
     public bool Pinned => _pinned;
     public bool Animating => _phase is Phase.Opening or Phase.Closing || Resizing;
     public double PayloadScale => 0.96 + 0.04 * Expansion;
-    public double PayloadOffset => 34 * (1 - Expansion);
+    public double PayloadOffset => -8 * (1 - Expansion);
     public double DismissDelay(double now) => Math.Max(1, holdMilliseconds - (now - _started));
 
     public void Show(double now, bool animate)
     {
         Advance(now);
         _animate = animate;
+        if (animate && _phase == Phase.Opening) return;
         _started = now;
         _from = Expansion;
-        if (!animate) Expansion = 1;
+        _widthFrom = WidthExpansion;
+        if (!animate) WidthExpansion = Expansion = 1;
         _phase = Expansion < 1 ? Phase.Opening : Phase.Holding;
     }
 
@@ -42,6 +48,7 @@ internal sealed class IslandMotion(double holdMilliseconds = 4000, double openin
             if (_pinned || elapsed < holdMilliseconds) return;
             if (!_animate) { Hide(); return; }
             _from = Expansion;
+            _widthFrom = WidthExpansion;
             _started = now;
             _phase = Phase.Closing;
             return;
@@ -51,6 +58,10 @@ internal sealed class IslandMotion(double holdMilliseconds = 4000, double openin
         double duration = opening ? openingMilliseconds * (1 - _from) : 220 * _from;
         double t = Math.Clamp(elapsed / Math.Max(1, duration), 0, 1);
         Expansion = _from + ((opening ? 1 : 0) - _from) * Ease(t);
+        // Establish the caption's full width early, then unfold the batteries.
+        // Retract both edges together and preserve each on reversal.
+        double widthT = opening ? Math.Min(1, t * 5) : t;
+        WidthExpansion = _widthFrom + ((opening ? 1 : 0) - _widthFrom) * Ease(widthT);
         if (t < 1) return;
         _phase = opening ? Phase.Holding : Phase.Hidden;
         _started = now;
@@ -66,7 +77,7 @@ internal sealed class IslandMotion(double holdMilliseconds = 4000, double openin
         if (_phase == Phase.Closing) Hide();
         else if (_phase == Phase.Opening)
         {
-            Expansion = 1;
+            WidthExpansion = Expansion = 1;
             _phase = Phase.Holding;
             _started = now;
         }
@@ -76,7 +87,7 @@ internal sealed class IslandMotion(double holdMilliseconds = 4000, double openin
     {
         _phase = Phase.Hidden;
         _pinned = false;
-        Expansion = 0;
+        WidthExpansion = Expansion = 0;
         Height = _heightTarget;
         Resizing = false;
     }
@@ -87,6 +98,7 @@ internal sealed class IslandMotion(double holdMilliseconds = 4000, double openin
         if (!Visible) return;
         if (!animate) { Hide(); return; }
         _from = Expansion;
+        _widthFrom = WidthExpansion;
         _started = now;
         _phase = Phase.Closing;
     }

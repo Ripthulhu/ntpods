@@ -120,13 +120,12 @@ impl Session {
         if !self.active {
             return Some(false);
         }
-        let mut matches = players.filter(|(id, _)| {
-            self.app.as_ref().is_some_and(|a| a.matches(id)) && !elsewhere.contains(*id)
-        });
-        if let Some((_, value)) = matches.next()
-            && matches.next().is_none()
-        {
+        let mut matches = players.filter(|(id, _)| self.app.as_ref().is_some_and(|a| a.matches(id)));
+        if let Some((id, value)) = matches.next() {
             self.had_transport = true;
+            if matches.next().is_some() || elsewhere.contains(id) {
+                return None;
+            }
             return value;
         }
         // Losing a previously matched transport while its stream remains open is not a Play event.
@@ -596,6 +595,26 @@ mod tests {
         );
         fresh.set_active(false);
         assert_eq!(fresh.playing(std::iter::empty(), &elsewhere), Some(false));
+    }
+
+    #[test]
+    fn newly_active_stream_with_ambiguous_controls_waits_for_confirmed_play() {
+        let empty = HashSet::new();
+        let elsewhere = ["Player".to_owned()].into_iter().collect();
+        let mut route = routed("Player");
+        let mut edges = Edges::default();
+        let latch = Latches::default();
+        edges.observe(Some(true), &latch);
+        route.set_active(false);
+        edges.observe(route.playing(std::iter::empty(), &empty), &latch);
+        route.set_active(true);
+        let controls = [("Player", Some(false)), ("Player", Some(true))];
+        edges.observe(route.playing(controls.into_iter(), &empty), &latch);
+        edges.observe(route.playing([controls[1]].into_iter(), &elsewhere), &latch);
+        edges.observe(route.playing(std::iter::empty(), &empty), &latch);
+        assert!(!latch.resume.load(Ordering::Acquire));
+        edges.observe(route.playing([controls[1]].into_iter(), &empty), &latch);
+        assert!(latch.resume.load(Ordering::Acquire));
     }
 
     #[test]

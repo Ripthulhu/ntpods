@@ -194,6 +194,12 @@
   <data name="Status_Connected" xml:space="preserve"><value>Conectado</value></data>
   <data name="Status_Disconnected" xml:space="preserve"><value>Desconectado</value></data>
   <data name="Status_Connecting" xml:space="preserve"><value>Conectando…</value></data>
+  <data name="Island_Title" xml:space="preserve"><value>Dynamic Island</value></data>
+  <data name="Island_Connections" xml:space="preserve"><value>Apertura del estuche y conexiones</value></data>
+  <data name="Island_Handoffs" xml:space="preserve"><value>Cambios de dispositivo de audio</value></data>
+  <data name="Island_Modes" xml:space="preserve"><value>Cambios de modo de escucha</value></data>
+  <data name="Island_Moved" xml:space="preserve"><value>Audio en otro dispositivo</value></data>
+  <data name="Island_Returned" xml:space="preserve"><value>Audio en este PC</value></data>
   <data name="Island_ConnectFailed" xml:space="preserve"><value>Error al conectar</value></data>
   <data name="Status_WaitingForDaemon" xml:space="preserve"><value>Conectando con NTPods…</value></data>
 
@@ -424,11 +430,12 @@
   <data name="Battery.NearbyCharging" xml:space="preserve"><value>Cargando cerca</value></data>
   <data name="Battery.LiveHelp" xml:space="preserve"><value>Niveles de batería recibidos cerca. Conecta los AirPods para usar los controles de audio.</value></data>
   <data name="Battery.LastSeen" xml:space="preserve"><value>Última detección: {0}</value></data>
+  <data name="Battery.AgeRecent" xml:space="preserve"><value>ahora</value></data>
+  <data name="Battery.AgeMinutes" xml:space="preserve"><value>hace {0} min</value></data>
+  <data name="Battery.AgeHours" xml:space="preserve"><value>hace {0} h</value></data>
+  <data name="Battery.AgeDays" xml:space="preserve"><value>hace {0} d</value></data>
   <data name="Battery.LastKnown" xml:space="preserve"><value>Últimos niveles de batería conocidos</value></data>
   <data name="Tray.ShowBatteries" xml:space="preserve"><value>Mostrar baterías</value></data>
-  <data name="SettingsNearbyBattery.Title" xml:space="preserve"><value>Actualizaciones de batería cercanas</value></data>
-  <data name="SettingsNearbyBattery.Help" xml:space="preserve"><value>Recibe niveles de batería mientras escuchas. Desactiva esta opción si el audio se entrecorta. Se pausa al usar el micrófono.</value></data>
-  <data name="SettingsNearbyBattery.UpdateFailed" xml:space="preserve"><value>No se pudo confirmar el ajuste de batería cercana. Inténtalo de nuevo.</value></data>
   <data name="Playback.Variable" xml:space="preserve"><value>Variable (experimental)</value></data>
   <data name="Playback.VariableHelp" xml:space="preserve"><value>Tasa de bits variable AAC-ELD, hasta 256 kbps.</value></data>
   <data name="Playback.PeakBitrate" xml:space="preserve"><value>Límite de bitrate negociado: {0} kbps.</value></data>

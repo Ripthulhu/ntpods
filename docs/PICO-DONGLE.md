@@ -75,7 +75,7 @@ confirmed states. Firmware performs timing adjustments.
 ## AirPods firmware
 
 For an AirPods update, use the dongle with the USB update bridge. This preview
-targets the 0.1.79 protocol. The AirPods updater leaves the Pico firmware alone.
+targets the 0.2.0 protocol. The AirPods updater leaves the Pico firmware alone.
 It is available on the device page without enabling experimental features.
 Internet access is required to check Apple’s catalog and download updates.
 To update the Pico itself, use the [dongle UF2](https://github.com/Ripthulhu/airpods-dongle#set-up-usb-audio).
@@ -113,6 +113,34 @@ coverage. Windows installation on live hardware remains to be verified.
 
 The [Windows update helper](../windows/firmware/README.md) records installation
 attempts locally so that a lost reply cannot trigger a second Apply command.
+
+## Dynamic Island
+
+Open **Settings → Dynamic Island** to choose which notices appear above your
+windows. Each category has its own switch.
+
+- **Case openings and connections** shows battery levels for your selected
+  pair. Opening the case leaves playback alone. Choose **Connect** if you
+  want to move audio to this PC.
+- **Audio handoffs** shows when audio leaves the PC and when PC playback
+  returns. A pause alone does not count as a handoff.
+- **Listening mode changes** shows the mode confirmed by the AirPods,
+  including changes made on a stem. With compatible firmware, temporary
+  Transparency during Conversation Awareness stays quiet.
+
+Early lid detection requires a paired AirPods Pro 3 case and dongle firmware
+that reports lid events. After restarting the dongle, connect the AirPods
+once so the dongle can recognize the pair. Game Mode playback and microphone
+use can pause scanning, so the island may appear only when audio connects.
+Older firmware still supports connection notices and nearby battery readings.
+Use **Show batteries** in the tray to check the latest levels at any time.
+
+The AirPods can go several minutes between battery reports. With both
+audio and controls connected, a bud that still reports as present keeps
+its latest percentage. A dim reading shows how long ago that component
+reported. NTPods keeps the last known levels for the selected pair during
+the same USB session. A dash means no level is available. The charging
+symbol requires a fresh reading.
 
 ## Dongle tools
 

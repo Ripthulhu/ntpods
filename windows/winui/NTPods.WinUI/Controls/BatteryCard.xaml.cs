@@ -55,24 +55,23 @@ public sealed partial class BatteryCard : UserControl
     }
 
     private static void SetBattery(Snapshot s, BatteryPart part, FrameworkElement cell, FrameworkElement artwork,
-        ProgressRing bar, TextBlock text, FrameworkElement bolt)
+        BatteryRing bar, TextBlock text, FrameworkElement bolt)
     {
         byte? value = BatteryPresentation.Reading(s, part);
         bool charging = BatteryPresentation.IsCharging(s, part);
         string freshness = BatteryPresentation.FreshnessText(s, part);
         artwork.Opacity = BatteryPresentation.ArtworkIsAvailable(s, part) ? 1 : 0.65;
-        bar.Opacity = text.Opacity = BatteryPresentation.IsLive(s, part) ? 1 : 0.65;
+        bar.Opacity = text.Opacity = BatteryPresentation.CurrentForDisplay(s, part) ? 1 : 0.65;
         ToolTipService.SetToolTip(cell, string.IsNullOrEmpty(freshness) ? null : freshness);
         AutomationProperties.SetHelpText(cell, freshness);
         if (value is byte v)
         {
             bar.Value = v;
-            bar.IsIndeterminate = false;
             text.Text = $"{v}%";
             bolt.Visibility = charging ? Visibility.Visible : Visibility.Collapsed;
             string help = string.Join(", ", new[] { charging ? Localize.Get("Battery_Charging") : "", freshness }
                 .Where(part => !string.IsNullOrEmpty(part)));
-            AutomationProperties.SetHelpText(bar, help);
+            AutomationProperties.SetHelpText(bar, string.IsNullOrEmpty(help) ? text.Text : $"{text.Text}, {help}");
             AutomationProperties.SetHelpText(text, help);
         }
         else

@@ -3,7 +3,7 @@
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:controls="using:NTPods.WinUI.Controls"
-    Width="420" MinHeight="176" AutomationProperties.LiveSetting="Polite">
+    Width="420" MinHeight="148" AutomationProperties.LiveSetting="Polite">
     <UserControl.Resources>
         <ResourceDictionary>
             <ResourceDictionary.ThemeDictionaries>
@@ -11,18 +11,18 @@
                     <SolidColorBrush x:Key="IslandBackground" Color="Black" />
                     <SolidColorBrush x:Key="IslandForeground" Color="White" />
                     <SolidColorBrush x:Key="IslandSecondary" Color="#A1A1A6" />
-                    <SolidColorBrush x:Key="IslandBattery" Color="#30D158" />
-                    <SolidColorBrush x:Key="IslandBatteryTrack" Color="#333333" />
-                    <SolidColorBrush x:Key="IslandLowBattery" Color="#FF6961" />
+                    <SolidColorBrush x:Key="IslandBattery" Color="#00D352" />
+                    <SolidColorBrush x:Key="IslandBatteryTrack" Color="#002A10" />
+                    <SolidColorBrush x:Key="IslandLowBattery" Color="#FF453A" />
                     <SolidColorBrush x:Key="IslandActionBackground" Color="#1FFFFFFF" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="Light">
                     <SolidColorBrush x:Key="IslandBackground" Color="Black" />
                     <SolidColorBrush x:Key="IslandForeground" Color="White" />
                     <SolidColorBrush x:Key="IslandSecondary" Color="#A1A1A6" />
-                    <SolidColorBrush x:Key="IslandBattery" Color="#30D158" />
-                    <SolidColorBrush x:Key="IslandBatteryTrack" Color="#333333" />
-                    <SolidColorBrush x:Key="IslandLowBattery" Color="#FF6961" />
+                    <SolidColorBrush x:Key="IslandBattery" Color="#00D352" />
+                    <SolidColorBrush x:Key="IslandBatteryTrack" Color="#002A10" />
+                    <SolidColorBrush x:Key="IslandLowBattery" Color="#FF453A" />
                     <SolidColorBrush x:Key="IslandActionBackground" Color="#1FFFFFFF" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="HighContrast">
@@ -82,11 +82,11 @@
                 </VisualState>
             </VisualStateGroup>
         </VisualStateManager.VisualStateGroups>
-        <Grid x:Name="Payload" Padding="20,16,20,20" RowSpacing="16" RenderTransformOrigin="0.5,0">
+        <Grid x:Name="Payload" Padding="16,16,16,18" RowSpacing="12" RenderTransformOrigin="0.5,0">
             <Grid.RenderTransform><CompositeTransform x:Name="PayloadTransform" /></Grid.RenderTransform>
             <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
-        <Grid x:Name="HeaderGrid" ColumnSpacing="12" MinHeight="64">
-            <Grid.ColumnDefinitions><ColumnDefinition Width="56" /><ColumnDefinition Width="*" /><ColumnDefinition x:Name="ActionColumn" Width="108" /></Grid.ColumnDefinitions>
+        <Grid x:Name="HeaderGrid" ColumnSpacing="12" MinHeight="56">
+            <Grid.ColumnDefinitions><ColumnDefinition x:Name="ArtworkColumn" Width="70" /><ColumnDefinition Width="*" /><ColumnDefinition x:Name="ActionColumn" Width="108" /></Grid.ColumnDefinitions>
             <Image x:Name="DeviceImage" Height="56" Stretch="Uniform" AutomationProperties.AccessibilityView="Raw" />
             <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                 <Grid x:Name="StatusViewport" MinHeight="20" VerticalAlignment="Center" SizeChanged="StatusViewport_SizeChanged">
@@ -99,7 +99,7 @@
                         <TextBlock.RenderTransform><TranslateTransform x:Name="MessageOffset" /></TextBlock.RenderTransform>
                     </TextBlock>
                 </Grid>
-                <TextBlock x:Name="DeviceName" FontSize="20" TextTrimming="CharacterEllipsis"
+                <TextBlock x:Name="DeviceName" FontSize="20" FontWeight="Bold" TextTrimming="CharacterEllipsis"
                            Foreground="{ThemeResource IslandForeground}" />
             </StackPanel>
             <Grid x:Name="MessageIcons" Grid.Column="2" Width="28" Height="28" HorizontalAlignment="Right" Visibility="Collapsed"
@@ -110,6 +110,14 @@
                                             Foreground="{ThemeResource IslandForeground}" />
                 <controls:ListeningModeIcon x:Name="NoiseCancellationIcon" Width="28" Height="28" UriSource="ms-appx:///Assets/ic_noise_cancellation.png"
                                             Foreground="{ThemeResource IslandForeground}" />
+                <Grid x:Name="OffIcon">
+                    <Ellipse Width="22" Height="22" Stroke="{ThemeResource IslandForeground}" StrokeThickness="2" />
+                    <Path Data="M 6,6 L 22,22" StrokeThickness="2" Stroke="{ThemeResource IslandForeground}" />
+                </Grid>
+                <Path x:Name="MovedIcon" Data="M 14,6 L 4,6 Q 2,6 2,8 L 2,20 Q 2,22 4,22 L 20,22 Q 22,22 22,20 L 22,14 M 8,25 L 16,25 M 13,15 L 25,3 M 17,3 L 25,3 L 25,11"
+                      Stroke="{ThemeResource IslandForeground}" StrokeThickness="2" StrokeLineJoin="Round" />
+                <Path x:Name="ReturnedIcon" Data="M 14,6 L 4,6 Q 2,6 2,8 L 2,20 Q 2,22 4,22 L 20,22 Q 22,22 22,20 L 22,14 M 8,25 L 16,25 M 25,3 L 12,16 M 12,8 L 12,16 L 20,16"
+                      Stroke="{ThemeResource IslandForeground}" StrokeThickness="2" StrokeLineJoin="Round" />
                 <FontIcon x:Name="MicIcon" Glyph="&#xE720;" FontSize="24" Foreground="{ThemeResource IslandForeground}" />
                 <Grid x:Name="MicOffIcon">
                     <FontIcon Glyph="&#xE720;" FontSize="24" Foreground="{ThemeResource IslandForeground}" />
@@ -122,8 +130,10 @@
                     AutomationProperties.AccessibilityView="Raw" Click="ConnectButton_Click">
                 <Grid MinHeight="24">
                     <TextBlock x:Name="ConnectLabel" FontSize="14" FontWeight="SemiBold" TextAlignment="Center"
+                               Text="{Binding [Action_Connect], Source={StaticResource Loc}}"
                                TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Foreground="{ThemeResource IslandForeground}" />
                     <TextBlock x:Name="RetryLabel" FontSize="14" FontWeight="SemiBold" TextAlignment="Center"
+                               Text="{Binding [Playback_Retry], Source={StaticResource Loc}}"
                                TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Foreground="{ThemeResource IslandForeground}" Opacity="0" />
                     <FontIcon x:Name="ConnectIcon" Glyph="&#xE702;" FontSize="20" Opacity="0" Foreground="{ThemeResource IslandForeground}" />
                     <FontIcon x:Name="RetryIcon" Glyph="&#xE72C;" FontSize="20" Opacity="0" Foreground="{ThemeResource IslandForeground}" />
@@ -145,8 +155,8 @@
                 <StackPanel x:Name="LeftCell" Grid.Column="0" Spacing="4" HorizontalAlignment="Stretch">
                     <StackPanel x:Name="LeftReadout" Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center">
                         <Grid Width="28" Height="28" VerticalAlignment="Center" AutomationProperties.AccessibilityView="Raw">
-                            <ProgressRing x:Name="LeftRing" Width="28" Height="28" IsIndeterminate="False" IsActive="True" Minimum="0" Maximum="100"
-                                          Foreground="{ThemeResource IslandBattery}" Background="{ThemeResource IslandBatteryTrack}" />
+                            <controls:BatteryRing x:Name="LeftRing" Width="28" Height="28"
+                                          Foreground="{ThemeResource IslandBattery}" Track="{ThemeResource IslandBatteryTrack}" />
                             <Path x:Name="LeftBolt" Width="10" Height="16" HorizontalAlignment="Center" VerticalAlignment="Center" Stretch="Uniform"
                                   Data="M 8,0 L 0,9 L 4,9 L 2,16 L 10,7 L 6,7 Z" Fill="{ThemeResource IslandBattery}" Visibility="Collapsed" />
                         </Grid>
@@ -157,8 +167,8 @@
                 <StackPanel x:Name="RightCell" Grid.Column="1" Spacing="4" HorizontalAlignment="Stretch">
                     <StackPanel x:Name="RightReadout" Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center">
                         <Grid Width="28" Height="28" VerticalAlignment="Center" AutomationProperties.AccessibilityView="Raw">
-                            <ProgressRing x:Name="RightRing" Width="28" Height="28" IsIndeterminate="False" IsActive="True" Minimum="0" Maximum="100"
-                                          Foreground="{ThemeResource IslandBattery}" Background="{ThemeResource IslandBatteryTrack}" />
+                            <controls:BatteryRing x:Name="RightRing" Width="28" Height="28"
+                                          Foreground="{ThemeResource IslandBattery}" Track="{ThemeResource IslandBatteryTrack}" />
                             <Path x:Name="RightBolt" Width="10" Height="16" HorizontalAlignment="Center" VerticalAlignment="Center" Stretch="Uniform"
                                   Data="M 8,0 L 0,9 L 4,9 L 2,16 L 10,7 L 6,7 Z" Fill="{ThemeResource IslandBattery}" Visibility="Collapsed" />
                         </Grid>
@@ -169,8 +179,8 @@
                 <StackPanel x:Name="CaseCell" Grid.Column="2" Spacing="4" HorizontalAlignment="Stretch">
                     <StackPanel x:Name="CaseReadout" Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center">
                         <Grid Width="28" Height="28" VerticalAlignment="Center" AutomationProperties.AccessibilityView="Raw">
-                            <ProgressRing x:Name="CaseRing" Width="28" Height="28" IsIndeterminate="False" IsActive="True" Minimum="0" Maximum="100"
-                                          Foreground="{ThemeResource IslandBattery}" Background="{ThemeResource IslandBatteryTrack}" />
+                            <controls:BatteryRing x:Name="CaseRing" Width="28" Height="28"
+                                          Foreground="{ThemeResource IslandBattery}" Track="{ThemeResource IslandBatteryTrack}" />
                             <Path x:Name="CaseBolt" Width="10" Height="16" HorizontalAlignment="Center" VerticalAlignment="Center" Stretch="Uniform"
                                   Data="M 8,0 L 0,9 L 4,9 L 2,16 L 10,7 L 6,7 Z" Fill="{ThemeResource IslandBattery}" Visibility="Collapsed" />
                         </Grid>
@@ -181,8 +191,6 @@
             </Grid>
             <Grid x:Name="FreshnessRow" ColumnSpacing="12" IsHitTestVisible="False">
                 <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-                <TextBlock Grid.ColumnSpan="3" Text="Ag" FontSize="11" Opacity="0"
-                           AutomationProperties.AccessibilityView="Raw" />
                 <TextBlock x:Name="FreshnessText" Grid.ColumnSpan="3" FontSize="11" MaxLines="1"
                            TextTrimming="CharacterEllipsis" TextAlignment="Center"
                            Foreground="{ThemeResource IslandSecondary}" />

@@ -49,8 +49,7 @@ public static class DeviceArt
     public static string IslandImage(string? model, bool headphone = false)
     {
         string family = Family(model, headphone);
-        return family.StartsWith("airpods_pro_", StringComparison.Ordinal) && HasParts(family) ? Base + "island_airpods_pro_buds.png" :
-            HasParts(family) ? $"{Base}{family}_buds.png" : MainImage(model, headphone);
+        return HasParts(family) ? $"{Base}{family}_buds.png" : MainImage(model, headphone);
     }
 
     /// The left-bud image, or null when the family has no parts.

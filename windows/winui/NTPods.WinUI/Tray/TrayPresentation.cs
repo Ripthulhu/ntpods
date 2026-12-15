@@ -13,7 +13,11 @@ internal sealed class TrayPresentation(Snapshot source, ulong receivedMs)
     public string Name => SelectedDevicePresentation.DisplayName(Device,
         Device.DeviceId.Length > 0 && Device.DeviceId == AppSettings.LastDeviceId ? AppSettings.LastModel : "");
     public byte? NoiseMode => Device.Connected && Controls.Connected && !Controls.LinkStale ? Controls.Anc : null;
-    public byte? Badge => BatteryPresentation.LiveEarbudReading(Device);
+    public byte? Badge => BatteryPresentation.DisplayedEarbudReading(Device);
+
+    // The tray has a mute action, but neither it nor the island displays the slider level.
+    public bool NeedsRefresh(Snapshot next) =>
+        !next.VolumeOnly || Source.Dongle.OutputVolume?.Muted != next.Dongle.OutputVolume?.Muted;
 
     public object? AncCommand(byte mode) => ListeningModePolicy.CanSend(Controls, false, 0x0D, mode)
         ? DongleHealthPresentation.Route(Source, Controls.DeviceId, new SetAncCmd { Mode = mode, DeviceId = Controls.DeviceId })
@@ -21,7 +25,7 @@ internal sealed class TrayPresentation(Snapshot source, ulong receivedMs)
 
     public (string Status, string Readings) BatteryText(string separator)
     {
-        bool live = BatteryPresentation.IsLive(Device);
+        bool live = BatteryPresentation.HasCurrentReading(Device);
         string statusKey = BatteryPresentation.StatusKey(Device);
         string status = Localize.Get(statusKey);
         if (!live && BatteryPresentation.HasData(Device)) status += " · " + Localize.Get("Battery.LastKnown");

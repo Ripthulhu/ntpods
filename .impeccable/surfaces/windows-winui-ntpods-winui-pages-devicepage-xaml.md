@@ -46,17 +46,17 @@ the title. Preserve native Windows input, keyboard, focus and automation behavio
 
 Cap the hero at 350 DIP: grouped buds on the left, case on the right, and gauges
 directly beneath their artwork. Preserve separate per-ear artwork wrappers,
-percentages and freshness; near-equal readings must not be merged. Headphones use
-one centered image and reading. Name follows the hero immediately and shows its
-actual value plus chevron. Group Hearing Health and Press and Hold rows within
-filled cards with inset dividers. Standalone navigation rows use the same filled
-appearance. The listening rail remains outside any group and retains its glass.
+percentages and freshness; near-equal readings must not be merged. Below each ring, place the percentage above the label. As on the island,
+keep the latest level bright for a bud still present on the active control
+and audio connection. Charging indicators require fresh readings. Headphones use
+one centered image and reading. Keep listening mode and Windows volume
+directly below the hero. Group Playback and Spatial audio with an inset
+divider. Show the codec and Game Mode summary on the Playback row.
+Follow with audio features, equalizer, Hearing Health and the supported
+device controls. Keep the listening rail outside the grouped cards.
 
-Follow the common order: Name, Hearing Health, Listening Mode, Heart Rate, Press
-and Hold AirPods, Call Controls, Audio, ear detection, Microphone Mode, sleep
-pause, Optimized Charge Limit, Accessibility, Off Listening Mode and About.
-Omit unsupported features. Place Windows volume, playback, microphone,
-sensors and checks below these sections under NTPods. Keep one instance of each
+Omit unsupported features. Place microphone, sensors and checks below
+the listening controls. Keep one instance of each
 control and preserve its pending and cleanup behavior. Use real subpages with a
 round Back action and centered title. The header gear opens app settings in one
 step.

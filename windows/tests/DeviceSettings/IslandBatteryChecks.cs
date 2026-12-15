@@ -1,6 +1,7 @@
 using NTPods.WinUI.Ipc;
 using NTPods.WinUI.Popup;
 using NTPods.WinUI.Services;
+using NTPods.WinUI.Tray;
 
 internal static class IslandBatteryChecks
 {
@@ -40,11 +41,17 @@ internal static class IslandBatteryChecks
             "An expired case uses its original per-case last-seen text.");
         state.Connected = false;
         check(IslandBatteryPresentation.FreshnessText(state, BatteryPart.Case, At(1)) == "Battery.LiveHelp" &&
-            IslandBatteryPresentation.SharedFreshnessText(state, false, At(1)) == "",
+            IslandBatteryPresentation.AgeText(state, BatteryPart.Case, At(1)) == "",
             "A recent nearby case uses nearby help without a shared stale line.");
-        check(IslandBatteryPresentation.SharedFreshnessText(state, false, At(90_000)) ==
-            BatteryPresentation.SharedFreshnessText(state, false),
-            "After grace, the island retains the existing shared-age rendering.");
+        string caseAge = IslandBatteryPresentation.AgeText(state, BatteryPart.Case, At(90_000));
+        check(caseAge == "Battery.AgeMinutes 1" &&
+            IslandBatteryPresentation.SharedFreshnessText("", "", caseAge) == "" &&
+            IslandBatteryPresentation.SharedFreshnessText(caseAge, caseAge, "") == "" &&
+            IslandBatteryPresentation.SharedFreshnessText(caseAge, caseAge, caseAge) == "Battery.LastSeen " + caseAge,
+            "Only three matching cached ages get a single last-seen line.");
+        check(IslandBatteryPresentation.AgeText(state, BatteryPart.Case, At(3_600_000)) == "Battery.AgeHours 1" &&
+            IslandBatteryPresentation.AgeText(state, BatteryPart.Case, At(86_400_000)) == "Battery.AgeDays 1",
+            "The island uses short elapsed times for old readings.");
 
         foreach (string source in new[] { "aap", "ble", "ble_case" })
         {
@@ -114,6 +121,45 @@ internal static class IslandBatteryChecks
                 IslandBatteryPresentation.FreshnessText(state, part, At(1)) == BatteryPresentation.FreshnessText(state, part),
                 "Bud and headphone readings remain strict even while the case has display grace.");
         }
-        Console.WriteLine("Island case battery display grace checks passed.");
+        var report = new Snapshot();
+        var d = report.Dongle;
+        d.Selected = d.Present = d.Connected = d.ControlsReady = true;
+        d.PairedDeviceId = "001122334455";
+        d.Session = 1; d.Generation = 5; d.Capabilities = 4095;
+        d.BatteryPresent = 3; d.Battery.Left = 63; d.Battery.Right = 61;
+        d.Battery.LeftCharging = true;
+        TrayPresentation Read(uint elapsed) {
+            d.BatteryAgeMs = [elapsed, elapsed, elapsed];
+            return new TrayPresentation(report, seen + elapsed);
+        }
+        foreach (uint elapsed in new uint[] { 30_001, 90_000, 181_007, 3_600_000 }) {
+            var tray = Read(elapsed);
+            var s = tray.Device;
+            check(tray.Badge == 61 && !tray.Tooltip().Contains("Battery.LastKnown") &&
+                IslandBatteryPresentation.IsCurrentForDisplay(s, BatteryPart.Left, At(elapsed)) &&
+                IslandBatteryPresentation.IsCurrentForDisplay(s, BatteryPart.Right, At(elapsed)) &&
+                IslandBatteryPresentation.AgeText(s, BatteryPart.Right, At(elapsed)) == "" &&
+                IslandBatteryPresentation.AgeText(s, BatteryPart.Case, At(elapsed)) == "" &&
+                BatteryPresentation.FreshnessText(s) == "" && s.Battery.Case is null,
+                "Unchanged AACP levels stay current across the page, island and tray while the case is unknown.");
+            check(!BatteryPresentation.IsLive(s) && !BatteryPresentation.IsCharging(s, BatteryPart.Left) &&
+                s.BatteryFreshness!.Left.TimestampMs == seen,
+                "The display exception never renews transport age, charging or nearby presence.");
+        }
+        d.BatteryPresent = 1;
+        var oneBud = Read(181_007);
+        check(oneBud.Badge == 63 && IslandBatteryPresentation.AgeText(oneBud.Device, BatteryPart.Right, At(181_007)) ==
+            "Battery.AgeMinutes 3", "An absent bud keeps its own old level and age, outside the badge.");
+        d.BatteryPresent = 3; d.BatteryCaseSource = 3;
+        check(Read(90_000).Badge is null, "BLE cannot inherit the connected display exception.");
+        d.BatteryCaseSource = 0; d.ControlsReady = false;
+        check(Read(181_007).Badge is null, "A retired control channel cannot keep old readings current.");
+        d.ControlsReady = true; d.Connected = false;
+        var disconnected = Read(181_007);
+        check(disconnected.Badge is null && !new IslandPresence().Update(disconnected.Device),
+            "A disconnected pair with old readings cannot trigger a nearby island.");
+        d.Connected = true; d.Capabilities = 1;
+        check(Read(181_007).Badge is null, "Older boards without presence evidence stay age limited.");
+        Console.WriteLine("Island case grace, connected battery display and cached ages passed.");
     }
 }

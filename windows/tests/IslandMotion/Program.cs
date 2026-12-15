@@ -1,4 +1,5 @@
 using NTPods.WinUI.Popup;
+using NTPods.WinUI.Services;
 
 static void Check(bool condition, string message)
 {
@@ -6,8 +7,11 @@ static void Check(bool condition, string message)
 }
 
 var motion = new IslandMotion();
-Check(motion.PayloadOffset == 34, "The closed capsule must keep its payload below the 34-DIP clip.");
+Check(motion.PayloadOffset == -8, "The caption enters from above.");
 motion.Show(0, true);
+motion.Advance(64);
+Check(motion.WidthExpansion == 1 && motion.Expansion is > 0 and < 1,
+    "The island establishes the full header width as the battery panel unfolds.");
 motion.Advance(80);
 double interrupted = motion.Expansion;
 motion.Show(80, true);
@@ -21,7 +25,7 @@ motion.Advance(7000);
 motion.Advance(7100);
 double closing = motion.Expansion;
 Check(closing > 0 && closing < 1, "The capsule must retract before hiding.");
-Check(motion.Closing && motion.PayloadScale < 1 && motion.PayloadOffset > 0,
+Check(motion.Closing && motion.PayloadScale < 1 && motion.PayloadOffset < 0,
     "The outgoing payload must fold together during exit.");
 motion.Show(7100, true);
 Check(motion.Expansion == closing, "A new event must reverse dismissal from its current size.");
@@ -31,7 +35,7 @@ Check(motion.Expansion == 1, "Interrupted dismissal must reopen fully.");
 motion.Advance(11500);
 motion.Advance(11720);
 Check(!motion.Visible && motion.Expansion == 0, "Dismissal must finish and release the timer.");
-Check(motion.PayloadOffset == 34, "Completed dismissal must move the payload below the closed clip again.");
+Check(motion.PayloadOffset == -8 && motion.WidthExpansion == 0, "Dismissal resets both axes.");
 
 motion.Show(12000, false);
 Check(motion.Visible && motion.Expansion == 1 && !motion.Animating, "Reduced motion must show all content immediately.");
@@ -41,6 +45,16 @@ Check(!motion.Visible, "Reduced motion must dismiss without a spatial animation.
 motion.Show(17000, true);
 motion.Hide();
 Check(!motion.Visible && motion.Expansion == 0, "Explicit hide must clear the transition.");
+var interruptedOpen = new IslandMotion();
+interruptedOpen.Show(0, true);
+interruptedOpen.Advance(32);
+interruptedOpen.Dismiss(32, true);
+interruptedOpen.Advance(36);
+double halfway = interruptedOpen.WidthExpansion;
+interruptedOpen.Show(36, true);
+Check(halfway is > 0 and < 1 && interruptedOpen.WidthExpansion == halfway, "Early reversal preserves width.");
+interruptedOpen.SetAnimationsEnabled(37, false);
+Check(interruptedOpen.WidthExpansion == 1 && !interruptedOpen.Animating, "Reduced motion also settles width.");
 
 motion.Show(18000, true);
 motion.SetAnimationsEnabled(18080, false);
@@ -282,3 +296,39 @@ Check(pinned.Visible, "Completing the request must start a fresh reading interva
 pinned.Advance(14000);
 Check(!pinned.Visible, "Reduced motion must dismiss after the fresh interval.");
 Console.WriteLine("Connect action and hold checks passed.");
+
+foreach (double scale in new[] { 1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 3, 4, 137 / 96d })
+{
+    var island = WindowSizing.Popup(scale, 420, -2560, 2560);
+    Check(island.WidthDip == 420 && island.Width == Math.Ceiling(420 * scale),
+        "The island must fit the full logical width without cropping a fractional pixel.");
+    Check(Math.Abs(island.X + island.Width / 2d + 1280) <= 0.5 && island.Inset == Math.Round(16 * scale),
+        "The island must center within a monitor's work area at the scaled top inset.");
+    var card = WindowSizing.Popup(scale, 400, 40, 800);
+    Check(card.WidthDip <= 400 && card.Width >= card.WidthDip * scale - 1e-6 &&
+        card.X >= 40 + card.Inset && card.X + card.Width <= 840 - card.Inset,
+        "Pairing must shrink to leave room for both side margins on a narrow display.");
+}
+Check(WindowSizing.Fit(200, 80, 820, 880, 0, 0, 1366, 728) == (200, 0, 820, 728),
+    "A shorter screen must keep the entire initial window above the taskbar.");
+Check(WindowSizing.Fit(200, 80, 820, 880, 0, 0, 1920, 1040) == (200, 80, 820, 880),
+    "The physical launch size must stay unchanged when it already fits.");
+Check(WindowSizing.Fit(-70, -980, 856, 1119, -1920, -1040, 1920, 1040) == (-856, -1040, 856, 1040),
+    "A scaled minimum near the edge must fit the selected display on both axes.");
+Check(TrayMenuLayout.Fit(-2, 800, 520, 840, -1920, -160, 1920, 1000) == (-520, -40, 520, 840),
+    "The menu must stay on the pointer's display even at the last pixel before a monitor boundary.");
+
+var dpiMotion = new IslandMotion();
+dpiMotion.SetHeight(148, 0, false);
+dpiMotion.Show(0, true);
+dpiMotion.Advance(320);
+dpiMotion.SetHeight(224, 800, true);
+dpiMotion.SetHeight(448, 840, false);
+Check(dpiMotion.Height == 448 && !dpiMotion.Resizing && dpiMotion.DismissDelay(840) == 3480,
+    "Changing DPI mid-resize must replace the old pixel height without extending the hold.");
+dpiMotion.Pin(true, 880);
+dpiMotion.SetHeight(224, 5600, false);
+dpiMotion.Advance(6200);
+Check(dpiMotion.Visible && dpiMotion.Pinned && dpiMotion.Height == 224 && !dpiMotion.Animating,
+    "A pinned island must remain open and stop resizing after a display change.");
+Console.WriteLine("Window scaling and popup placement checks passed.");

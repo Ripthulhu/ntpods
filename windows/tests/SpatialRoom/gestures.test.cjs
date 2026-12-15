@@ -4,9 +4,9 @@ const {readFileSync} = require("node:fs"), {runInNewContext} = require("node:vm"
 const G = require("../../winui/NTPods.WinUI/Assets/SpatialRoom/geometry.js");
 const source = readFileSync(require.resolve("../../winui/NTPods.WinUI/Assets/SpatialRoom/room.js"), "utf8");
 
-function room(width, positions) {
+function room(width, positions, devicePixelRatio = 1) {
   const elements = {}, tags = [], messages = [];
-  let draw, lastFrame;
+  let draw, lastFrame, resize;
   function element() {
     return Object.assign(new EventTarget(), {
       dataset: {}, style: {setProperty() {}}, focus() {}, setPointerCapture() {}, remove() {},
@@ -30,8 +30,15 @@ function room(width, positions) {
   viewport.clientWidth = width;
   viewport.clientHeight = 340;
   runInNewContext(source, {
-    window, document, RoomGeometry: G, devicePixelRatio: 1, performance,
-    ResizeObserver: class { observe() {} },
+    window, document, RoomGeometry: G, devicePixelRatio, performance,
+    ResizeObserverEntry: class { get devicePixelContentBoxSize() {} },
+    ResizeObserver: class {
+      constructor(callback) { resize = callback; }
+      observe(element, options) {
+        assert.equal(element, viewport);
+        assert.equal(options.box, "device-pixel-content-box");
+      }
+    },
     requestAnimationFrame(callback) { draw = callback; return 1; },
     createStudio: () => ({frame(state, cam, boxes) { lastFrame = {state, cam, boxes}; }})
   });
@@ -45,7 +52,13 @@ function room(width, positions) {
   snapshot(0);
   const tag = bit => tags.find(tag => tag.dataset.bit === String(bit));
   return {
-    messages, speakers, snapshot, tag,
+    messages, speakers, snapshot, tag, canvas: elements.stage,
+    pixelResize(inlineSize, blockSize) {
+      draw = undefined;
+      resize([{devicePixelContentBoxSize: [{inlineSize, blockSize}]}]);
+      assert.ok(draw, "a monitor change redraws an idle room");
+      draw();
+    },
     point(bit) {
       return G.project(lastFrame.cam, lastFrame.boxes.find(b => b.bit === bit).origin);
     },
@@ -62,6 +75,22 @@ function room(width, positions) {
     }
   };
 }
+
+test("the 3D room renders at native scale while speaker hits stay in CSS pixels", () => {
+  const scene = room(321, [[0,-30], [1,30]], 2.5);
+  const size = () => [scene.canvas.width, scene.canvas.height];
+  assert.deepEqual(size(), [803, 850]);
+  const p = scene.point(1);
+  // Fractional scaling may snap differently from rounding the logical width.
+  scene.pixelResize(401, 425);
+  assert.deepEqual(size(), [401, 425]);
+  scene.pixelResize(802, 850);
+  assert.deepEqual(size(), [802, 850]);
+  assert.deepEqual(scene.point(1), p);
+  scene.pointer("pointerdown", p);
+  scene.pointer("pointerup", p);
+  assert.deepEqual(scene.messages, [{type: "select", bit: 1, toggle: false, edit: true}]);
+});
 
 test("plain and Ctrl-clicks distinguish overlapping 500% room channels by their visible labels", () => {
   const positions = [[0,-90], [2,0], [1,90], [9,-90], [10,90], [4,-120], [5,120]];

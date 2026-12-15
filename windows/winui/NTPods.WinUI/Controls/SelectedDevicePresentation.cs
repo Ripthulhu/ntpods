@@ -21,6 +21,8 @@ internal static class SelectedDevicePresentation
             TimestampMs = selected && dongle.BatteryAgeMs[component] is uint age && age <= nowMs ? nowMs - age : null,
             Live = available && DongleHealthPresentation.BatteryIsCurrent(dongle, component),
             Present = (dongle.Capabilities & 64) != 0 ? (dongle.BatteryPresent & (1 << component)) != 0 : null,
+            ConnectedBud = component < 2 && available && dongle.Connected && dongle.ControlsReady &&
+                (dongle.BatteryCaseSource & (1 << component)) == 0,
         };
         var freshness = new BatteryFreshness { Left = Observation(0), Right = Observation(1), Case = Observation(2) };
         return new Snapshot {
@@ -33,7 +35,9 @@ internal static class SelectedDevicePresentation
             AudioOutputReady = available && dongle.Connected,
             PlaybackState = dongle.Pending ? "starting" : available && dongle.Connected ? "ready" : "disconnected",
             Battery = selected ? dongle.Battery : new(),
-            BatterySource = "aap",
+            BatterySource = !dongle.Connected && dongle.BatteryCaseSource != 0 &&
+                (dongle.BatteryPresent & ~dongle.BatteryCaseSource) == 0 ? "ble_case" : "aap",
+            MicCaptureActive = available && dongle.MicrophoneActive,
             BatteryLive = freshness.Left.Live || freshness.Right.Live || freshness.Case.Live,
             BatteryFreshness = freshness,
         };

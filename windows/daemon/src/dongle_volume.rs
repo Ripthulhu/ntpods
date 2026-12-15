@@ -56,14 +56,26 @@ impl Edit {
 
     fn current(&self, ctx: &Ctx) -> bool {
         let state = ctx.state.lock().unwrap();
-        !ctx.shutting_down.load(Ordering::Acquire)
-            && ctx.dongle.inventory_ready()
-            && Target::current(&state.dongle).as_ref() == Some(&self.target)
-            && ctx.dongle_volume.pending.lock().unwrap().is_none()
+        if ctx.shutting_down.load(Ordering::Acquire)
+            || !ctx.dongle.inventory_ready()
+            || Target::current(&state.dongle).as_ref() != Some(&self.target)
+        {
+            return false;
+        }
+        let mut pending = ctx.dongle_volume.pending.lock().unwrap();
+        if let Some(newer) = pending.as_mut() {
+            // A mute queued after dequeue still needs the user's unwritten slider level.
+            if newer.target == self.target {
+                newer.percent = newer.percent.or(self.percent);
+                newer.muted = newer.muted.or(self.muted);
+            }
+            return false;
+        }
+        true
     }
 
     fn apply<E>(
-        &self,
+        mut self,
         ctx: &Ctx,
         set_level: impl Fn(u8) -> Result<(), E>,
         get_mute: impl FnOnce() -> Result<bool, E>,
@@ -75,7 +87,7 @@ impl Edit {
             return Ok(());
         }
         if self.muted != Some(true) {
-            if let Some(percent) = self.percent {
+            if let Some(percent) = self.percent.take() {
                 set_level(percent)?;
             }
         }
@@ -90,6 +102,7 @@ impl Edit {
             if observed != muted {
                 set_mute(muted)?;
             }
+            self.muted = None;
             if muted && self.current(ctx) {
                 if let Some(percent) = self.percent {
                     set_level(percent)?;
@@ -327,13 +340,44 @@ mod tests {
     }
 
     #[test]
+    fn a_mute_after_dequeue_keeps_only_the_unwritten_level_for_this_endpoint() {
+        let ctx = connected_ctx();
+        let target = Target::current(&ctx.state.lock().unwrap().dongle).unwrap();
+        let queue_mute = || Edit::queue(
+            &mut ctx.dongle_volume.pending.lock().unwrap(),
+            target.clone(),
+            None,
+            Some(true),
+        );
+        for already_written in [false, true] {
+            let edit = Edit { target: target.clone(), percent: Some(5), muted: Some(false) };
+            if !already_written {
+                queue_mute();
+            }
+            edit.apply(
+                &ctx,
+                |_| {
+                    assert!(already_written);
+                    queue_mute();
+                    Ok::<_, ()>(())
+                },
+                || panic!("Superseded mute read"),
+                |_| panic!("Superseded unmute"),
+            ).unwrap();
+            let next = ctx.dongle_volume.pending.lock().unwrap().take().unwrap();
+            assert_eq!(next.muted, Some(true));
+            assert_eq!(next.percent, (!already_written).then_some(5));
+        }
+    }
+
+    #[test]
     fn blocked_level_or_mute_read_cannot_unmute_a_newer_edit_or_replacement_pair() {
         for during_level in [true, false] {
             for replace in [true, false] {
                 let ctx = connected_ctx();
                 let target = Target::current(&ctx.state.lock().unwrap().dongle).unwrap();
                 let edit = Edit {
-                    target,
+                    target: target.clone(),
                     percent: Some(90),
                     muted: Some(false),
                 };
@@ -343,7 +387,7 @@ mod tests {
                     } else {
                         Edit::queue(
                             &mut ctx.dongle_volume.pending.lock().unwrap(),
-                            edit.target.clone(),
+                            target.clone(),
                             None,
                             Some(true),
                         );
@@ -383,7 +427,7 @@ mod tests {
         let ctx = connected_ctx();
         let target = Target::current(&ctx.state.lock().unwrap().dongle).unwrap();
         let edit = Edit {
-            target,
+            target: target.clone(),
             percent: Some(90),
             muted: Some(true),
         };
@@ -395,7 +439,7 @@ mod tests {
                 assert!(on);
                 Edit::queue(
                     &mut ctx.dongle_volume.pending.lock().unwrap(),
-                    edit.target.clone(),
+                    target.clone(),
                     Some(20),
                     None,
                 );

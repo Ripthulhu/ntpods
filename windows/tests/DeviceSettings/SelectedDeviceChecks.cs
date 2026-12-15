@@ -38,12 +38,19 @@ internal static class SelectedDeviceChecks
         dongle.Health.DeviceControls[0x0D] = 2;
         var tray = new TrayPresentation(native, now);
         check(tray.Tooltip().StartsWith("Status_Connected · Battery_Charging\n") && tray.Controls.Anc == 2 && tray.Tooltip().Length <= 127 &&
-            !tray.Tooltip().Contains("Native pair") && tray.Badge == 100 && tray.Device.DeviceId == selected.DeviceId,
+            !tray.Tooltip().Contains("Native pair") && tray.Badge == 98 && tray.Device.DeviceId == selected.DeviceId,
             "The tooltip, badge and battery popup use the selected dongle, even when native Bluetooth is disconnected.");
         check(tray.Device.PreferenceDeviceId == "AABBCCDDEEFF" && tray.Device.PreferenceDeviceId != tray.Device.DeviceId,
             "The popup and cache honor the pair's settings without sharing artwork between boards.");
         check(tray.AncCommand(3) is DongleHealthCmd { Session: 8, Generation: 3, Command: SetAncCmd { Mode: 3 } },
             "Tray noise controls target the current dongle session.");
+        dongle.OutputVolume = new() { Percent = 40, Muted = false };
+        var drag = new Snapshot { VolumeOnly = true };
+        drag.Dongle.OutputVolume = new() { Percent = 50, Muted = false };
+        check(!tray.NeedsRefresh(drag) && tray.NeedsRefresh(native),
+            "A slider-only report can skip island and tray updates. Normal snapshots still refresh.");
+        drag.Dongle.OutputVolume = new() { Percent = 50, Muted = true };
+        check(tray.NeedsRefresh(drag), "A mute-only change refreshes the tray action.");
         dongle.ControlsReady = false;
         var waiting = new TrayPresentation(native, now);
         check(waiting.Tooltip().StartsWith("Status_Connected · Battery_Charging\n") && waiting.NoiseMode is null &&

@@ -104,6 +104,10 @@ jobs:
           {
             echo "# NTPods for the AirPods Dongle"
             echo
+            echo 'The Dynamic Island now keeps live earbud readings bright when the case is unavailable. It shows the age of cached readings, follows listening mode changes and distinguishes a phone handoff from a paused player. AirPods Dongle 0.2.0 also lets it recognize two quick case openings.'
+            echo
+            echo 'Battery gauges, product artwork, tray badges and the 3D listening room scale more cleanly on high-resolution displays. The tray menu stays on the correct monitor. Muting during a volume change keeps the new level, and the room waits for an unambiguous resume before recentering.'
+            echo
             echo 'Extract `NTPods-Dongle-Windows-x64.zip` and open `ntpods-winui.exe` on Windows 11 x64. Windows supplies the USB drivers.'
             echo
             echo "[Connect your dongle]($guide#connection-lifecycle) · [Set up spatial audio]($guide#spatial-audio) · [Check AirPods firmware]($guide#airpods-firmware)"

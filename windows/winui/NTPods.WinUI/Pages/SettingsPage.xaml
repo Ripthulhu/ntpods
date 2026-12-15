@@ -47,16 +47,39 @@
                         </Grid>
                     </Border>
                 </StackPanel>
-                <Border Style="{StaticResource Card}">
-                    <Grid ColumnSpacing="24" MinHeight="32" ToolTipService.ToolTip="{Binding [SettingsNearbyBattery_Help], Source={StaticResource Loc}}">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="Auto" />
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Text="{Binding [SettingsNearbyBattery_Title], Source={StaticResource Loc}}" FontSize="14" VerticalAlignment="Center" TextWrapping="Wrap" />
-                        <ToggleSwitch x:Name="NearbyBatterySetting" Grid.Column="1" Style="{StaticResource SettingToggle}" IsEnabled="False" AutomationProperties.Name="{Binding [SettingsNearbyBattery_Title], Source={StaticResource Loc}}" AutomationProperties.HelpText="{Binding [SettingsNearbyBattery_Help], Source={StaticResource Loc}}" Toggled="NearbyBatterySetting_Toggled" />
-                    </Grid>
-                </Border>
+                <StackPanel>
+                    <TextBlock Text="{Binding [Island_Title], Source={StaticResource Loc}}" Style="{StaticResource SectionTitle}" />
+                    <Border Style="{StaticResource Card}" Padding="0">
+                        <StackPanel>
+                            <Grid Padding="16,10" ColumnSpacing="16" MinHeight="58">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="{Binding [Island_Connections], Source={StaticResource Loc}}" FontSize="14" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                <ToggleSwitch x:Name="IslandConnections" Grid.Column="1" Style="{StaticResource SettingToggle}" AutomationProperties.Name="{Binding [Island_Connections], Source={StaticResource Loc}}" Toggled="Island_Toggled" />
+                            </Grid>
+                            <Border Style="{StaticResource InsetDivider}" />
+                            <Grid Padding="16,10" ColumnSpacing="16" MinHeight="58">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="{Binding [Island_Handoffs], Source={StaticResource Loc}}" FontSize="14" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                <ToggleSwitch x:Name="IslandHandoffs" Grid.Column="1" Style="{StaticResource SettingToggle}" AutomationProperties.Name="{Binding [Island_Handoffs], Source={StaticResource Loc}}" Toggled="Island_Toggled" />
+                            </Grid>
+                            <Border Style="{StaticResource InsetDivider}" />
+                            <Grid Padding="16,10" ColumnSpacing="16" MinHeight="58">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="{Binding [Island_Modes], Source={StaticResource Loc}}" FontSize="14" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                <ToggleSwitch x:Name="IslandModes" Grid.Column="1" Style="{StaticResource SettingToggle}" AutomationProperties.Name="{Binding [Island_Modes], Source={StaticResource Loc}}" Toggled="Island_Toggled" />
+                            </Grid>
+                        </StackPanel>
+                    </Border>
+                </StackPanel>
                 <Expander Style="{StaticResource GroupExpander}" IsExpanded="False">
                     <Expander.Header>
                         <TextBlock Text="{Binding [SettingsExperimental_Text], Source={StaticResource Loc}}" FontSize="14" />
@@ -94,8 +117,8 @@
                                 <TextBlock Text="{Binding [DeviceInfoFirmware_Text], Source={StaticResource Loc}}" FontSize="14" />
                                 <TextBlock x:Name="FirmwareText" Grid.Column="1" Text="—" FontSize="14" TextWrapping="Wrap" TextAlignment="Right" Foreground="{ThemeResource AppleSecondaryBrush}" />
                             </Grid>
-                            <Border Style="{StaticResource InsetDivider}" />
-                            <Grid Margin="20,12" ColumnSpacing="12">
+                            <Border x:Name="SerialDivider" Visibility="Collapsed" Style="{StaticResource InsetDivider}" />
+                            <Grid x:Name="SerialRow" Visibility="Collapsed" Margin="20,12" ColumnSpacing="12">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="*" />

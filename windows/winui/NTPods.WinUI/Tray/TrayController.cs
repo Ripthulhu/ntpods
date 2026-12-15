@@ -1,6 +1,4 @@
 using System.Drawing;
-using System.Drawing.Drawing2D;
-using System.Drawing.Text;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows.Input;
@@ -8,7 +6,8 @@ using H.NotifyIcon;
 using NTPods.WinUI.Ipc;
 using NTPods.WinUI.Popup;
 using NTPods.WinUI.Services;
-using Microsoft.UI.Xaml.Media.Imaging;
+using Microsoft.UI.Dispatching;
+using Microsoft.Win32;
 
 namespace NTPods.WinUI.Tray;
 
@@ -24,16 +23,31 @@ public sealed class TrayController : IDisposable
     private TrayPresentation _lastSnapshot = new(new Snapshot(), 0);
     private TrayMenuWindow? _menuWindow;
 
-    // Keep the base icon; release each generated badge's HICON when replacing it.
-    private readonly Icon? _baseIcon;
-    private Icon? _generatedIcon;
-    private IntPtr _generatedHandle;
-    private bool _badgeInitialized;
-    private byte? _badgeLevel;
-    private bool _badgeLight;
+    private readonly DispatcherQueue _dispatcher = DispatcherQueue.GetForCurrentThread();
+    private Icon? _activeIcon;
+    private (byte? Level, bool Light, int Pixels)? _rendered;
+    private int _pixels = TaskbarIconPixels();
 
-    [DllImport("user32.dll", SetLastError = true)]
-    private static extern bool DestroyIcon(IntPtr hIcon);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern nint FindWindow(string className, string? windowName);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(nint hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForSystem();
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetricsForDpi(int index, uint dpi);
+
+    private static int TaskbarIconPixels()
+    {
+        // The app window can be on a different monitor from the notification area.
+        const int SM_CXSMICON = 49;
+        uint dpi = GetDpiForWindow(FindWindow("Shell_TrayWnd", null));
+        int size = GetSystemMetricsForDpi(SM_CXSMICON, dpi == 0 ? GetDpiForSystem() : dpi);
+        return Math.Clamp(size, 16, 256);
+    }
 
     public TrayController(Action onOpen, Action onQuit, DaemonClient client, Action? onBatteries = null)
     {
@@ -48,21 +62,29 @@ public sealed class TrayController : IDisposable
             // Right-click opens our custom themed menu window instead of a flyout.
             ContextFlyout = null,
             RightClickCommand = new RelayCommand(ShowMenu),
-            IconSource = new BitmapImage(new Uri("ms-appx:///Assets/tray.ico")),
             // Leave single-click unbound so it does not consume double-click.
             DoubleClickCommand = new RelayCommand(onOpen),
         };
 
-        try
-        {
-            var path = Path.Combine(AppContext.BaseDirectory, "Assets", "tray.ico");
-            _baseIcon = File.Exists(path) ? new Icon(path) : (Icon)SystemIcons.Application.Clone();
-        }
-        catch { _baseIcon = (Icon)SystemIcons.Application.Clone(); }
+        UpdateIconBadge(null);
     }
 
     // The tray icon is outside the visual tree, so it must be created explicitly.
-    public void Show() => _icon.ForceCreate();
+    public void Show()
+    {
+        _icon.ForceCreate();
+        _icon.TrayIcon.MessageWindow.DpiChanged += OnDisplayChanged;
+        _icon.TrayIcon.MessageWindow.TaskbarCreated += OnDisplayChanged;
+        SystemEvents.DisplaySettingsChanged += OnDisplayChanged;
+    }
+
+    private void OnDisplayChanged(object? sender, EventArgs args) =>
+        _dispatcher.TryEnqueue(() =>
+        {
+            if (_icon.IsDisposed) return;
+            _pixels = TaskbarIconPixels();
+            UpdateIconBadge(_lastSnapshot.Badge);
+        });
 
     /// Open the custom tray menu at the cursor, from the latest snapshot.
     private void ShowMenu()
@@ -90,83 +112,28 @@ public sealed class TrayController : IDisposable
     private void UpdateIconBadge(byte? level)
     {
         bool light = level is not null && LightTaskbar();
-        if (_badgeInitialized && _badgeLevel == level && _badgeLight == light) return;
-        if (level is not byte v)
-        {
-            if (_baseIcon is not null && SetIcon(_baseIcon, IntPtr.Zero)) RememberBadge(null, light);
-            return;
-        }
-
+        if (_rendered == (level, light, _pixels)) return;
+        Icon next;
         try
         {
-            var (icon, handle) = RenderNumberIcon(v.ToString(), light);
-            if (SetIcon(icon, handle)) RememberBadge(level, light);
+            next = level is byte value
+                ? TrayIconRenderer.Badge(value, light, _pixels)
+                : TrayIconRenderer.Logo(Path.Combine(AppContext.BaseDirectory, "Assets", "app.ico"), _pixels);
         }
         catch
         {
-            _badgeInitialized = false;
-            if (_baseIcon is not null) SetIcon(_baseIcon, IntPtr.Zero);
+            next = (Icon)SystemIcons.Application.Clone();
         }
-    }
 
-    private void RememberBadge(byte? level, bool light)
-    {
-        _badgeInitialized = true;
-        _badgeLevel = level;
-        _badgeLight = light;
-    }
-
-    /// Assign a new tray icon and release the previously generated one (never the
-    /// persistent base icon, which is passed with a zero handle).
-    private bool SetIcon(Icon icon, IntPtr generatedHandle)
-    {
-        try { _icon.Icon = icon; }
+        try { _icon.Icon = next; }
         catch
         {
-            if (generatedHandle != IntPtr.Zero) { icon.Dispose(); DestroyIcon(generatedHandle); }
-            return false;
+            next.Dispose();
+            return;
         }
-
-        _generatedIcon?.Dispose();
-        if (_generatedHandle != IntPtr.Zero) DestroyIcon(_generatedHandle);
-
-        _generatedIcon = generatedHandle == IntPtr.Zero ? null : icon;
-        _generatedHandle = generatedHandle;
-        return true;
-    }
-
-    /// Render at 64px for tray downscaling; the caller owns the Icon and its HICON.
-    private static (Icon icon, IntPtr handle) RenderNumberIcon(string text, bool lightTaskbar)
-    {
-        const int size = 64;
-        using var bmp = new Bitmap(size, size);
-        using (var g = Graphics.FromImage(bmp))
-        {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-            g.Clear(Color.Transparent);
-
-            using var brush = new SolidBrush(lightTaskbar ? Color.FromArgb(255, 32, 32, 32) : Color.White);
-            using var fmt = new StringFormat
-            {
-                Alignment = StringAlignment.Center,
-                LineAlignment = StringAlignment.Center,
-            };
-
-            float emSize = 64f;
-            while (emSize > 12f)
-            {
-                using var probe = new Font("Segoe UI", emSize, FontStyle.Bold, GraphicsUnit.Pixel);
-                var m = g.MeasureString(text, probe);
-                if (m.Width <= size * 1.0f && m.Height <= size) break;
-                emSize -= 2f;
-            }
-            using var font = new Font("Segoe UI", emSize, FontStyle.Bold, GraphicsUnit.Pixel);
-            g.DrawString(text, font, brush, new RectangleF(0, 0, size, size), fmt);
-        }
-
-        var handle = bmp.GetHicon();
-        return (Icon.FromHandle(handle), handle);
+        _activeIcon?.Dispose();
+        _activeIcon = next;
+        _rendered = (level, light, _pixels);
     }
 
     /// Use white badge text if the taskbar theme cannot be read.
@@ -186,10 +153,11 @@ public sealed class TrayController : IDisposable
 
     public void Dispose()
     {
+        _icon.TrayIcon.MessageWindow.DpiChanged -= OnDisplayChanged;
+        _icon.TrayIcon.MessageWindow.TaskbarCreated -= OnDisplayChanged;
+        SystemEvents.DisplaySettingsChanged -= OnDisplayChanged;
         _icon.Dispose();
-        _generatedIcon?.Dispose();
-        if (_generatedHandle != IntPtr.Zero) DestroyIcon(_generatedHandle);
-        _baseIcon?.Dispose();
+        _activeIcon?.Dispose();
     }
 
     private sealed class RelayCommand(Action execute) : ICommand

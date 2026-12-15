@@ -59,6 +59,11 @@ CAPABILITIES = {
     'active_audio_runtime_update': 256,
     'explicit_routing_handover': 512,
     'airpods_update_transport': 1024,
+    'case_lid_events': 2048,
+    'case_lid_open': 4096,
+    'case_lid_closed': 8192,
+    'conversation_duck': 16384,
+    'case_lid_open_toggle': 32768,
 }
 COMPONENTS = {'left': 1, 'right': 2, 'case': 4}
 LISTENING_MODES = {'unknown': 0, 'off': 1, 'anc': 2, 'transparency': 3, 'adaptive': 4}

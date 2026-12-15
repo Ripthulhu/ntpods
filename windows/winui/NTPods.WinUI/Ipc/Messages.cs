@@ -26,6 +26,8 @@ public sealed class BatteryObservation
     [JsonRequired, JsonPropertyName("live")] public bool Live { get; set; }
     // Explicit absence must survive retaining a cached percentage; age alone does not imply absence.
     [JsonPropertyName("present")] public bool? Present { get; set; }
+    // Only the projection of the selected dongle can establish a connected bud reading.
+    [JsonIgnore] public bool ConnectedBud { get; init; }
 }
 
 public sealed class BatteryFreshness
@@ -330,6 +332,8 @@ public sealed class DongleHealthState
     [JsonPropertyName("firmware_auto_pause")] public bool FirmwareAutoPause { get; set; }
     [JsonPropertyName("reconnect_automatically")] public bool? ReconnectAutomatically { get; set; }
     [JsonPropertyName("reconnect_policy_error")] public bool ReconnectPolicyError { get; set; }
+    [JsonPropertyName("audio_owned"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? AudioOwned { get; set; }
     [JsonPropertyName("audio")] public DongleAudioState? Audio { get; set; }
     [JsonPropertyName("performance")] public DonglePerformanceState? Performance { get; set; }
     [JsonPropertyName("motion_status")] public DongleMotionStatus? MotionStatus { get; set; }
@@ -406,6 +410,13 @@ public sealed class DongleState
     [JsonPropertyName("battery_case_source")] public byte BatteryCaseSource { get; set; }
     [JsonPropertyName("codec")] public byte Codec { get; set; }
     [JsonPropertyName("capabilities")] public ushort Capabilities { get; set; }
+    [JsonIgnore] public bool HasLidEvents => Present && Selected && !Ambiguous && Session != 0 &&
+        Generation != 0 && PairedDeviceId is { Length: 12 } && (Capabilities & 0x0800) != 0;
+    [JsonIgnore] public bool? LidPulse => !HasLidEvents ? null : (Capabilities & 0x3000) switch {
+        0x1000 => true, 0x2000 => false, _ => null
+    };
+    [JsonIgnore] public bool LidOpenToggle => (Capabilities & 0x8000) != 0;
+    [JsonIgnore] public bool ConversationDucking => (Capabilities & 0x4000) != 0;
     [JsonPropertyName("pending")] public bool Pending { get; set; }
     [JsonPropertyName("error")] public string? Error { get; set; }
     [JsonPropertyName("health")] public DongleHealthState Health { get; set; } = new();
@@ -462,6 +473,7 @@ public sealed class Snapshot
     [JsonPropertyName("playback_preferred_mode")] public string? PlaybackPreferredMode { get; set; }
     [JsonPropertyName("playback_state")] public string PlaybackState { get; set; } = "windows";
     [JsonPropertyName("audio_output_ready")] public bool AudioOutputReady { get; set; }
+    [JsonIgnore] public bool NearbyCaseOpen { get; set; }
     [JsonPropertyName("playback_error")] public string? PlaybackError { get; set; }
     [JsonPropertyName("playback_available")] public bool PlaybackAvailable { get; set; }
     [JsonPropertyName("playback_native_driver")] public bool PlaybackNativeDriver { get; set; }

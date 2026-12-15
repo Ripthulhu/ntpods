@@ -24,7 +24,6 @@ public sealed class TrayMenuWindow : Window
     private bool _closed;
     private bool _positioned;
     private PointInt32 _anchor;
-    private DisplayArea? _display;
 
     public TrayMenuWindow(DaemonClient client, Action onOpen, Action onQuit, Action? onBatteries = null)
     {
@@ -50,7 +49,7 @@ public sealed class TrayMenuWindow : Window
         try { ConfigurePresenter(); } catch { }
         try { SystemBackdrop = new DesktopAcrylicBackdrop(); } catch { }
 
-        _view.Loaded += OnViewLoaded;
+        WindowDisplay.Observe(this, _view, PositionMenu);
         Activated += OnActivated;
         Closed += (_, _) => _closed = true;
     }
@@ -74,26 +73,20 @@ public sealed class TrayMenuWindow : Window
             try { RoundCorners(); } catch { }
             if (!GetCursorPos(out var cursor)) { SafeClose(); return; }
             _anchor = new PointInt32(cursor.X, cursor.Y);
-            _display = DisplayArea.GetFromPoint(_anchor, DisplayAreaFallback.Nearest);
-            // Destination DPI must be selected before measuring the menu.
-            AppWindow.Move(_anchor);
-            // Finish placement after Loaded supplies the content's rasterization scale.
+            PositionMenu();
+            if (_closed) return;
             AppWindow.Show(true);
         }
         catch { SafeClose(); }
     }
-
-    private void OnViewLoaded(object sender, RoutedEventArgs e) => PositionMenu();
 
     private void PositionMenu()
     {
         if (_closed) return;
         try
         {
-            double scale = GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(this)) / 96.0;
-            if (scale <= 0) scale = 1.0;
-
-            var work = (_display ?? DisplayArea.Primary).WorkArea;
+            var display = DisplayArea.GetFromPoint(_anchor, DisplayAreaFallback.Nearest);
+            var (work, scale) = PopupWindowNative.Target(this, display);
             _view.Width = Math.Min(MenuWidthDip, work.Width / scale);
             _view.MaxHeight = work.Height / scale;
             _view.Measure(new Windows.Foundation.Size(_view.Width, _view.MaxHeight));
@@ -103,13 +96,10 @@ public sealed class TrayMenuWindow : Window
             var bounds = TrayMenuLayout.Fit(_anchor.X, _anchor.Y,
                 (int)Math.Ceiling(widthDip * scale), (int)Math.Ceiling(heightDip * scale),
                 work.X, work.Y, work.Width, work.Height);
-            if (AppWindow.Size.Width != bounds.Width || AppWindow.Size.Height != bounds.Height)
-                AppWindow.Resize(new SizeInt32(bounds.Width, bounds.Height));
-            if (AppWindow.Position.X != bounds.X || AppWindow.Position.Y != bounds.Y)
-                AppWindow.Move(new PointInt32(bounds.X, bounds.Y));
+            WindowDisplay.Place(AppWindow, bounds.X, bounds.Y, bounds.Width, bounds.Height);
             // Taking focus lets the first click outside dismiss the menu.
-            if (!_positioned)
-                try { SetForegroundWindow(WinRT.Interop.WindowNative.GetWindowHandle(this)); } catch { }
+            if (_positioned || !_view.IsLoaded) return;
+            try { SetForegroundWindow(WinRT.Interop.WindowNative.GetWindowHandle(this)); } catch { }
             _positioned = true;
         }
         catch { SafeClose(); }
@@ -168,9 +158,6 @@ public sealed class TrayMenuWindow : Window
 
     [DllImport("user32.dll")]
     private static extern bool GetCursorPos(out POINT lpPoint);
-
-    [DllImport("user32.dll")]
-    private static extern uint GetDpiForWindow(nint hwnd);
 
     [DllImport("user32.dll")]
     private static extern bool SetForegroundWindow(nint hWnd);

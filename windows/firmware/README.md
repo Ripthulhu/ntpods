@@ -39,7 +39,7 @@ USB data and ticket contents stay out of progress messages.
 
 The Python modules and corresponding transport fixtures derive from the
 [AirPods Dongle tools](https://github.com/Ripthulhu/airpods-dongle/tree/main/tools)
-at protocol version 0.1.79 and the LibrePods updater. This branch carries a
+at protocol version 0.2.0 and the LibrePods updater. This branch carries a
 Windows subset, including app progress, interrupted Apply handling and case
 signing retries. Preserve those changes when refreshing the source. Compare
 the generated `dongle_protocol.py` with the matching dongle checkout when

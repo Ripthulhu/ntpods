@@ -1,3 +1,4 @@
+using NTPods.WinUI.Controls;
 using NTPods.WinUI.Ipc;
 using NTPods.WinUI.Popup;
 using NTPods.WinUI.Services;
@@ -82,6 +83,7 @@ internal static class IslandTakeoverChecks
             "A different pair and daemon session cannot inherit the previous request.");
         CheckAutomaticReturn(check, first, second);
         CheckCloseOwnership(check, first);
+        CheckDongleConnect(check, first);
         Console.WriteLine("Island takeover checks passed.");
     }
 
@@ -155,6 +157,35 @@ internal static class IslandTakeoverChecks
         snapshot.AudioOutputReady = false;
         check(!policy.InGrace(64_003) && policy.State(snapshot, 64_003) == IslandConnectState.Ready,
             "A stale ready snapshot cannot grant another grace period after its original deadline.");
+    }
+
+    private static void CheckDongleConnect(Action<bool, string> check, string id)
+    {
+        var policy = new IslandTakeover();
+        var source = new Snapshot();
+        var d = source.Dongle;
+        d.Present = d.Selected = d.Pending = true;
+        d.PairedDeviceId = id;
+        d.Session = d.Generation = 1;
+        d.Capabilities = 0x1801;
+        var s = SelectedDevicePresentation.Project(source, 0);
+        policy.ObserveSnapshot(s, 0);
+        policy.Shown(s);
+        check(policy.InGrace(0) && policy.State(s, 0) == IslandConnectState.Hidden &&
+            !policy.BeginConnect(s, 1), "Pending Windows playback pins the notice without offering Connect.");
+        check(!policy.BeginConnect(s, 18_001), "A busy dongle cannot connect after startup grace expires.");
+        d.Pending = false;
+        d.Battery.Left = 50;
+        d.BatteryAgeMs[0] = 100;
+        s = SelectedDevicePresentation.Project(source, 18_002);
+        policy.ObserveSnapshot(s, 18_002);
+        check(policy.State(s, 18_002) == IslandConnectState.Ready, "Connect becomes available when the command clears.");
+        d.Health.DeviceSettingsPending = true;
+        check(!policy.BeginConnect(s, 18_003), "A settings command arriving before a click blocks Connect.");
+        d.Health.DeviceSettingsPending = false;
+        check(policy.BeginConnect(s, 18_004), "Connect begins after the settings workflow finishes.");
+        d.Pending = true;
+        check(policy.State(s, 18_005) == IslandConnectState.Connecting, "An in-flight Connect retains its progress.");
     }
 
     private static Snapshot Nearby(string id) => new()

@@ -189,6 +189,9 @@ struct Hardware {
     connected: bool,
     generation: u32,
     capabilities: u16,
+    stream: bool,
+    ownership_flags: u8,
+    ownership_session: u8,
     usb_playback: bool,
     input: u8,
     game_requested: bool,
@@ -251,6 +254,9 @@ impl Hardware {
             connected: true,
             generation: 1,
             capabilities: 56,
+            stream: false,
+            ownership_flags: 0x63,
+            ownership_session: 1,
             usb_playback: true,
             input: 1,
             game_requested: false,
@@ -358,6 +364,13 @@ impl Hardware {
         let feature = self.request[0];
         self.features.push(feature);
         match feature {
+            20 => {
+                let mut reply = vec![0; 32];
+                reply[..5].copy_from_slice(&[1, 32, self.ownership_flags, 0, 1]);
+                reply[8] = self.ownership_session;
+                reply[12..18].copy_from_slice(&self.basic_peer);
+                reply
+            }
             24 => match self.firmware_patch {
                 Some(patch) => vec![1, 0, 1, patch, 0, 0],
                 None => {
@@ -506,6 +519,7 @@ mod dongle_hid {
                     connected: h.connected,
                     controls_ready: h.connected,
                     selected: true,
+                    streaming: h.stream,
                     usb_playback: h.usb_playback,
                     generation: h.generation,
                     capabilities: h.capabilities,
@@ -696,6 +710,101 @@ impl Fixture {
             .count()
     }
 }
+#[test]
+fn ownership_is_observed_on_stream_edges_without_claiming_audio_or_issuing_periodic_reads() {
+    let fixture = Fixture::start_config(true, |h| {
+        h.capabilities |= 512;
+        h.stream = true;
+    });
+    let owner = || fixture.ctx.state.lock().unwrap().dongle.health.audio_owned;
+    let queries = || fixture.hardware.lock().unwrap().features.iter().filter(|id| **id == 20).count();
+    until(|| owner() == Some(true));
+    assert_eq!(queries(), 1);
+    // Pausing the player while retaining ownership is not a handoff.
+    fixture.hardware.lock().unwrap().stream = false;
+    until(|| queries() == 2 && owner() == Some(true));
+    until(|| queries() == 3 && owner() == Some(true));
+    fixture.hardware.lock().unwrap().stream = true;
+    until(|| queries() == 4 && owner() == Some(true));
+    {
+        let mut h = fixture.hardware.lock().unwrap();
+        h.stream = false;
+        h.ownership_flags = 0x61;
+    }
+    until(|| queries() == 5 && owner() == Some(false));
+    {
+        let mut h = fixture.hardware.lock().unwrap();
+        h.stream = true;
+        h.ownership_flags = 0x67; // A pending claim is not an acknowledgement.
+    }
+    until(|| queries() == 6 && owner().is_none());
+    fixture.hardware.lock().unwrap().ownership_flags = 0x63;
+    until(|| queries() == 7 && owner() == Some(true));
+    let reads = fixture.audio_queries();
+    until_within(Duration::from_secs(4), || fixture.audio_queries() > reads);
+    assert_eq!(queries(), 7);
+    {
+        let mut h = fixture.hardware.lock().unwrap();
+        h.ownership_session = 2;
+        h.stream = false;
+    }
+    until(|| queries() == 8 && owner().is_none());
+    assert!(!fixture.hardware.lock().unwrap().features.contains(&21));
+}
+
+#[test]
+fn usb_pause_cannot_revive_a_phone_profile_cached_before_pc_playback() {
+    let f = Fixture::start_config(true, |h| {
+        h.capabilities |= 512;
+        h.stream = true;
+        h.usb_playback = false;
+        h.input = 2;
+    });
+    let state = || f.ctx.state.lock().unwrap().dongle.clone();
+    until(|| state().health.audio.as_ref().is_some_and(|a| a.input == 2));
+    {
+        let mut h = f.hardware.lock().unwrap();
+        h.usb_playback = true;
+        h.input = 1;
+    }
+    until(|| state().usb_playback && state().health.audio_owned == Some(true));
+    {
+        let mut h = f.hardware.lock().unwrap();
+        h.usb_playback = false;
+        h.input = 0;
+    }
+    until(|| !state().usb_playback && state().health.audio_owned == Some(true));
+    assert!(state().health.audio.as_ref().is_none_or(|a| a.input != 2));
+}
+
+#[test]
+fn ownership_rechecks_live_input_changes_and_a_late_handoff_after_suspend() {
+    let fixture = Fixture::start_config(true, |h| {
+        h.capabilities |= 512;
+        h.usb_playback = false;
+    });
+    let owner = || fixture.ctx.state.lock().unwrap().dongle.health.audio_owned;
+    let queries = || fixture.hardware.lock().unwrap().features.iter().filter(|id| **id == 20).count();
+    until(|| owner() == Some(true));
+    let reads = fixture.audio_queries();
+    until_within(Duration::from_secs(4), || fixture.audio_queries() > reads);
+    assert_eq!(queries(), 1, "An idle connection is not a falling edge");
+
+    fixture.hardware.lock().unwrap().stream = true;
+    until(|| queries() == 2 && owner() == Some(true));
+    // The relay and USB input share the same outgoing stereo stream.
+    fixture.hardware.lock().unwrap().usb_playback = true;
+    until(|| queries() == 3 && owner() == Some(true));
+    fixture.hardware.lock().unwrap().stream = false;
+    until(|| queries() == 4 && owner() == Some(true));
+    fixture.hardware.lock().unwrap().ownership_flags = 0x61;
+    until(|| queries() == 5 && owner() == Some(false));
+    fixture.hardware.lock().unwrap().usb_playback = false;
+    let reads = fixture.audio_queries();
+    until_within(Duration::from_secs(4), || fixture.audio_queries() > reads);
+    assert_eq!(queries(), 5, "No repeated checks or input polling after suspend");
+}
+
 #[test]
 fn basic_command_uses_the_last_receipt_under_the_shared_board_lock() {
     let fixture = Fixture::start_config(false, |h| {
@@ -1274,6 +1383,28 @@ fn regression_async_resume_rechecks_ownership_after_it_was_queued() {
     let before = fixture.audio_queries();
     assert!(!permission());
     assert!(fixture.audio_queries() > before);
+}
+
+#[test]
+fn legacy_resume_requires_fresh_ownership_of_the_same_pair_after_a_pause() {
+    for (flags, session, allowed) in [(0x61, 1, false), (0x67, 1, false), (0x63, 2, false), (0x63, 1, true)] {
+        let fixture = Fixture::start_config(true, |h| h.capabilities |= 512);
+        until(|| fixture.ctx.state.lock().unwrap().dongle.health.audio_owned == Some(true));
+        fixture.pause();
+        {
+            let mut h = fixture.hardware.lock().unwrap();
+            h.input = 0;
+            h.ownership_flags = flags;
+            h.ownership_session = session;
+        }
+        fixture.reinsert();
+        until(|| !PLAYER.lock().unwrap().resumes.is_empty());
+        let (_, permission) = PLAYER.lock().unwrap().resumes.pop().unwrap();
+        let queries = || fixture.hardware.lock().unwrap().features.iter().filter(|id| **id == 20).count();
+        let before = queries();
+        assert_eq!(permission(), allowed);
+        assert_eq!(queries(), before + 1);
+    }
 }
 
 #[test]

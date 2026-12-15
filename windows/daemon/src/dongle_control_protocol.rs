@@ -97,6 +97,11 @@ pub mod control {
         pub const ACTIVE_AUDIO_RUNTIME_UPDATE: u16 = 256;
         pub const EXPLICIT_ROUTING_HANDOVER: u16 = 512;
         pub const AIRPODS_UPDATE_TRANSPORT: u16 = 1024;
+        pub const CASE_LID_EVENTS: u16 = 2048;
+        pub const CASE_LID_OPEN: u16 = 4096;
+        pub const CASE_LID_CLOSED: u16 = 8192;
+        pub const CONVERSATION_DUCK: u16 = 16384;
+        pub const CASE_LID_OPEN_TOGGLE: u16 = 32768;
     }
 
     pub mod listening_mode {

@@ -1,3 +1,4 @@
+using NTPods.WinUI.Controls;
 using NTPods.WinUI.Ipc;
 using NTPods.WinUI.Services;
 using Microsoft.UI.Xaml;
@@ -19,6 +20,7 @@ public sealed partial class IslandView : UserControl
     private readonly IslandMessageMotion _message = new();
     private readonly IslandActionMotion _action = new();
     private bool _nearby;
+    private string _title = "";
     private string _status = "";
     private string _description = "";
     private bool _closing;
@@ -34,12 +36,7 @@ public sealed partial class IslandView : UserControl
     public bool CanConnect => !_closing && IsNearbyConnection && _action.CanConnect;
     public event Action? ConnectRequested;
 
-    public IslandView()
-    {
-        InitializeComponent();
-        ConnectLabel.Text = Localize.Get("Action_Connect");
-        RetryLabel.Text = Localize.Get("Playback.Retry");
-    }
+    public IslandView() => InitializeComponent();
 
     public void Apply(Snapshot s, double now, bool animate)
     {
@@ -49,19 +46,12 @@ public sealed partial class IslandView : UserControl
         if (!string.Equals(_deviceId, s.DeviceId, StringComparison.OrdinalIgnoreCase))
             _action.Set(IslandConnectState.Hidden, now, false);
         _deviceId = s.DeviceId;
-        DeviceName.Text = DeviceModels.DisplayName(s, Localize.Get("Device_DefaultName"));
+        _title = "";
         UpdateSnapshot(s, now, animate);
     }
 
     public void ApplyMessage(string title, string body, Snapshot? snapshot, string? model, double now, bool animate)
     {
-        _closing = false;
-        _animate = animate;
-        _connectionMessage = false;
-        _nearby = false;
-        _action.Set(IslandConnectState.Hidden, now, animate);
-        RenderAction();
-        DeviceName.Text = string.IsNullOrWhiteSpace(title) ? DeviceModels.DisplayName(snapshot ?? new Snapshot { Model = model ?? "" }, Localize.Get("Device_DefaultName")) : title;
         string? modeKey = body == "Transparency" || body == Localize.Get("Anc_Transparency") ? "Anc_Transparency" :
             body == "Adaptive" || body == Localize.Get("Anc_Adaptive") ? "Anc_Adaptive" :
             body == "Noise Cancellation" || body == Localize.Get("Anc_NoiseCancellation") ? "Anc_NoiseCancellation" :
@@ -70,7 +60,8 @@ public sealed partial class IslandView : UserControl
         {
             "Anc_Transparency" => IslandMessageIcon.Transparency,
             "Anc_Adaptive" => IslandMessageIcon.Adaptive,
-            "Anc_NoiseCancellation" or "Anc_Off" => IslandMessageIcon.NoiseCancellation,
+            "Anc_NoiseCancellation" => IslandMessageIcon.NoiseCancellation,
+            "Anc_Off" => IslandMessageIcon.Off,
             _ => IslandMessageIcon.None
         };
         bool micOff = body == Localize.Get("Mic_Off") || body == Localize.Get("Mic_Disabled");
@@ -79,8 +70,20 @@ public sealed partial class IslandView : UserControl
             body == Localize.Get("Mic_ConnectFirst") || body == Localize.Get("Mic_RecoveringShort") ||
             body == Localize.Get("Mic_NeedsAttention");
         if (micMessage) icon = micOff ? IslandMessageIcon.MicrophoneOff : IslandMessageIcon.Microphone;
-        SetMessage(modeKey is null ? body : Localize.Get(modeKey), now, animate, icon);
-        UpdateSnapshot(snapshot ?? new Snapshot { Model = model ?? "" }, now, animate);
+        ApplyNotice(new(modeKey is null ? body : Localize.Get(modeKey), icon),
+            snapshot ?? new Snapshot { Model = model ?? "" }, now, animate, title);
+    }
+
+    internal void ApplyNotice(IslandMessage message, Snapshot snapshot, double now, bool animate, string title = "")
+    {
+        _closing = false;
+        _connectionMessage = false;
+        _nearby = false;
+        _title = title;
+        _action.Set(IslandConnectState.Hidden, now, animate);
+        RenderAction();
+        SetMessage(message.Text, now, animate, message.Icon);
+        UpdateSnapshot(snapshot, now, animate);
     }
 
     public void UpdateSnapshot(Snapshot s, double now, bool animate, DateTimeOffset? utcNow = null)
@@ -89,9 +92,11 @@ public sealed partial class IslandView : UserControl
         BatteryDisplayExpiresAt = IslandBatteryPresentation.CaseGraceExpiresAt(s, batteryNow);
         _animate = animate;
         SetImage(s);
+        DeviceName.Text = !string.IsNullOrWhiteSpace(_title) ? _title : DeviceModels.DisplayName(s,
+            DeviceModels.Find(_model) is { Name.Length: > 0 } saved ? saved.Name : Localize.Get("Device_DefaultName"));
         if (_connectionMessage)
         {
-            _nearby = !s.AudioOutputReady && BatteryPresentation.IsLive(s) && BatteryPresentation.HasData(s);
+            _nearby = !s.AudioOutputReady && (s.NearbyCaseOpen || BatteryPresentation.IsLive(s) && BatteryPresentation.HasData(s));
             _status = Localize.Get(s.AudioOutputReady
                 ? s.LinkStale ? "Status_ControlUnavailable" : "Status_Connected"
                 : _nearby ? BatteryPresentation.IsCharging(s) ? "Battery.NearbyCharging" : "Battery.Nearby"
@@ -112,20 +117,17 @@ public sealed partial class IslandView : UserControl
             s, headphone ? BatteryPart.Headphone : BatteryPart.Left, now, animate, batteryNow);
         SetBattery(1, RightRing, RightText, RightBolt, RightCell, RightLabel.Text, s, BatteryPart.Right, now, animate, batteryNow);
         SetBattery(2, CaseRing, CaseText, CaseBolt, CaseCell, CaseLabel.Text, s, BatteryPart.Case, now, animate, batteryNow);
-        string freshness = IslandBatteryPresentation.SharedFreshnessText(s, headphone, batteryNow);
+        string left = IslandBatteryPresentation.AgeText(s, headphone ? BatteryPart.Headphone : BatteryPart.Left, batteryNow);
+        string right = headphone ? "" : IslandBatteryPresentation.AgeText(s, BatteryPart.Right, batteryNow);
+        string caseAge = headphone ? "" : IslandBatteryPresentation.AgeText(s, BatteryPart.Case, batteryNow);
+        string freshness = IslandBatteryPresentation.SharedFreshnessText(left, right, caseAge);
         FreshnessText.Text = freshness;
-        SetFreshness(LeftFreshness, s, headphone ? BatteryPart.Headphone : BatteryPart.Left, freshness, batteryNow);
-        SetFreshness(RightFreshness, s, BatteryPart.Right, freshness, batteryNow, headphone);
-        SetFreshness(CaseFreshness, s, BatteryPart.Case, freshness, batteryNow, headphone);
+        LeftFreshness.Text = freshness.Length == 0 ? left : "";
+        RightFreshness.Text = freshness.Length == 0 ? right : "";
+        CaseFreshness.Text = freshness.Length == 0 ? caseAge : "";
+        FreshnessRow.Visibility = freshness.Length + LeftFreshness.Text.Length + RightFreshness.Text.Length +
+            CaseFreshness.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
         RefreshDescription();
-    }
-
-    private static void SetFreshness(TextBlock text, Snapshot snapshot, BatteryPart part, string shared,
-        DateTimeOffset utcNow, bool hidden = false)
-    {
-        text.Text = !hidden && shared.Length == 0 && BatteryPresentation.Reading(snapshot, part).HasValue
-            && !IslandBatteryPresentation.IsCurrentForDisplay(snapshot, part, utcNow)
-            ? IslandBatteryPresentation.FreshnessText(snapshot, part, utcNow) : "";
     }
 
     public void SetConnectState(IslandConnectState state, double now, bool animate)
@@ -164,7 +166,7 @@ public sealed partial class IslandView : UserControl
         }
     }
 
-    private void SetBattery(int index, ProgressRing ring, TextBlock text, FrameworkElement bolt, FrameworkElement cell,
+    private void SetBattery(int index, BatteryRing ring, TextBlock text, FrameworkElement bolt, FrameworkElement cell,
         string label, Snapshot snapshot, BatteryPart part, double now, bool animate, DateTimeOffset utcNow)
     {
         byte? value = BatteryPresentation.Reading(snapshot, part);
@@ -202,6 +204,9 @@ public sealed partial class IslandView : UserControl
         TransparencyIcon.Opacity = IconOpacity(IslandMessageIcon.Transparency);
         AdaptiveIcon.Opacity = IconOpacity(IslandMessageIcon.Adaptive);
         NoiseCancellationIcon.Opacity = IconOpacity(IslandMessageIcon.NoiseCancellation);
+        OffIcon.Opacity = IconOpacity(IslandMessageIcon.Off);
+        MovedIcon.Opacity = IconOpacity(IslandMessageIcon.Moved);
+        ReturnedIcon.Opacity = IconOpacity(IslandMessageIcon.Returned);
         MicIcon.Opacity = IconOpacity(IslandMessageIcon.Microphone);
         MicOffIcon.Opacity = IconOpacity(IslandMessageIcon.MicrophoneOff);
         MessageIcons.Visibility = _message.Current.Icon != IslandMessageIcon.None ||
@@ -217,14 +222,18 @@ public sealed partial class IslandView : UserControl
     protected override Windows.Foundation.Size MeasureOverride(Windows.Foundation.Size availableSize)
     {
         double width = double.IsFinite(availableSize.Width) ? availableSize.Width : Width;
-        bool iconOnly = width < 340;
+        double artwork = width < 360 ? 54 : 70;
+        if (ArtworkColumn.Width.Value != artwork) ArtworkColumn.Width = new GridLength(artwork);
+        bool iconOnly = width < 376;
         if (_iconOnly != iconOnly)
         {
             _iconOnly = iconOnly;
-            ActionColumn.Width = new GridLength(_iconOnly ? 48 : 108);
             ConnectButton.Width = _iconOnly ? 48 : 108;
             RenderAction();
         }
+        double slot = _action.State != IslandConnectState.Hidden || _action.Visibility > 0
+            ? ConnectButton.Width : MessageIcons.Visibility == Visibility.Visible ? 36 : 0;
+        if (ActionColumn.Width.Value != slot) ActionColumn.Width = new GridLength(slot);
         double available = (width - Payload.Padding.Left - Payload.Padding.Right - 2 * BatteryRow.ColumnSpacing) / 3;
         BatteryMeasure.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
         var orientation = RightCell.Visibility == Visibility.Visible && BatteryMeasure.DesiredSize.Width + 34 > available
@@ -236,6 +245,8 @@ public sealed partial class IslandView : UserControl
     private void RenderAction()
     {
         double opacity = _action.Visibility;
+        var visibility = opacity > 0 || _action.State != IslandConnectState.Hidden ? Visibility.Visible : Visibility.Collapsed;
+        if (ConnectButton.Visibility != visibility) ConnectButton.Visibility = visibility;
         ConnectButton.Opacity = opacity;
         MessageIcons.Opacity = 1 - opacity;
         ConnectButton.IsEnabled = _action.CanConnect;
@@ -259,11 +270,14 @@ public sealed partial class IslandView : UserControl
     {
         PayloadTransform.ScaleX = PayloadTransform.ScaleY = motion.PayloadScale;
         PayloadTransform.TranslateY = motion.PayloadOffset;
+        Payload.Opacity = Math.Clamp((motion.Expansion - 0.1) / 0.35, 0, 1);
         if (!_closing && motion.Closing)
         {
             ArtworkTransitions.CancelPendingSource(DeviceImage);
             _artFamily = null;
         }
+        bool renderAction = _action.Animating || motion.Closing != _closing;
+        bool renderMessage = _message.Animating;
         _closing = motion.Closing;
         if (!_closing)
         {
@@ -272,8 +286,13 @@ public sealed partial class IslandView : UserControl
             foreach (var gauge in _gauges) gauge.Advance(now);
             if (_animate && _action.State == IslandConnectState.Connecting) ProgressRotation.Angle = now % 1000 * 0.36;
         }
-        RenderMessage();
-        RenderAction();
+        if (renderMessage) RenderMessage();
+        if (renderAction) RenderAction();
+        RenderGauges();
+    }
+
+    private void RenderGauges()
+    {
         LeftRing.Value = _gauges[0].Value;
         RightRing.Value = _gauges[1].Value;
         CaseRing.Value = _gauges[2].Value;
@@ -283,6 +302,7 @@ public sealed partial class IslandView : UserControl
     {
         _animate = false;
         foreach (var gauge in _gauges) gauge.Finish();
+        RenderGauges();
         _message.Finish();
         _action.Finish();
         RenderMessage();

@@ -1,5 +1,5 @@
 <?xml version='1.0' encoding='utf-8'?>
-<UserControl xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" x:Class="NTPods.WinUI.Controls.BatteryCard">
+<UserControl xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:controls="using:NTPods.WinUI.Controls" x:Class="NTPods.WinUI.Controls.BatteryCard">
     <Grid x:Name="BatteryLayout" MaxWidth="350" HorizontalAlignment="Stretch" ColumnSpacing="16">
         <Grid.ColumnDefinitions>
             <ColumnDefinition Width="*" />
@@ -25,22 +25,22 @@
                 </Grid.ColumnDefinitions>
                 <StackPanel x:Name="LeftCell" Spacing="4" Grid.Column="0" HorizontalAlignment="Center">
                     <Grid Width="34" Height="34">
-                        <ProgressRing x:Name="LeftBar" IsIndeterminate="False" IsActive="True" Minimum="0" Maximum="100" Value="0" Width="34" Height="34" Foreground="{ThemeResource AppleGreenBrush}" Background="{ThemeResource AppleDividerBrush}" AutomationProperties.Name="{Binding [BatteryLeftLabel_Text], Source={StaticResource Loc}}" />
+                        <controls:BatteryRing x:Name="LeftBar" Width="34" Height="34" Foreground="{ThemeResource AppleGreenBrush}" Track="{ThemeResource AppleDividerBrush}" AutomationProperties.Name="{Binding [BatteryLeftLabel_Text], Source={StaticResource Loc}}" />
                         <Path x:Name="LeftCharging" Width="10" Height="16" Visibility="Collapsed" Fill="{ThemeResource AppleGreenBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" Stretch="Uniform" Data="M 8,0 L 0,9 L 4,9 L 2,16 L 10,7 L 6,7 Z" />
                     </Grid>
-                    <StackPanel Orientation="Horizontal" Spacing="4" HorizontalAlignment="Center">
-                        <TextBlock x:Name="LeftLabel" Text="{Binding [BatteryLeftLabel_Text], Source={StaticResource Loc}}" FontSize="12" Foreground="{ThemeResource AppleSecondaryBrush}" TextWrapping="Wrap" />
-                        <TextBlock x:Name="LeftText" Text="—" FontSize="12" TextAlignment="Center" />
+                    <StackPanel HorizontalAlignment="Center">
+                        <TextBlock x:Name="LeftText" Text="—" FontSize="13" FontWeight="SemiBold" TextAlignment="Center" />
+                        <TextBlock x:Name="LeftLabel" Text="{Binding [BatteryLeftLabel_Text], Source={StaticResource Loc}}" FontSize="12" Foreground="{ThemeResource AppleSecondaryBrush}" TextWrapping="Wrap" TextAlignment="Center" />
                     </StackPanel>
                 </StackPanel>
                 <StackPanel x:Name="RightCell" Spacing="4" Grid.Column="1" HorizontalAlignment="Center">
                     <Grid Width="34" Height="34">
-                        <ProgressRing x:Name="RightBar" IsIndeterminate="False" IsActive="True" Minimum="0" Maximum="100" Value="0" Width="34" Height="34" Foreground="{ThemeResource AppleGreenBrush}" Background="{ThemeResource AppleDividerBrush}" AutomationProperties.Name="{Binding [BatteryRightLabel_Text], Source={StaticResource Loc}}" />
+                        <controls:BatteryRing x:Name="RightBar" Width="34" Height="34" Foreground="{ThemeResource AppleGreenBrush}" Track="{ThemeResource AppleDividerBrush}" AutomationProperties.Name="{Binding [BatteryRightLabel_Text], Source={StaticResource Loc}}" />
                         <Path x:Name="RightCharging" Width="10" Height="16" Visibility="Collapsed" Fill="{ThemeResource AppleGreenBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" Stretch="Uniform" Data="M 8,0 L 0,9 L 4,9 L 2,16 L 10,7 L 6,7 Z" />
                     </Grid>
-                    <StackPanel Orientation="Horizontal" Spacing="4" HorizontalAlignment="Center">
-                        <TextBlock Text="{Binding [BatteryRightLabel_Text], Source={StaticResource Loc}}" FontSize="12" Foreground="{ThemeResource AppleSecondaryBrush}" TextWrapping="Wrap" />
-                        <TextBlock x:Name="RightText" Text="—" FontSize="12" TextAlignment="Center" />
+                    <StackPanel HorizontalAlignment="Center">
+                        <TextBlock x:Name="RightText" Text="—" FontSize="13" FontWeight="SemiBold" TextAlignment="Center" />
+                        <TextBlock Text="{Binding [BatteryRightLabel_Text], Source={StaticResource Loc}}" FontSize="12" Foreground="{ThemeResource AppleSecondaryBrush}" TextWrapping="Wrap" TextAlignment="Center" />
                     </StackPanel>
                 </StackPanel>
             </Grid>
@@ -51,12 +51,12 @@
             </Grid>
             <StackPanel x:Name="CaseCell" Spacing="4" Grid.Column="0" HorizontalAlignment="Center">
                 <Grid Width="34" Height="34">
-                    <ProgressRing x:Name="CaseBar" IsIndeterminate="False" IsActive="True" Minimum="0" Maximum="100" Value="0" Width="34" Height="34" Foreground="{ThemeResource AppleGreenBrush}" Background="{ThemeResource AppleDividerBrush}" AutomationProperties.Name="{Binding [BatteryCaseLabel_Text], Source={StaticResource Loc}}" />
+                    <controls:BatteryRing x:Name="CaseBar" Width="34" Height="34" Foreground="{ThemeResource AppleGreenBrush}" Track="{ThemeResource AppleDividerBrush}" AutomationProperties.Name="{Binding [BatteryCaseLabel_Text], Source={StaticResource Loc}}" />
                     <Path x:Name="CaseCharging" Width="10" Height="16" Visibility="Collapsed" Fill="{ThemeResource AppleGreenBrush}" HorizontalAlignment="Center" VerticalAlignment="Center" Stretch="Uniform" Data="M 8,0 L 0,9 L 4,9 L 2,16 L 10,7 L 6,7 Z" />
                 </Grid>
-                <StackPanel Orientation="Horizontal" Spacing="4" HorizontalAlignment="Center">
-                    <TextBlock Text="{Binding [BatteryCaseLabel_Text], Source={StaticResource Loc}}" FontSize="12" Foreground="{ThemeResource AppleSecondaryBrush}" TextWrapping="Wrap" />
-                    <TextBlock x:Name="CaseText" Text="—" FontSize="12" TextAlignment="Center" />
+                <StackPanel HorizontalAlignment="Center">
+                    <TextBlock x:Name="CaseText" Text="—" FontSize="13" FontWeight="SemiBold" TextAlignment="Center" />
+                    <TextBlock Text="{Binding [BatteryCaseLabel_Text], Source={StaticResource Loc}}" FontSize="12" Foreground="{ThemeResource AppleSecondaryBrush}" TextWrapping="Wrap" TextAlignment="Center" />
                 </StackPanel>
             </StackPanel>
         </StackPanel>

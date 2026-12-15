@@ -10,6 +10,9 @@
   </PropertyGroup>
   <ItemGroup>
     <EmbeddedResource Include="../../device-models.json" LogicalName="ntpods.device-models.json" />
+    <EmbeddedResource Include="../../winui/NTPods.WinUI/Strings/en-US/Resources.resw" LogicalName="loc.en-US" />
+    <EmbeddedResource Include="../../winui/NTPods.WinUI/Strings/fr-FR/Resources.resw" LogicalName="loc.fr-FR" />
+    <Compile Include="../../winui/NTPods.WinUI/Services/Loc.cs" Link="Loc.cs" />
     <Compile Include="../../winui/NTPods.WinUI/Services/AppVersion.cs" Link="AppVersion.cs" />
     <Compile Include="../../winui/NTPods.WinUI/Services/AppSettings.cs" Link="AppSettings.cs" />
     <Compile Include="../../winui/NTPods.WinUI/Controls/SpatialRoomLayout.cs" Link="SpatialRoomLayout.cs" />
@@ -26,11 +29,15 @@
     <Compile Include="../../winui/NTPods.WinUI/Services/WindowSizing.cs" Link="WindowSizing.cs" />
     <Compile Include="../../winui/NTPods.WinUI/Controls/VolumeEditState.cs" Link="VolumeEditState.cs" />
     <Compile Include="../../winui/NTPods.WinUI/Tray/TrayPresentation.cs" Link="TrayPresentation.cs" />
+    <Compile Include="../../winui/NTPods.WinUI/Tray/TrayIconLayout.cs" Link="TrayIconLayout.cs" />
+    <EmbeddedResource Include="../../winui/NTPods.WinUI/Assets/app.ico" LogicalName="app.ico" />
     <Compile Include="../../winui/NTPods.WinUI/Controls/ListeningModePolicy.cs" Link="ListeningModePolicy.cs" />
     <Compile Include="../../winui/NTPods.WinUI/Popup/TrayMenuLayout.cs" Link="TrayMenuLayout.cs" />
     <Compile Include="../../winui/NTPods.WinUI/Popup/IslandPresence.cs" Link="IslandPresence.cs" />
     <Compile Include="../../winui/NTPods.WinUI/Popup/IslandBatteryPresentation.cs" Link="IslandBatteryPresentation.cs" />
     <Compile Include="../../winui/NTPods.WinUI/Popup/IslandMotion.cs" Link="IslandMotion.cs" />
+    <Compile Include="../../winui/NTPods.WinUI/Popup/IslandActivity.cs" Link="IslandActivity.cs" />
+    <Compile Include="../../winui/NTPods.WinUI/Popup/IslandMessageMotion.cs" Link="IslandMessageMotion.cs" />
     <Compile Include="../../winui/NTPods.WinUI/Services/IslandTakeover.cs" Link="IslandTakeover.cs" />
     <Compile Include="../../winui/NTPods.WinUI/Popup/MicrophoneNotifications.cs" Link="MicrophoneNotifications.cs" />
     <Compile Include="../../winui/NTPods.WinUI/Popup/PairingBatteryLayout.cs" Link="PairingBatteryLayout.cs" />

@@ -9,20 +9,7 @@ namespace NTPods.WinUI.Pages;
 /// App preferences and device metadata; the host applies theme and feature-visibility changes.
 public sealed partial class SettingsPage : UserControl
 {
-    private DaemonClient? _client;
-    public DaemonClient? Client
-    {
-        get => _client;
-        set
-        {
-            if (_client is not null) _client.ConnectionChanged -= OnBackendConnectionChanged;
-            _client = value;
-            if (_client is not null) _client.ConnectionChanged += OnBackendConnectionChanged;
-            _nearbyHasSnapshot = false;
-            ClearNearbyRequest();
-            RenderNearbyBatterySetting();
-        }
-    }
+    public DaemonClient? Client { get; set; }
 
     /// Raised when the user picks a theme. The host applies it to the window root.
     public event Action<ElementTheme>? ThemeChanged;
@@ -33,25 +20,18 @@ public sealed partial class SettingsPage : UserControl
     private bool _applyingLang;
     private bool _applyingPreferences = true;
     private bool _applyingStartup;
-    private bool _applyingNearbyBattery;
-    private bool _nearbyHasSnapshot;
-    private bool _nearbyReported;
-    private bool? _nearbyRequested;
-    private readonly DispatcherTimer _nearbyTimeout = new() { Interval = TimeSpan.FromSeconds(5) };
+    private bool _applyingIsland = true;
     private readonly AutoHideScrollbars _scrollbars;
 
     public SettingsPage()
     {
         InitializeComponent();
         _scrollbars = new AutoHideScrollbars(PageScrollViewer);
-        _nearbyTimeout.Tick += (_, _) =>
-        {
-            ClearNearbyRequest();
-            RenderNearbyBatterySetting();
-            ShowNearbyBatteryFailure();
-            Client?.RequestState();
-        };
-
+        var island = AppSettings.Island;
+        IslandConnections.IsOn = island.Connections;
+        IslandHandoffs.IsOn = island.Handoffs;
+        IslandModes.IsOn = island.ListeningModes;
+        _applyingIsland = false;
         RefreshStartupSetting();
 
         try
@@ -121,59 +101,10 @@ public sealed partial class SettingsPage : UserControl
         SetStartupEnabled(StartupSetting.IsOn);
     }
 
-    private void OnBackendConnectionChanged(bool connected) => DispatcherQueue.TryEnqueue(() =>
+    private void Island_Toggled(object sender, RoutedEventArgs e)
     {
-        if (!connected)
-        {
-            _nearbyHasSnapshot = false;
-            ClearNearbyRequest();
-        }
-        RenderNearbyBatterySetting();
-    });
-
-    private void NearbyBatterySetting_Toggled(object sender, RoutedEventArgs e)
-    {
-        if (_applyingNearbyBattery) return;
-        if (!_nearbyHasSnapshot || Client?.IsReady != true || _nearbyRequested is not null)
-        {
-            RenderNearbyBatterySetting();
-            return;
-        }
-        bool requested = NearbyBatterySetting.IsOn;
-        if (requested == _nearbyReported) return;
-        _nearbyRequested = requested;
-        if (Client.Send(new SetBleScanWhileConnectedCmd { Enabled = requested }))
-        {
-            if (SettingsInfoBar.Message == Localize.Get("SettingsNearbyBattery.UpdateFailed")) SettingsInfoBar.IsOpen = false;
-            _nearbyTimeout.Start();
-        }
-        else { ClearNearbyRequest(); ShowNearbyBatteryFailure(); }
-        RenderNearbyBatterySetting();
-    }
-
-    private void ClearNearbyRequest()
-    {
-        _nearbyTimeout.Stop();
-        _nearbyRequested = null;
-    }
-
-    private void RenderNearbyBatterySetting()
-    {
-        _applyingNearbyBattery = true;
-        try
-        {
-            NearbyBatterySetting.IsOn = _nearbyRequested ?? _nearbyReported;
-            NearbyBatterySetting.IsEnabled = _nearbyHasSnapshot && Client?.IsReady == true && _nearbyRequested is null;
-        }
-        finally { _applyingNearbyBattery = false; }
-    }
-
-    private void ShowNearbyBatteryFailure()
-    {
-        SettingsInfoBar.ActionButton = null;
-        SettingsInfoBar.Severity = InfoBarSeverity.Error;
-        SettingsInfoBar.Message = Localize.Get("SettingsNearbyBattery.UpdateFailed");
-        SettingsInfoBar.IsOpen = true;
+        if (_applyingIsland) return;
+        ShowSaveResult(AppSettings.SetIsland(new(IslandConnections.IsOn, IslandHandoffs.IsOn, IslandModes.IsOn)));
     }
 
     private void SetStartupEnabled(bool on)
@@ -209,7 +140,11 @@ public sealed partial class SettingsPage : UserControl
                     SettingsInfoBar.Message = Localize.Get("SettingsStartup.Incomplete");
                     SettingsInfoBar.IsOpen = true;
                 }
-                var remove = new Button { Content = Localize.Get("SettingsStartup.Remove") };
+                string action = Localize.Get("SettingsStartup.Remove");
+                var remove = new Button {
+                    Content = new TextBlock { Text = action, TextWrapping = TextWrapping.Wrap, TextAlignment = TextAlignment.Center }
+                };
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(remove, action);
                 remove.Click += (_, _) => SetStartupEnabled(false);
                 SettingsInfoBar.ActionButton = remove;
             }
@@ -253,16 +188,15 @@ public sealed partial class SettingsPage : UserControl
         SettingsInfoBar.IsOpen = true;
     }
 
-    /// Refresh nearby-battery preferences and the hidden device metadata.
-    public void UpdateDeviceInfo(Snapshot s)
+    public void UpdateDeviceInfo(Snapshot source)
     {
-        _nearbyReported = s.BleScanWhileConnected;
-        _nearbyHasSnapshot = Client?.IsReady == true;
-        if (!_nearbyHasSnapshot || _nearbyRequested == _nearbyReported) ClearNearbyRequest();
-        RenderNearbyBatterySetting();
+        var s = Controls.SelectedDevicePresentation.Project(source, (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         ModelText.Text = FriendlyModel(s.Model);
         FirmwareText.Text = string.IsNullOrWhiteSpace(s.Firmware) ? "—" : s.Firmware;
-        SerialText.Text = string.IsNullOrWhiteSpace(s.Serial) ? "—" : s.Serial;
+        if (SerialText.Text != s.Serial) RevealInfo.IsChecked = false;
+        SerialText.Text = s.Serial;
+        SerialRow.Visibility = SerialDivider.Visibility =
+            string.IsNullOrWhiteSpace(s.Serial) ? Visibility.Collapsed : Visibility.Visible;
     }
 
     /// Map a known model number to a friendly name, else show the raw number.

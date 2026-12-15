@@ -8,6 +8,28 @@ static void Check(bool condition, string message)
     if (!condition) throw new InvalidOperationException(message);
 }
 
+foreach (double width in new[] { 280d, 380d, 568d })
+foreach (bool adaptive in new[] { false, true })
+foreach (bool allowOff in new[] { false, true })
+foreach (uint mode in adaptive ? new uint[] { 2, 4 } : new uint[] { 2 })
+{
+    var layout = ListeningModeLayout.Create(width, mode, allowOff, adaptive);
+    int visible = 2 + (adaptive ? 1 : 0) + (allowOff && mode != 4 ? 1 : 0);
+    Check(Math.Abs(layout.LabelSlot * visible - width) < 0.00001, "Only visible modes share the caption row");
+    var labels = new List<double>();
+    if (allowOff && mode != 4) labels.Add(layout.LabelLeft(0, layout.OffWidth));
+    labels.Add(layout.LabelLeft(layout.OffWidth, layout.Segment));
+    if (adaptive) labels.Add(layout.LabelLeft(layout.AdaptiveStart, layout.AdaptiveWidth));
+    labels.Add(layout.LabelLeft(layout.AncStart, layout.Segment));
+    double end = 0;
+    foreach (double x in labels)
+    {
+        Check(x >= end - 0.00001, "Listening-mode captions must not overlap");
+        end = x + layout.LabelSlot;
+    }
+    Check(end <= width + 0.00001, "The last caption must stay on the track even in expanded Adaptive");
+}
+
 foreach (double width in new[] { 268d, 360d, 640d })
 {
     var layout = ListeningModeLayout.Create(width, 4, false);

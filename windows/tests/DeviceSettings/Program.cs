@@ -71,6 +71,7 @@ DongleHealthChecks.Run(Check);
 SelectedDeviceChecks.Run(Check);
 HardwareDiagnosticsChecks.Run(Check);
 IslandTakeoverChecks.Run(Check);
+IslandActivityChecks.Run(Check);
 IslandBatteryChecks.Run(Check);
 NearbyFinderChecks.Run(Check);
 DultCaseChecks.Run(Check);

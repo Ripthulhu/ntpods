@@ -6,7 +6,6 @@ using NTPods.WinUI.Services;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Media.Imaging;
 
 namespace NTPods.WinUI.Popup;
 
@@ -41,7 +40,7 @@ public sealed partial class TrayMenuView : UserControl
         {
             if (_imageUri != imageUri)
             {
-                HeaderImage.Source = new BitmapImage(new Uri(imageUri));
+                HeaderImage.Source = ArtworkTransitions.CreateBitmap(HeaderImage, imageUri);
                 _imageUri = imageUri;
             }
         }

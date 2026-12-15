@@ -1,5 +1,5 @@
 //! Hearing profiles and saved diagnostics over USB, isolated from the native session.
-use crate::dongle_protocol::spec::{control::capability, feature};
+use crate::dongle_protocol::spec::{control::capability, feature, input_ownership};
 use crate::{
     aap, accommodations_control, device_models,
     dongle_rpc::{Cached, Session},
@@ -88,6 +88,7 @@ pub struct Controller {
     busy: AtomicBool,
     pub(super) initializing: AtomicBool,
     audio_read: Mutex<Option<Instant>>,
+    ownership_due: AtomicBool,
     checking: AtomicBool,
     epoch: AtomicU64,
     finder: Mutex<Finder>,
@@ -97,6 +98,25 @@ pub struct Controller {
 pub fn busy(ctx: &Ctx) -> bool {
     ctx.dongle_health.busy.load(Ordering::Acquire)
         || ctx.dongle_health.checking.load(Ordering::Acquire)
+}
+
+fn route_stream(d: &DongleState) -> Option<bool> {
+    (d.present && !d.ambiguous && d.selected && d.pair_token != 0 && d.generation != 0
+        && d.connected && d.controls_ready && !d.microphone_active
+        && d.capabilities & capability::EXPLICIT_ROUTING_HANDOVER != 0
+        && d.capabilities & capability::TYPED_FEATURES != 0)
+        .then_some(d.streaming)
+}
+
+// The status thread only invalidates evidence. USB transactions stay on the health worker.
+pub(super) fn observe_route(ctx: &Ctx, old: &DongleState, next: &mut DongleState) {
+    let stream = route_stream(next);
+    if Target::of(old) != Target::of(next) || route_stream(old) != stream
+        || (stream == Some(true) && old.usb_playback != next.usb_playback)
+    {
+        next.health.audio_owned = None;
+        ctx.dongle_health.ownership_due.store(true, Ordering::Release);
+    }
 }
 
 pub(super) fn expire_audio(ctx: &Ctx, health: &mut DongleHealthState) {
@@ -578,6 +598,9 @@ struct Worker {
     reconnect_policy_unsupported: bool,
     ear_transport_known: bool,
     audio_read: Option<Instant>,
+    ownership_session: Option<u32>,
+    ownership_streaming: bool,
+    ownership_retry: Option<Instant>,
     health: DongleHealthState,
     modes: hearing::ModeCache,
     accommodations_edits: accommodations_control::Edits,
@@ -648,6 +671,9 @@ impl Worker {
             .as_ref()
             .map(|job| (job.target, job.command.clone()));
         let mut health = self.health.clone();
+        if ctx.dongle_health.ownership_due.load(Ordering::Acquire) {
+            health.audio_owned = None;
+        }
         if let Some((target, command)) = queued.filter(|(target, _)| *target == self.target) {
             let _ = target;
             pending(&mut health, &command, true, None);
@@ -844,6 +870,55 @@ impl Worker {
         )?);
         self.audio_read = Some(Instant::now());
         Ok(())
+    }
+    fn poll_ownership(&mut self, ctx: &Ctx) {
+        let due = &ctx.dongle_health.ownership_due;
+        if !due.load(Ordering::Acquire) && self.ownership_retry.is_none_or(|t| t > Instant::now()) {
+            return;
+        }
+        let (fresh, stopped) = {
+            let state = ctx.state.lock().unwrap();
+            let d = &state.dongle;
+            if !self.target.matches(d) || d.pending || busy(ctx) || !ctx.dongle.inventory_ready() {
+                return;
+            }
+            let fresh = due.swap(false, Ordering::AcqRel);
+            self.health.audio_owned = None;
+            self.ownership_retry = None;
+            let Some(streaming) = route_stream(d) else {
+                self.ownership_streaming = false;
+                return;
+            };
+            // A retained stream can outlive a phone relay. Wait for a new profile before reporting it again.
+            if fresh && streaming && !d.usb_playback {
+                self.health.audio.take_if(|audio| audio.input == input_ownership::PHONE);
+            }
+            let stopped = self.ownership_streaming && !streaming;
+            self.ownership_streaming = streaming;
+            (fresh, stopped)
+        };
+        // A stream edge can precede the AirPods' answer. Allow one follow-up, never a polling loop.
+        let reply = Session::open_local(ctx.clone(), self.target.session, self.target.generation)
+            .ok().and_then(|mut rpc| {
+                if busy(ctx) || due.load(Ordering::Acquire) || ctx.state.lock().unwrap().dongle.pending {
+                    return None;
+                }
+                let deadline = Instant::now() + Duration::from_millis(100);
+                let bytes = rpc.feature_until(&[feature::READ_ROUTING_STATUS], deadline).ok()?;
+                if !rpc.current() || due.load(Ordering::Acquire) { return None; }
+                crate::dongle_features::audio_owner(&bytes, rpc.peer())
+            });
+        if let Some((session, owned)) = reply {
+            if *self.ownership_session.get_or_insert(session) == session {
+                self.health.audio_owned = Some(owned);
+                self.publish(ctx);
+            }
+        }
+        // AVDTP Suspend can arrive before AACP relinquishes ownership. Recheck
+        // that edge once, without polling a paused player or an idle connection.
+        if fresh && (reply.is_none() || (stopped && self.health.audio_owned == Some(true))) {
+            self.ownership_retry = Some(Instant::now() + Duration::from_millis(500));
+        }
     }
     fn probe_ear_transport(&mut self, rpc: &mut Session) {
         if self.ear_transport_known {
@@ -1154,7 +1229,7 @@ impl Worker {
                 .health
                 .audio
                 .as_ref()
-                .is_none_or(|audio| audio.input != 2)
+                .is_none_or(|audio| audio.input != input_ownership::PHONE)
             && (d.usb_playback || self.paused.is_some())
             && !d.microphone_active;
         let policy = ctx.auto_pause.lock().unwrap();
@@ -1173,6 +1248,8 @@ impl Worker {
                     if recorded == permission {
                         let current = ctx.clone();
                         let target = self.target;
+                        let routing = d.capabilities & capability::EXPLICIT_ROUTING_HANDOVER != 0;
+                        let control_session = self.ownership_session;
                         paused.resume(move || {
                             let owns_audio =
                                 Session::open(current.clone(), target.session, target.generation)
@@ -1185,13 +1262,27 @@ impl Worker {
                                         let audio = crate::dongle_features::audio(
                                             &rpc.feature(&[feature::READ_AUDIO_PROFILE])?,
                                         )?;
-                                        Ok(rpc.current() && audio.input != 2)
+                                        if audio.input == input_ownership::PHONE || audio.microphone_active {
+                                            return Ok(false);
+                                        }
+                                        // Idle input also occurs after a direct handoff to another host.
+                                        if routing {
+                                            let bytes = rpc.feature_until(&[feature::READ_ROUTING_STATUS],
+                                                Instant::now() + Duration::from_millis(100))?;
+                                            let owner = crate::dongle_features::audio_owner(&bytes, rpc.peer());
+                                            if !matches!(owner, Some((session, true))
+                                                if control_session.is_none_or(|expected| expected == session)) {
+                                                return Ok(false);
+                                            }
+                                        }
+                                        Ok(rpc.current())
                                     })
                                     .unwrap_or(false);
                             let state = current.state.lock().unwrap();
                             let valid = owns_audio
                                 && !state.connected
                                 && target.matches(&state.dongle)
+                                && state.dongle.selected
                                 && state.dongle.connected
                                 && state.dongle.controls_ready
                                 && !state.dongle.pending
@@ -1946,6 +2037,7 @@ pub fn start(ctx: Ctx) {
                 last_refresh = Instant::now();
                 worker.publish(&ctx);
             }
+            worker.poll_ownership(&ctx);
             // Audio and Finder are board-local. Missing AirPods metadata must
             // never suppress the next Game Mode read or its restore result.
             if last_local.elapsed() >= Duration::from_secs(2)
@@ -2035,6 +2127,43 @@ pub fn start(ctx: Ctx) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ownership_survives_phone_presence_but_never_an_unverified_route_change() {
+        let ctx = Ctx::for_test();
+        let mut d = DongleState {
+            present: true, selected: true, connected: true, controls_ready: true,
+            capabilities: capability::TYPED_FEATURES | capability::EXPLICIT_ROUTING_HANDOVER,
+            session: 8, generation: 1, pair_token: 7, streaming: true,
+            ..Default::default()
+        };
+        d.health.audio_owned = Some(true);
+        let mut phone = DongleState { phone_connected: true, ..d.clone() };
+        observe_route(&ctx, &d, &mut phone);
+        assert_eq!(phone.health.audio_owned, Some(true));
+        assert!(!ctx.dongle_health.ownership_due.load(Ordering::Acquire));
+        let mut worker = Worker::default();
+        worker.select(&d);
+        worker.health.audio_owned = Some(true);
+        for mut next in [
+            DongleState { connected: false, ..d.clone() },
+            DongleState { controls_ready: false, ..d.clone() },
+            DongleState { streaming: false, ..d.clone() },
+            DongleState { microphone_active: true, ..d.clone() },
+            DongleState { generation: 2, ..d.clone() },
+            DongleState { pair_token: 5, ..d.clone() },
+            DongleState { session: 9, ..d.clone() },
+            DongleState { capabilities: capability::TYPED_FEATURES, ..d.clone() },
+        ] {
+            observe_route(&ctx, &d, &mut next);
+            assert_eq!(next.health.audio_owned, None);
+            ctx.state.lock().unwrap().dongle = next;
+            // An older health exchange can return after the newer status report.
+            worker.publish(&ctx);
+            assert_eq!(ctx.state.lock().unwrap().dongle.health.audio_owned, None);
+            assert!(ctx.dongle_health.ownership_due.swap(false, Ordering::AcqRel));
+        }
+    }
 
     #[test]
     fn stale_audio_is_hidden_even_while_hearing_data_blocks_the_worker() {

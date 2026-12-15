@@ -5,7 +5,6 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using NTPods.WinUI.Services;
-using Windows.Graphics;
 using Windows.UI.ViewManagement;
 
 namespace NTPods.WinUI.Popup;
@@ -55,7 +54,7 @@ public sealed class ConnectPromptWindow : Window
             args.Handled = true;
             HidePrompt();
         }), true);
-        _view.Loaded += (_, _) => RefreshLayout();
+        WindowDisplay.Observe(this, _view, RefreshLayout);
         _view.SizeChanged += (_, _) => RefreshLayout();
         Activated += (_, args) =>
         {
@@ -98,8 +97,6 @@ public sealed class ConnectPromptWindow : Window
             _view.SetName(name, model);
             string? gesture = PairingInstructions.InitialGesture(statusKey, busyStatusKey);
             _view.SetState(false, gesture ?? statusKey, beforeConnect: gesture is not null);
-            var work = DisplayArea.Primary.WorkArea;
-            AppWindow.Move(new PointInt32(work.X + work.Width / 2, work.Y + work.Height / 2));
             Prepare();
             _motion.Show(_clock.Elapsed.TotalMilliseconds, _settings.AnimationsEnabled);
             Advance();
@@ -206,18 +203,18 @@ public sealed class ConnectPromptWindow : Window
 
     private void Prepare()
     {
-        _scale = PopupWindowNative.Scale(this);
-        var work = DisplayArea.Primary.WorkArea;
-        _view.Width = Math.Max(240, Math.Min(400, work.Width / _scale - 32));
-        _view.Fit(Math.Max(160, work.Height / _scale - 32));
+        var (work, scale) = PopupWindowNative.Target(this, DisplayArea.Primary);
+        var bounds = WindowSizing.Popup(scale, 400, work.X, work.Width);
+        bool scaleChanged = scale != _scale;
+        _scale = scale;
+        _view.Width = bounds.WidthDip;
+        _view.Fit(Math.Max(160, (work.Height - 2 * bounds.Inset) / _scale));
         _view.Measure(new Windows.Foundation.Size(_view.Width, double.PositiveInfinity));
-        _width = (int)Math.Ceiling(_view.Width * _scale);
+        _width = bounds.Width;
         _height = (int)Math.Ceiling(_view.DesiredSize.Height * _scale);
-        _motion.SetHeight(_height, _clock.Elapsed.TotalMilliseconds, _settings.AnimationsEnabled);
-        if (AppWindow.Size.Width != _width || AppWindow.Size.Height != _height)
-            AppWindow.Resize(new SizeInt32(_width, _height));
-        AppWindow.Move(new PointInt32(work.X + (work.Width - _width) / 2,
-            work.Y + work.Height - _height - (int)Math.Round(16 * _scale)));
+        _motion.SetHeight(_height, _clock.Elapsed.TotalMilliseconds, !scaleChanged && _settings.AnimationsEnabled);
+        WindowDisplay.Place(AppWindow, bounds.X, work.Y + Math.Max(0, work.Height - _height - bounds.Inset),
+            _width, _height);
     }
 
     private void OnRendering(object? sender, object args) => Advance();

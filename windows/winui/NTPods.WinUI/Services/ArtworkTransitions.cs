@@ -46,6 +46,17 @@ internal sealed class ArtworkTransitions
         };
     }
 
+    public static BitmapImage CreateBitmap(Image image, string? uri = null)
+    {
+        var bitmap = new BitmapImage();
+        // Prefilter large originals before compositing tiny icons. Keep enough pixels
+        // for a move to a 400% monitor without decoding again. Auto-sized art retains its source size.
+        if (double.IsFinite(image.Height) && image.Height > 0)
+            bitmap.DecodePixelHeight = (int)Math.Ceiling(image.Height * 4);
+        if (uri is not null) bitmap.UriSource = new Uri(uri);
+        return bitmap;
+    }
+
     public static void SetSource(Image image, string? uri)
     {
         var state = Sources.GetValue(image, _ => new SourceState());
@@ -66,7 +77,7 @@ internal sealed class ArtworkTransitions
 
         // Decode before replacement so visible artwork never becomes an empty image.
         // A newer request (including hiding the image) owns the final result.
-        var request = new SourceRequest(uri, new BitmapImage());
+        var request = new SourceRequest(uri, CreateBitmap(image));
         state.Pending = request;
         _ = LoadSourceAsync(image, state, request);
     }

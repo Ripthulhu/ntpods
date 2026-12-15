@@ -95,6 +95,73 @@
   ],
   "control_status": [
     {
+      "name": "USB paired lid open before audio",
+      "hex": "0241504447014000e8030000a1b2c3d4e5f600ffffff0000ffffffffffffffffffffffff000000000000fd9f0000000000000000000000000000000000000000",
+      "fields": {
+        "flags": [],
+        "connection_generation": 1000,
+        "selected_address": "a1b2c3d4e5f6",
+        "listening_mode": "unknown",
+        "battery_percent": [255, 255, 255],
+        "charging_components": 0,
+        "output_codec": "unknown",
+        "battery_ages_milliseconds": [4294967295, 4294967295, 4294967295],
+        "last_command_sequence": 0,
+        "last_command_result": "none",
+        "last_command_opcode": 0,
+        "capabilities": [
+          "pair_and_reconnect",
+          "phone_pairing",
+          "settings_transport",
+          "typed_features",
+          "settings_workflow_lease",
+          "battery_observation_flags",
+          "usb_host_volume_authority",
+          "active_audio_runtime_update",
+          "explicit_routing_handover",
+          "airpods_update_transport",
+          "case_lid_events",
+          "case_lid_open",
+          "case_lid_open_toggle"
+        ],
+        "present_components": 0,
+        "case_observed_components": 0
+      }
+    },
+    {
+      "name": "USB paired lid closed before audio",
+      "hex": "0241504447014000e8030000a1b2c3d4e5f600ffffff0000ffffffffffffffffffffffff000000000000fd2f0000000000000000000000000000000000000000",
+      "fields": {
+        "flags": [],
+        "connection_generation": 1000,
+        "selected_address": "a1b2c3d4e5f6",
+        "listening_mode": "unknown",
+        "battery_percent": [255, 255, 255],
+        "charging_components": 0,
+        "output_codec": "unknown",
+        "battery_ages_milliseconds": [4294967295, 4294967295, 4294967295],
+        "last_command_sequence": 0,
+        "last_command_result": "none",
+        "last_command_opcode": 0,
+        "capabilities": [
+          "pair_and_reconnect",
+          "phone_pairing",
+          "settings_transport",
+          "typed_features",
+          "settings_workflow_lease",
+          "battery_observation_flags",
+          "usb_host_volume_authority",
+          "active_audio_runtime_update",
+          "explicit_routing_handover",
+          "airpods_update_transport",
+          "case_lid_events",
+          "case_lid_closed"
+        ],
+        "present_components": 0,
+        "case_observed_components": 0
+      }
+    },
+    {
       "name": "status with result none",
       "hex": "0241504447014003e8030000a1b2c3d4e5f6025f5b3e0503000000000f0000001e000000000000000000ff030704000000000000000000000000000000000000",
       "fields": {

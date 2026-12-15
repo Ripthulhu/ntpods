@@ -89,6 +89,29 @@ pub fn audio(bytes: &[u8]) -> Result<DongleAudioState, String> {
     })
 }
 
+/// Feature 20 proves the dongle's current authority, not the identity of another host.
+pub fn audio_owner(bytes: &[u8], peer: [u8; 6]) -> Option<(u32, bool)> {
+    use spec::routing_status::*;
+    if bytes.len() != SIZE || bytes[VERSION_OFFSET] != VERSION || bytes[LENGTH_OFFSET] as usize != SIZE
+        || bytes[RESERVED_OFFSET] != 0 || bytes[STAGE_OFFSET] > stage::READY_FOR_START
+        || bytes[LAST_ACTION_OFFSET] > last_action::TAKEOVER
+        || peer == [0; 6] || peer == [255; 6]
+        || bytes[PEER_ADDRESS_OFFSET..PEER_ADDRESS_OFFSET + PEER_ADDRESS_SIZE] != peer
+    {
+        return None;
+    }
+    let field = |i| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+    let session = field(CONTROL_SESSION_OFFSET);
+    let flags = bytes[FLAGS_OFFSET];
+    let ready = flag::OWNERSHIP_KNOWN | flag::A2DP_CONNECTED | flag::CONTROL_READY;
+    if session == 0 || field(REVISION_OFFSET) == 0 || flags & !flag::AUDIO_OWNED != ready
+        || (bytes[LAST_ACTION_OFFSET] == last_action::NONE) != (field(NONCE_OFFSET) == 0)
+    {
+        return None;
+    }
+    Some((session, flags & flag::AUDIO_OWNED != 0))
+}
+
 pub fn reconnect_policy(bytes: &[u8]) -> Result<bool, String> {
     match bytes {
         [1, spec::reconnect_policy::MANUAL] => Ok(false),
@@ -381,6 +404,37 @@ pub fn setting_request(id: u8, value: u32) -> Result<[u8; 6], String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ownership_requires_a_settled_route_for_the_active_pair() {
+        use spec::routing_status::*;
+        let peer = [1, 2, 3, 4, 5, 6];
+        let mut reply = [0; SIZE];
+        reply[VERSION_OFFSET] = VERSION;
+        reply[LENGTH_OFFSET] = SIZE as u8;
+        reply[REVISION_OFFSET] = 9;
+        reply[CONTROL_SESSION_OFFSET] = 4;
+        reply[PEER_ADDRESS_OFFSET..PEER_ADDRESS_OFFSET + 6].copy_from_slice(&peer);
+        for flags in 0..=u8::MAX {
+            reply[FLAGS_OFFSET] = flags;
+            let expected = match flags { 0x61 => Some((4, false)), 0x63 => Some((4, true)), _ => None };
+            assert_eq!(audio_owner(&reply, peer), expected);
+        }
+        reply[FLAGS_OFFSET] = 0x63;
+        assert_eq!(audio_owner(&reply, [9; 6]), None);
+        for length in 0..SIZE {
+            assert_eq!(audio_owner(&reply[..length], peer), None);
+        }
+        for (index, bad) in [
+            (VERSION_OFFSET, 2), (LENGTH_OFFSET, 16), (CONTROL_SESSION_OFFSET, 0),
+            (REVISION_OFFSET, 0), (RESERVED_OFFSET, 1), (STAGE_OFFSET, 4),
+            (LAST_ACTION_OFFSET, 3), (LAST_ACTION_OFFSET, 1), (NONCE_OFFSET, 1),
+        ] {
+            let mut invalid = reply;
+            invalid[index] = bad;
+            assert_eq!(audio_owner(&invalid, peer), None);
+        }
+    }
+
     #[test]
     fn canonical_typed_layouts_use_the_production_decoders() {
         use crate::dongle_protocol::golden;

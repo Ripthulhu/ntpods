@@ -321,7 +321,7 @@ function createStudio(canvas) {
   }
   function frame(state, cam, boxes) {
     colors = palettes[state.theme] || palettes.dark;
-    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
     gl.enable(gl.DEPTH_TEST);
     gl.clearColor(...colors.bg, 1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);

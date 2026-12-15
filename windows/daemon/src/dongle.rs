@@ -23,6 +23,7 @@ struct PairIdentity {
     session: u64,
     address: [u8; 6],
     revision: u64,
+    battery: [Option<(u8, Option<u32>, Instant)>; 3],
 }
 impl PairIdentity {
     fn observe(&mut self, session: u64, address: [u8; 6]) -> u64 {
@@ -30,11 +31,40 @@ impl PairIdentity {
             self.session = session;
             self.address = address;
             self.revision = self.revision.wrapping_add(1).max(1);
+            self.battery = [None; 3];
         }
         if address == [0; 6] {
             0
         } else {
             self.revision
+        }
+    }
+
+    fn apply_report(&mut self, state: &mut DongleState, address: [u8; 6], now: Instant) {
+        state.pair_token = self.observe(state.session, address);
+        state.paired_device_id = protocol::paired_device_id(address);
+        // Legacy reports infer presence from the percentage itself.
+        if state.session == 0 || state.pair_token == 0 || address == [255; 6]
+            || state.capabilities & protocol::spec::control::capability::BATTERY_OBSERVATION_FLAGS == 0
+        {
+            self.battery = [None; 3];
+            return;
+        }
+        let b = &mut state.battery;
+        for (i, (level, charging)) in [
+            (&mut b.left, &mut b.left_charging),
+            (&mut b.right, &mut b.right_charging),
+            (&mut b.case, &mut b.case_charging),
+        ].into_iter().enumerate() {
+            if let Some(value) = *level {
+                self.battery[i] = Some((value, state.battery_age_ms[i], now));
+            } else if let Some((value, age, observed)) = self.battery[i] {
+                // An unavailable report can carry the age of the absence itself.
+                *level = Some(value);
+                state.battery_age_ms[i] = aged(age, now.duration_since(observed));
+                state.battery_present &= !(1 << i);
+                *charging = false;
+            }
         }
     }
 }
@@ -172,7 +202,46 @@ pub fn apply(ctx: &Ctx, command: &Command) -> bool {
     true
 }
 
-fn publish(ctx: &Ctx, mut value: DongleState, pending: bool, error: &Option<String>) {
+const STATUS_INTERVAL: Duration = Duration::from_millis(500);
+
+fn poll_interval(state: &DongleState, pending: bool) -> Duration {
+    if pending {
+        return Duration::from_millis(50);
+    }
+    // The basic HID snapshot includes case observations even before AACP connects.
+    // Leave the audio path and boards without a saved pair at their usual cadence.
+    if state.present && state.selected && !state.ambiguous && state.pair_token != 0
+        && state.capabilities & (protocol::spec::control::capability::BATTERY_OBSERVATION_FLAGS
+            | protocol::spec::control::capability::CASE_LID_EVENTS) != 0
+        && !state.streaming && !state.usb_playback && !state.microphone_active && !state.phone_pairing
+    {
+        return Duration::from_millis(100);
+    }
+    STATUS_INTERVAL
+}
+
+fn update_status(current: &mut DongleState, next: DongleState, since_push: Duration) -> bool {
+    // Keep ages accurate for other IPC readers without redrawing the UI on every poll.
+    let ages = std::mem::replace(&mut current.battery_age_ms, next.battery_age_ms);
+    if *current != next {
+        *current = next;
+        return true;
+    }
+    ages != current.battery_age_ms && (since_push >= STATUS_INTERVAL ||
+        ages.iter().enumerate().any(|(slot, &before)| {
+            let after = current.battery_age_ms[slot];
+            match (before, after) {
+                (Some(a), Some(b)) => {
+                    // Same freshness boundaries as DongleHealthPresentation.BatteryIsCurrent.
+                    let stale = if current.battery_case_source & (1 << slot) != 0 { 90_000 } else { 30_001 };
+                    b < a || (a < stale && b >= stale)
+                }
+                _ => before != after,
+            }
+        }))
+}
+
+fn publish(ctx: &Ctx, mut value: DongleState, pending: bool, error: &Option<String>, last_push: &mut Instant) {
     value.error = error.clone();
     let changed = {
         let mut state = ctx.state.lock().unwrap();
@@ -193,14 +262,11 @@ fn publish(ctx: &Ctx, mut value: DongleState, pending: bool, error: &Option<Stri
         }
         value.pending = pending || ctx.dongle.queued.lock().unwrap().is_some()
             || ctx.dongle.select.lock().unwrap().is_some();
-        if state.dongle == value {
-            false
-        } else {
-            state.dongle = value;
-            true
-        }
+        super::dongle_health::observe_route(ctx, &state.dongle, &mut value);
+        update_status(&mut state.dongle, value, last_push.elapsed())
     };
     if changed {
+        *last_push = Instant::now();
         ctx.push_state();
     }
 }
@@ -212,6 +278,11 @@ fn selection<'a>(preferred: &mut Option<String>, devices: &'a [DongleDevice]) ->
     preferred.as_ref().and_then(|serial| devices.iter().find(|device| device.serial == *serial))
 }
 
+fn aged(age: Option<u32>, elapsed: Duration) -> Option<u32> {
+    let limit = u128::from(protocol::spec::control::AGE_SATURATED);
+    age.map(|age| (u128::from(age) + elapsed.as_millis()).min(limit) as u32)
+}
+
 fn unavailable(previous: &DongleState, elapsed: Duration) -> DongleState {
     let mut battery = previous.battery.clone();
     battery.left_charging = false;
@@ -221,8 +292,7 @@ fn unavailable(previous: &DongleState, elapsed: Duration) -> DongleState {
         serial: previous.serial.clone(),
         capabilities: previous.capabilities & 64,
         battery,
-        battery_age_ms: previous.battery_age_ms.map(|age|
-            age.map(|age| age.saturating_add(elapsed.as_millis().min(u128::from(u32::MAX - 1)) as u32).min(u32::MAX - 1))),
+        battery_age_ms: previous.battery_age_ms.map(|age| aged(age, elapsed)),
         battery_case_source: previous.battery_case_source,
         ..Default::default()
     }
@@ -256,6 +326,7 @@ pub fn start(ctx: Ctx) {
         let mut state = DongleState::default();
         let mut last_discovery = Instant::now() - Duration::from_secs(2);
         let mut last_observation = Instant::now();
+        let mut last_push = last_observation;
         let mut ready_tx = Some(ready_tx);
         while !ctx.shutting_down.load(Ordering::Acquire) {
             let selected = take_ready(&ctx, &ctx.dongle.select);
@@ -360,8 +431,7 @@ pub fn start(ctx: Ctx) {
                         state.serial = Some(usb.serial.clone());
                         state.usb_audio_available = usb.usb_audio_available;
                         last_observation = Instant::now();
-                        state.pair_token = pair.observe(session, report.address);
-                        state.paired_device_id = protocol::paired_device_id(report.address);
+                        pair.apply_report(&mut state, report.address, last_observation);
                         if let Some((waiting, _lock)) = pending.as_ref() {
                             if let Some(result) =
                                 waiting.poll(Some(&report), session, Instant::now())
@@ -425,7 +495,7 @@ pub fn start(ctx: Ctx) {
             *ctx.dongle.research.lock().unwrap() = device
                 .as_ref()
                 .map(|d| (session, state.generation, d.clone()));
-            publish(&ctx, state.clone(), pending.is_some(), &error);
+            publish(&ctx, state.clone(), pending.is_some(), &error, &mut last_push);
             if device.is_some() || !state.present {
                 ctx.dongle.inventory_uncertain.store(false, Ordering::Release);
             }
@@ -433,11 +503,7 @@ pub fn start(ctx: Ctx) {
             if let Some(tx) = ready_tx.take() {
                 let _ = tx.send(());
             }
-            thread::sleep(Duration::from_millis(if pending.is_some() {
-                50
-            } else {
-                500
-            }));
+            thread::sleep(poll_interval(&state, pending.is_some()));
         }
         drop(pending);
         if let Some(usb) = device.filter(|_| super::dongle_health::owns_finder(&ctx, &state)) {
@@ -461,6 +527,59 @@ mod tests {
     use super::*;
     fn board(serial: &str, usb_audio_available: bool) -> DongleDevice {
         DongleDevice { serial: serial.into(), usb_audio_available }
+    }
+    #[test]
+    fn case_poll_is_fast_before_connection_but_respects_audio_and_receipts() {
+        use protocol::spec::control::capability::*;
+        let board = DongleState {
+            present: true, selected: true, pair_token: 7,
+            capabilities: BATTERY_OBSERVATION_FLAGS, ..Default::default()
+        };
+        assert_eq!(poll_interval(&board, false), Duration::from_millis(100));
+        let modern = DongleState { capabilities: CASE_LID_EVENTS, ..board.clone() };
+        assert_eq!(poll_interval(&modern, false), Duration::from_millis(100));
+        for state in [
+            DongleState { selected: false, ..board.clone() },
+            DongleState { pair_token: 0, ..board.clone() },
+            DongleState { capabilities: 0, ..board.clone() },
+            DongleState { streaming: true, ..board.clone() },
+            DongleState { usb_playback: true, ..board.clone() },
+            DongleState { microphone_active: true, ..board.clone() },
+            DongleState { phone_pairing: true, ..board },
+        ] {
+            assert_eq!(poll_interval(&state, false), Duration::from_millis(500));
+            assert_eq!(poll_interval(&state, true), Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn idle_polls_coalesce_only_aging_between_live_readings_and_lid_edges() {
+        use protocol::spec::control::capability::*;
+        let mut current = DongleState {
+            capabilities: BATTERY_OBSERVATION_FLAGS, battery_case_source: 4, ..Default::default()
+        };
+        let mut next = current.clone();
+        let tick = Duration::from_millis(100);
+        next.battery_age_ms = [Some(29_900), None, Some(89_800)];
+        assert!(update_status(&mut current, next.clone(), tick));
+        next.battery_age_ms = [Some(30_000), None, Some(89_900)];
+        assert!(!update_status(&mut current, next.clone(), tick));
+        assert_eq!(current.battery_age_ms, next.battery_age_ms);
+        for ages in [
+            [Some(30_001), None, Some(89_901)],
+            [Some(30_100), None, Some(90_000)],
+            [Some(30_200), None, Some(0)],
+        ] {
+            next.battery_age_ms = ages;
+            assert!(update_status(&mut current, next.clone(), tick));
+        }
+        next.battery_age_ms[2] = Some(500);
+        assert!(update_status(&mut current, next.clone(), STATUS_INTERVAL));
+        for flags in [CASE_LID_OPEN, CASE_LID_CLOSED, 0] {
+            next.capabilities = BATTERY_OBSERVATION_FLAGS | CASE_LID_EVENTS | flags;
+            assert!(update_status(&mut current, next.clone(), tick));
+            assert!(!update_status(&mut current, next.clone(), tick));
+        }
     }
     #[test]
     fn selection_tracks_board_across_personalities_and_never_falls_back_to_another() {
@@ -514,6 +633,73 @@ mod tests {
         assert_eq!(identity.observe(1, [1, 2, 3, 4, 5, 6]), token);
         assert_ne!(identity.observe(1, [1, 2, 3, 4, 5, 7]), token);
         assert_ne!(identity.observe(2, [1, 2, 3, 4, 5, 6]), token);
+    }
+
+    #[test]
+    fn unavailable_components_keep_their_own_age_across_control_reconnects() {
+        use protocol::spec::control::{capability::BATTERY_OBSERVATION_FLAGS, status_field as field};
+        let start = Instant::now();
+        let mut pair = PairIdentity::default();
+        let read = |pair: &mut PairIdentity, bytes: &[u8], ms| {
+            let mut report = protocol::parse(bytes).unwrap();
+            report.state.session = 4;
+            pair.apply_report(&mut report.state, report.address, start + Duration::from_millis(ms));
+            report.state
+        };
+        let mut bytes = [0; protocol::SIZE];
+        bytes[..protocol::HEADER.len()].copy_from_slice(&protocol::HEADER);
+        bytes[field::CAPABILITIES_OFFSET] = BATTERY_OBSERVATION_FLAGS as u8;
+        bytes[field::SELECTED_ADDRESS_OFFSET] = 7;
+        bytes[field::CONNECTION_GENERATION_OFFSET] = 1;
+        let levels = field::BATTERY_PERCENT_OFFSET;
+        bytes[levels..levels + 3].copy_from_slice(&[0, 98, 61]);
+        bytes[field::PRESENT_COMPONENTS_OFFSET] = 7;
+        bytes[field::CHARGING_COMPONENTS_OFFSET] = 7;
+        let ages = field::BATTERY_AGES_MILLISECONDS_OFFSET;
+        bytes[ages] = 12;
+        bytes[ages + 8] = 75;
+        let first = read(&mut pair, &bytes, 0);
+
+        bytes[field::CONNECTION_GENERATION_OFFSET] = 2;
+        bytes[levels..levels + 3].copy_from_slice(&[255, 97, 255]);
+        bytes[field::PRESENT_COMPONENTS_OFFSET] = 2;
+        bytes[field::CHARGING_COMPONENTS_OFFSET] = 2;
+        bytes[ages..ages + 4].fill(255);
+        bytes[ages + 8] = 0;
+        for ms in [500, 35_000] {
+            let report = read(&mut pair, &bytes, ms);
+            assert_eq!(report.pair_token, first.pair_token);
+            assert_eq!(report.battery, ntpods_ipc::Battery {
+                left: Some(0), right: Some(97), case: Some(61), right_charging: true, ..Default::default()
+            });
+            assert_eq!(report.battery_present, 2);
+            assert_eq!(report.battery_age_ms, [Some(12 + ms as u32), Some(0), Some(75 + ms as u32)]);
+        }
+        bytes[levels + 2] = 60;
+        bytes[field::PRESENT_COMPONENTS_OFFSET] = 6;
+        let returned = read(&mut pair, &bytes, 35_100);
+        assert_eq!((returned.battery.case, returned.battery_age_ms[2]), (Some(60), Some(0)));
+    }
+
+    #[test]
+    fn retained_battery_requires_a_known_pair_session_and_presence_flags() {
+        use protocol::spec::control::capability::BATTERY_OBSERVATION_FLAGS as FLAGS;
+        let now = Instant::now();
+        for (session, address, capabilities) in [
+            (2, [1; 6], FLAGS), (1, [2; 6], FLAGS), (1, [0; 6], FLAGS), (1, [1; 6], 0),
+        ] {
+            let mut pair = PairIdentity::default();
+            let mut first = DongleState { session: 1, selected: true, capabilities: FLAGS, ..Default::default() };
+            first.battery.case = Some(61);
+            pair.apply_report(&mut first, [1; 6], now);
+            let mut missing = DongleState { session: 1, selected: true, capabilities: FLAGS, ..Default::default() };
+            missing.battery_age_ms[2] = Some(0);
+            pair.apply_report(&mut missing, [1; 6], now + STATUS_INTERVAL);
+            assert_eq!((missing.battery.case, missing.battery_age_ms[2]), (Some(61), None));
+            let mut next = DongleState { session, selected: address != [0; 6], capabilities, ..Default::default() };
+            pair.apply_report(&mut next, address, now + STATUS_INTERVAL);
+            assert_eq!(next.battery.case, None);
+        }
     }
     #[test]
     fn dongle_only_inhibits_automatic_native_connections() {

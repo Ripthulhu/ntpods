@@ -5,12 +5,15 @@ using Microsoft.UI.Xaml;
 
 namespace NTPods.WinUI.Services;
 
+public sealed record IslandPreferences(bool Connections = true, bool Handoffs = true, bool ListeningModes = true);
+
 /// JSON settings at %LOCALAPPDATA%\NTPods\winui-settings.json for the unpackaged app.
 /// Read failures use defaults; write failures leave the in-memory settings intact.
 public static class AppSettings
 {
     private sealed class Model
     {
+        public IslandPreferences Island { get; set; } = new();
         // 0 = System (Default), 1 = Light, 2 = Dark — the ThemeButtons indices.
         public int ThemeIndex { get; set; }
         public int? PendingThemeIndex { get; set; }
@@ -131,6 +134,9 @@ public static class AppSettings
         m.ThemeIndex = index;
         if (m.PendingThemeIndex == index) m.PendingThemeIndex = null;
     });
+    public static IslandPreferences Island => Load().Island ?? new();
+    public static bool SetIsland(IslandPreferences value) => Update(m => m.Island = value);
+
     public static bool ConnectionPopupEnabled(string deviceId) => Load().ConnectionPopups is not { } popups ||
         !popups.TryGetValue(deviceId.Replace(":", "").ToUpperInvariant(), out bool enabled) || enabled;
     public static bool SetConnectionPopupEnabled(string deviceId, bool enabled) => Update(m =>

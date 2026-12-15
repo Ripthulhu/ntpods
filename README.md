@@ -29,6 +29,7 @@ drivers. Stereo playback works even when NTPods is closed.
 | [Head-tracked surround](docs/PICO-DONGLE.md#spatial-audio) | On AirPods Pro 3, render 5.1 or 7.1 audio through Steam Audio, compare ear profiles and place virtual speakers in a 3D room. Requires the Steam Streaming Speakers device. |
 | [Game Mode](docs/PICO-DONGLE.md#dongle-tools) | Switch during playback. Set a 60 ms (default), 30 ms or 15 ms receiver target while paused. Use **Restart Audio** to restart stereo on the current connection. |
 | [Listening controls](docs/WINDOWS-FEATURES.md) | Check individual batteries, switch listening modes, change stem actions and adjust supported hearing settings. Available controls depend on the pair and its firmware. |
+| [Dynamic Island](docs/PICO-DONGLE.md#dynamic-island) | See battery levels when you open a supported case, where audio moved and which listening mode is active. Choose which notices appear in Settings. |
 | [PC and phone audio](docs/PICO-DONGLE.md#connection-lifecycle) | Let PC playback return after a phone interruption on compatible pairs, or pair a phone to the dongle as a Bluetooth music source. |
 | [Diagnostics](docs/PICO-DONGLE.md#airpods-reports) | Enable experimental features to read timing counters and inspect supported AirPods reports. |
 

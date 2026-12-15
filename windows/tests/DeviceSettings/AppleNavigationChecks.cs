@@ -13,6 +13,18 @@ internal static class AppleNavigationChecks
         string ui = Path.Combine(repository.FullName, "windows", "winui", "NTPods.WinUI");
         var page = XDocument.Load(Path.Combine(ui, "Pages", "DevicePage.xaml"));
         XNamespace x = "http://schemas.microsoft.com/winfx/2006/xaml";
+        var island = XDocument.Load(Path.Combine(ui, "Popup", "IslandView.xaml"));
+        var loc = new NTPods.WinUI.Services.Loc();
+        loc.SetCulture("en-US");
+        bool refreshed = false;
+        loc.PropertyChanged += (_, e) => refreshed |= e.PropertyName == "Item[]";
+        foreach (var (label, key) in new[] { ("ConnectLabel", "Action_Connect"), ("RetryLabel", "Playback_Retry") })
+            check((string?)island.Descendants().Single(e => (string?)e.Attribute(x + "Name") == label).Attribute("Text") ==
+                $"{{Binding [{key}], Source={{StaticResource Loc}}}}", "Island actions must bind to the shared language.");
+        check(loc["Action_Connect"] == "Connect" && loc["Playback_Retry"] == "Try again", "English action labels.");
+        loc.SetCulture("fr-FR");
+        check(refreshed && loc["Action_Connect"] == "Connecter" && loc["Playback_Retry"] == "Réessayer",
+            "The same language source refreshes both actions when switching to French.");
         var named = page.Descendants().Where(e => e.Attribute(x + "Name") is not null).ToArray();
         check(named.Select(e => (string)e.Attribute(x + "Name")!).Distinct().Count() == named.Length,
             "Device navigation must keep one instance of each named control.");
@@ -31,11 +43,12 @@ internal static class AppleNavigationChecks
               !offlineStop.Ancestors().Any(e => (string?)e.Attribute(x + "Name") == "DeviceBody") &&
               (string?)offlineStop.Attribute("Click") == "OfflineSpatialStop_Click",
               "A waiting session can be stopped from the main page even when the dongle controls disappear.");
-        check((string?)sections.Elements().First().Attribute(x + "Name") == "NameButton",
-            "Name must be the first settings row after the compact battery hero.");
-        check(named.Single(e => (string?)e.Attribute(x + "Name") == "VolumeCard").Ancestors()
-            .Any(e => (string?)e.Attribute(x + "Name") == "ExtraSections"),
-            "The Windows volume control must follow the common Apple settings.");
+        check(sections.Elements().Take(2).Select(e => (string?)e.Attribute(x + "Name"))
+            .SequenceEqual(["NoiseControlCard", "VolumeCard"]),
+            "The listening modes and PC volume sit directly below the battery panel.");
+        check(sections.Elements().ElementAt(2).Descendants().Where(e => e.Name.LocalName == "Button")
+            .Select(e => (string?)e.Attribute("Tag")).SequenceEqual(["playback", "headtracking"]),
+            "Playback and spatial audio share the next group, in keyboard navigation order.");
         var settingsPage = XDocument.Load(Path.Combine(ui, "Pages", "SettingsPage.xaml"));
         check(!page.Descendants().Concat(settingsPage.Descendants()).Any(e =>
             e.Name.LocalName.StartsWith("Companion", StringComparison.Ordinal) ||
@@ -170,6 +183,23 @@ internal static class AppleNavigationChecks
             !iconSource.Contains("ActualThemeChanged += (_, _) => LoadSource()"),
             "Changing theme must redraw cached listening artwork without reloading it during a gesture.");
         var battery = XDocument.Load(Path.Combine(ui, "Controls", "BatteryCard.xaml"));
+        var pairingCard = XDocument.Load(Path.Combine(ui, "Popup", "ConnectPromptView.xaml"));
+        foreach (var panel in new[] { island, battery, pairingCard })
+        {
+            var gauges = panel.Descendants().Where(e => e.Name.LocalName == "BatteryRing").ToArray();
+            check(gauges.Length == 3 && gauges.All(e => e.Attribute("Foreground") != null &&
+                e.Attribute("Track") != null && (string?)e.Attribute("Width") == (string?)e.Attribute("Height")),
+                $"Battery readouts in {panel.Root?.Attribute(x + "Class")} need square vector gauges with a visible track.");
+        }
+        int iconHeight = (int)island.Descendants().Single(e => (string?)e.Attribute(x + "Name") == "DeviceImage").Attribute("Height")!;
+        foreach (string art in Directory.EnumerateFiles(Path.Combine(ui, "Assets"), "airpods_*_buds.png"))
+        {
+            Span<byte> header = new byte[24];
+            using var png = File.OpenRead(art);
+            png.ReadExactly(header);
+            check(System.Buffers.Binary.BinaryPrimitives.ReadInt32BigEndian(header[20..]) >= 4 * iconHeight,
+                $"{Path.GetFileName(art)} must cover the Dynamic Island slot at 400% scaling.");
+        }
         check((string?)battery.Descendants().Single(e => (string?)e.Attribute(x + "Name") == "BatteryLayout").Attribute("MaxWidth") == "350" &&
             new[] { "LeftArtwork", "RightArtwork", "LeftCell", "RightCell", "CaseCell" }.All(name =>
                 battery.Descendants().Any(e => (string?)e.Attribute(x + "Name") == name)),

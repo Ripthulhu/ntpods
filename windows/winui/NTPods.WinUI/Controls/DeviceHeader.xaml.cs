@@ -6,7 +6,6 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
-using Microsoft.UI.Xaml.Media.Imaging;
 
 namespace NTPods.WinUI.Controls;
 
@@ -71,7 +70,7 @@ public sealed partial class DeviceHeader : UserControl
         if (family != _artFamily)
         {
             _artFamily = family;
-            DeviceImage.Source = new BitmapImage(new Uri(DeviceArt.MainImage(model, DeviceModels.Headphone(s))));
+            DeviceImage.Source = ArtworkTransitions.CreateBitmap(DeviceImage, DeviceArt.MainImage(model, DeviceModels.Headphone(s)));
         }
 
         StatusText.Text = Localize.Get(BatteryPresentation.StatusKey(s));

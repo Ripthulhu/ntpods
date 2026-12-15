@@ -194,7 +194,14 @@ public sealed partial class DevicePage : UserControl
         HearingAidCard.IsEnabled = health.Connected;
         MicrophoneControlsButton.Visibility = MicCard.Visibility;
         HeartRateButton.Visibility = HeartRateCard.Visibility;
-        HeadTrackingButton.Visibility = Controls.HeadTrackingCard.Supports(s.Dongle) || HeadTrackingCard.WaitingForRoute
+        string codec = s.Dongle.Connected ? s.Dongle.Codec switch
+        {
+            1 => "SBC", 2 => "AAC", 3 => "AAC-ELD", _ => ""
+        } : "";
+        PlaybackSummary.Text = s.Dongle.Connected && s.Dongle.Health.Audio is { GameModeState: "confirmed", GameModeRequested: true }
+            ? Localize.Get("Playback_GameMode") : codec;
+        PlaybackSummary.Visibility = PlaybackSummary.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+        SpatialDivider.Visibility = HeadTrackingButton.Visibility = Controls.HeadTrackingCard.Supports(s.Dongle) || HeadTrackingCard.WaitingForRoute
             ? Visibility.Visible : Visibility.Collapsed;
         EqualizerButton.Visibility = EqualizerCard.Visibility;
         FinderButton.Visibility = NearbyFinderCard.Visibility;

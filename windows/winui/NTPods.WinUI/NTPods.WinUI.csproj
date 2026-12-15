@@ -61,10 +61,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- App/tray icons next to the exe (ms-appx:///Assets URIs + AppWindow.SetIcon). -->
-    <Content Include="Assets\tray.ico">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </Content>
+    <!-- The window and tray share the executable's multi-resolution icon. -->
     <Content Include="Assets\app.ico">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>

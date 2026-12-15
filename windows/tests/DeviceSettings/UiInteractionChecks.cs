@@ -2,6 +2,7 @@ using NTPods.WinUI.Controls;
 using NTPods.WinUI.Ipc;
 using NTPods.WinUI.Popup;
 using NTPods.WinUI.Services;
+using NTPods.WinUI.Tray;
 
 internal static class UiInteractionChecks
 {
@@ -175,6 +176,37 @@ internal static class UiInteractionChecks
         check(leftMonitor == (-260, 390, 260, 440), "A monitor with negative coordinates must use its own work area.");
         var narrow = TrayMenuLayout.Fit(-1800, -150, 260, 500, -1920, -200, 200, 300);
         check(narrow == (-1920, -200, 200, 300), "Oversized menus must stay inside both work-area axes.");
-        Console.WriteLine("Volume edit and tray viewport checks passed.");
+        CheckTrayIcon(check);
+        Console.WriteLine("Volume edit, tray icon and viewport checks passed.");
+    }
+
+    private static void CheckTrayIcon(Action<bool, string> check)
+    {
+        using var ico = new BinaryReader(typeof(UiInteractionChecks).Assembly.GetManifestResourceStream("app.ico")!);
+        check(ico.ReadUInt16() == 0 && ico.ReadUInt16() == 1, "The executable and tray share a Windows icon.");
+        int count = ico.ReadUInt16();
+        var frames = new List<int>();
+        for (int i = 0; i < count; ++i)
+        {
+            ico.BaseStream.Position = 6 + i * 16;
+            int width = ico.ReadByte();
+            check(ico.ReadByte() == width, "The application icon must use square frames.");
+            frames.Add(width == 0 ? 256 : width);
+        }
+        check(frames.Contains(256), "Keep a high-resolution icon for the Windows shell.");
+        foreach (int pixels in new[] { 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 80, 128, 256 })
+        {
+            check(TrayIconLayout.SourcePixels(pixels) == frames.Where(frame => frame >= pixels).Min(),
+                "The tray must use an exact or larger frame at fractional display scales.");
+            foreach (float width in new[] { 30f, 104f, 170f })
+            {
+                var ink = new System.Drawing.RectangleF(9, 20, width, 70);
+                var (scale, x, y) = TrayIconLayout.Fit(pixels, ink);
+                check(scale > 0 && ink.Width * scale < pixels && ink.Height * scale < pixels &&
+                    Math.Abs((ink.Left + ink.Right) * scale + 2 * x - pixels) < 0.001f &&
+                    Math.Abs((ink.Top + ink.Bottom) * scale + 2 * y - pixels) < 0.001f,
+                    "One to three battery digits must fit and stay centered despite font bearings.");
+            }
+        }
     }
 }

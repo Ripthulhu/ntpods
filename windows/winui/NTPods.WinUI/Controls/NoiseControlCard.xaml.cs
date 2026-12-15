@@ -191,16 +191,14 @@ public sealed partial class NoiseControlCard : UserControl
             AdaptiveColumn.Width = new GridLength(layout.AdaptiveWidth);
             AncColumn.Width = new GridLength(layout.Segment);
             AncOffBtn.Visibility = layout.OffWidth > 0 ? Visibility.Visible : Visibility.Collapsed;
-            // Measure wrapped labels at a stable width; animation only moves their centers.
-            double labelSlot = layout.Width / (layout.HasAdaptive ? 4 : 3);
             double collapsedSlot = layout.Width / (layout.HasAdaptive ? 5 : 3);
-            double labelWidth = Math.Max(0, labelSlot - 4);
+            double labelWidth = Math.Max(0, layout.LabelSlot - 4);
             if (OffLabel.Width != labelWidth)
                 OffLabel.Width = TransparencyLabel.Width = AdaptiveLabel.Width = AncLabel.Width = labelWidth;
-            OffLabelTransform.X = (layout.OffWidth - labelSlot) / 2;
-            TransparencyLabelTransform.X = layout.OffWidth + (layout.Segment - labelSlot) / 2;
-            AdaptiveLabelTransform.X = layout.AdaptiveStart + (layout.AdaptiveWidth - labelSlot) / 2;
-            AncLabelTransform.X = layout.AncStart + (layout.Segment - labelSlot) / 2;
+            OffLabelTransform.X = layout.LabelLeft(0, layout.OffWidth);
+            TransparencyLabelTransform.X = layout.LabelLeft(layout.OffWidth, layout.Segment);
+            AdaptiveLabelTransform.X = layout.LabelLeft(layout.AdaptiveStart, layout.AdaptiveWidth);
+            AncLabelTransform.X = layout.LabelLeft(layout.AncStart, layout.Segment);
             OffLabel.Opacity = !layout.HasAdaptive ? (layout.OffWidth > 0 ? 1 : 0) : layout.Width > 0
                 ? Math.Clamp((layout.OffWidth - collapsedSlot) / (layout.Width / 4 - collapsedSlot), 0, 1) : 0;
             Selection.Width = layout.Segment;

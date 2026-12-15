@@ -1,3 +1,4 @@
+using NTPods.WinUI.Controls;
 using NTPods.WinUI.Ipc;
 using NTPods.WinUI.Popup;
 
@@ -17,6 +18,9 @@ internal sealed class IslandTakeover
     private ulong _visibleLidSequence;
     private ulong _suppressedAtSequence;
     private bool? _lidOpen;
+    private (bool? Open, bool Toggle) _lastPulse;
+    private long _nearbyUntil;
+    private ulong _boardSession;
     private bool _closedWhilePlaying;
     private long _graceUntil;
     private long _playbackStartUntil;
@@ -27,10 +31,16 @@ internal sealed class IslandTakeover
     private bool _failed;
     private bool _playbackStarting;
 
-    public void ObserveSnapshot(Snapshot snapshot, long now)
+    public enum LidChange { None, Opened, Closed }
+
+    public LidChange ObserveSnapshot(Snapshot snapshot, long now)
     {
-        if (!Same(_deviceId, snapshot.DeviceId))
+        var board = snapshot.Dongle;
+        if (!Same(_deviceId, snapshot.DeviceId) || _boardSession != board.Session)
         {
+            _boardSession = board.Session;
+            _lastPulse = default;
+            _nearbyUntil = 0;
             _deviceId = snapshot.DeviceId;
             _visibleDeviceId = "";
             _visibleLidSequence = 0;
@@ -44,8 +54,23 @@ internal sealed class IslandTakeover
             _connecting = false;
             _failed = false;
         }
-        bool starting = _lidOpen != false && !snapshot.AudioOutputReady &&
-            snapshot.PlaybackMode is "aac" or "aac_eld" && snapshot.PlaybackState == "starting";
+        LidChange change = LidChange.None;
+        bool? pulse = board.LidPulse;
+        var edge = (pulse, pulse == true && board.LidOpenToggle);
+        if (pulse is bool opened && edge != _lastPulse)
+        {
+            ObserveLid(new(snapshot.DeviceId, opened, _lastLidSequence + 1), snapshot, now);
+            change = opened ? LidChange.Opened : LidChange.Closed;
+        }
+        _lastPulse = edge;
+        // A fresh audio connection can arrive even if scanning missed the next open.
+        // Do not let a lingering ready bit override a close.
+        if (board.HasLidEvents && _lidOpen == false && pulse is null && !snapshot.AudioOutputReady)
+            _lidOpen = null;
+        if (snapshot.AudioOutputReady) _nearbyUntil = 0;
+        snapshot.NearbyCaseOpen = board.HasLidEvents && !snapshot.AudioOutputReady &&
+            _lidOpen == true && (now < _nearbyUntil || _connecting && now < _connectUntil);
+        bool starting = _lidOpen != false && !snapshot.AudioOutputReady && snapshot.PlaybackState == "starting";
         if (starting && !_playbackStarting) _playbackStartUntil = now + PlaybackStartGraceMs;
         if (!starting) _playbackStartUntil = 0;
         _playbackStarting = starting;
@@ -67,17 +92,25 @@ internal sealed class IslandTakeover
             _connecting = false;
             _failed = false;
         }
+        return change;
     }
 
     // null means a stale or different-pair report; false is an accepted close with no visible island.
     public bool? ObserveLid(DaemonEvent.PairedLid lid, Snapshot? snapshot, long now)
     {
-        if (snapshot is null || !Same(lid.DeviceId, snapshot.DeviceId) || lid.Sequence <= _lastLidSequence)
+        if (snapshot is null || lid.Sequence <= _lastLidSequence)
             return null;
+        if (!Same(lid.DeviceId, snapshot.DeviceId))
+        {
+            if (snapshot.Dongle is not { Present: true, Selected: true, Ambiguous: false, PairedDeviceId: { } peer } ||
+                !Same(lid.DeviceId, peer)) return null;
+            lid = lid with { DeviceId = snapshot.DeviceId };
+        }
         _lastLidSequence = lid.Sequence;
         if (lid.LidOpen)
         {
             _lidOpen = true;
+            _nearbyUntil = now + ReconnectGraceMs + 4_000;
             if (_closedWhilePlaying && _graceUntil <= now) _graceUntil = now + ReconnectGraceMs;
             _closedWhilePlaying = false;
             return false;
@@ -124,8 +157,7 @@ internal sealed class IslandTakeover
 
     public IslandConnectState State(Snapshot snapshot, long now)
     {
-        if (snapshot.BatterySource == "ble_case" || !MayShow(snapshot) || snapshot.AudioOutputReady || snapshot.MicCaptureActive ||
-            !BatteryPresentation.IsLive(snapshot) || !BatteryPresentation.HasData(snapshot))
+        if (!MayShow(snapshot) || snapshot.AudioOutputReady || snapshot.MicCaptureActive)
             return IslandConnectState.Hidden;
         if (_connecting)
         {
@@ -133,7 +165,11 @@ internal sealed class IslandTakeover
             _connecting = false;
             _failed = true;
         }
-        if (InGrace(now)) return IslandConnectState.Hidden;
+        if (!snapshot.NearbyCaseOpen && (snapshot.BatterySource == "ble_case" ||
+            !BatteryPresentation.IsLive(snapshot) || !BatteryPresentation.HasData(snapshot)))
+            return IslandConnectState.Hidden;
+        if (InGrace(now) || DongleHealthPresentation.UsesDongle(snapshot) &&
+            SelectedDevicePresentation.ConnectCommand(snapshot) is null) return IslandConnectState.Hidden;
         return _failed ? IslandConnectState.Failed : IslandConnectState.Ready;
     }
 
@@ -168,6 +204,9 @@ internal sealed class IslandTakeover
         _deviceId = "";
         _visibleDeviceId = "";
         _lastLidSequence = 0;
+        _lastPulse = default;
+        _nearbyUntil = 0;
+        _boardSession = 0;
         _visibleLidSequence = 0;
         _suppressedAtSequence = 0;
         _lidOpen = null;

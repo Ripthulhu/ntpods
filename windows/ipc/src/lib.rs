@@ -516,6 +516,8 @@ pub struct DongleHealthState {
     pub firmware_auto_pause: bool,
     pub reconnect_automatically: Option<bool>,
     pub reconnect_policy_error: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_owned: Option<bool>,
     pub audio: Option<DongleAudioState>,
     pub performance: Option<DonglePerformanceState>,
     pub motion_status: Option<DongleMotionStatus>,

@@ -49,6 +49,14 @@ internal static class BatteryPresentation
     public static bool IsLive(Snapshot s, BatteryPart part) => RawReading(s, part).HasValue && IsLive(s)
         && (s.BatteryFreshness is null || Observation(s, part) is { Live: true, TimestampMs: not null, Present: not false });
 
+    // AACP reports changes. A quiet bud keeps its percentage, never its charging or proximity proof.
+    public static bool CurrentForDisplay(Snapshot s, BatteryPart part) => IsLive(s, part) ||
+        s.Connected && !s.LinkStale && RawReading(s, part).HasValue &&
+        Observation(s, part) is { ConnectedBud: true, Present: true, TimestampMs: > 0 };
+
+    public static bool HasCurrentReading(Snapshot s) => IsLive(s) ||
+        CurrentForDisplay(s, BatteryPart.Left) || CurrentForDisplay(s, BatteryPart.Right);
+
     public static bool ArtworkIsAvailable(Snapshot s, BatteryPart part) =>
         (part != BatteryPart.Case && s.Connected && Observation(s, part)?.Present != false) || IsLive(s, part);
 
@@ -60,15 +68,15 @@ internal static class BatteryPresentation
 
     public static bool IsCharging(Snapshot s) => Enum.GetValues<BatteryPart>().Any(part => IsCharging(s, part));
 
-    public static byte? LiveEarbudReading(Snapshot s) => LowestReading(
-        IsLive(s, BatteryPart.Left) ? s.Battery.Left : null,
-        IsLive(s, BatteryPart.Right) ? s.Battery.Right : null,
-        IsLive(s, BatteryPart.Headphone) ? s.Battery.Headphone : null);
+    public static byte? DisplayedEarbudReading(Snapshot s) => LowestReading(
+        CurrentForDisplay(s, BatteryPart.Left) ? s.Battery.Left : null,
+        CurrentForDisplay(s, BatteryPart.Right) ? s.Battery.Right : null,
+        CurrentForDisplay(s, BatteryPart.Headphone) ? s.Battery.Headphone : null);
 
     public static BatteryPart? EarbudSummaryPart(Snapshot s) =>
         new[] { BatteryPart.Left, BatteryPart.Right, BatteryPart.Headphone }
             .Where(part => Reading(s, part).HasValue)
-            .OrderByDescending(part => IsLive(s, part))
+            .OrderByDescending(part => CurrentForDisplay(s, part))
             .ThenBy(part => Reading(s, part))
             .Select(part => (BatteryPart?)part).FirstOrDefault();
 
@@ -76,7 +84,7 @@ internal static class BatteryPresentation
     {
         if (Reading(s, part) is not byte value) return "";
         string text = $"{label} {value}%".Trim();
-        return !IsLive(s) || IsLive(s, part) ? text : $"{text} ({Localize.Get("Battery.LastKnown")})";
+        return !HasCurrentReading(s) || CurrentForDisplay(s, part) ? text : $"{text} ({Localize.Get("Battery.LastKnown")})";
     }
 
     // The control session can stay connected while audio is unavailable.
@@ -93,23 +101,26 @@ internal static class BatteryPresentation
 
     public static DateTimeOffset? LastSeen(Snapshot snapshot) => LastSeen(snapshot.BatteryTimestampMs);
 
+    public static DateTimeOffset? LastSeen(Snapshot s, BatteryPart part) =>
+        LastSeen(s.BatteryFreshness is null ? s.BatteryTimestampMs : Observation(s, part)?.TimestampMs);
+
     public static string FreshnessText(Snapshot s, BatteryPart part)
     {
         if (Reading(s, part) is null) return Localize.Get("Tray_NoBatteryData");
-        if (!IsLive(s, part))
-            return LastSeen(s.BatteryFreshness is null ? s.BatteryTimestampMs : Observation(s, part)?.TimestampMs) is { } seen
+        if (!CurrentForDisplay(s, part))
+            return LastSeen(s, part) is { } seen
                 ? Localize.Get("Battery.LastSeen", seen.ToLocalTime().ToString("g"))
                 : Localize.Get("Battery.LastKnown");
         return s.Connected ? "" : Localize.Get("Battery.LiveHelp");
     }
 
     public static string FreshnessKey(Snapshot snapshot) => !HasData(snapshot) ? "Tray_NoBatteryData"
-        : !IsLive(snapshot) ? "Battery.LastKnown"
+        : !HasCurrentReading(snapshot) ? "Battery.LastKnown"
         : !snapshot.Connected ? "Battery.LiveHelp" : "";
 
     public static string FreshnessText(Snapshot snapshot)
     {
-        if (HasData(snapshot) && !IsLive(snapshot) && LastSeen(snapshot) is { } seen)
+        if (HasData(snapshot) && !HasCurrentReading(snapshot) && LastSeen(snapshot) is { } seen)
             return Localize.Get("Battery.LastSeen", seen.ToLocalTime().ToString("g"));
         string key = FreshnessKey(snapshot);
         return key.Length == 0 ? "" : Localize.Get(key);
@@ -119,7 +130,7 @@ internal static class BatteryPresentation
     {
         BatteryPart[] parts = headphone ? [BatteryPart.Headphone] : [BatteryPart.Left, BatteryPart.Right, BatteryPart.Case];
         var known = parts.Where(part => Reading(snapshot, part).HasValue).ToArray();
-        if (known.Length == 0 || known.Any(part => IsLive(snapshot, part))) return "";
+        if (known.Length == 0 || known.Any(part => CurrentForDisplay(snapshot, part))) return "";
         var labels = known.Select(part => FreshnessText(snapshot, part)).Distinct().ToArray();
         return labels.Length == 1 ? labels[0] : "";
     }
