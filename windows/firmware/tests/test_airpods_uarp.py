@@ -6,6 +6,8 @@ import pathlib
 import struct
 import sys
 import unittest
+from concurrent.futures import Future
+from contextlib import contextmanager
 from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'dongle'))
@@ -373,6 +375,7 @@ def success(value):
 class CaseFixture(Fixture):
     def __init__(self, family, source):
         super().__init__()
+        self.pending_job = None
         self.family = family
         self.routes = {0: family.buds[0], 9: family.buds[1], 17: family.case}
         self.state = {model: (OLD, ZERO) for model in self.routes.values()}
@@ -381,6 +384,30 @@ class CaseFixture(Fixture):
         self.ticket_offset = None
         self.digests = {tag: hashlib.sha384(tag).digest() for tag in case.NAMES
                         if tag != b'icnf' or family == c.PRO3}
+
+    @contextmanager
+    def clock(self):
+        # A real worker can still be waiting for CPU when the fake clock reaches the idle timeout.
+        def submit(fn, *args):
+            assert self.pending_job is None
+            job = Future()
+            self.pending_job = job, fn, args
+            return job
+
+        with super().clock(), patch.object(u, 'ThreadPoolExecutor') as pool:
+            pool.return_value.submit.side_effect = submit
+            yield
+
+    def receive(self, timeout):
+        packet = super().receive(timeout)
+        if packet is None and self.pending_job:
+            job, fn, args = self.pending_job
+            self.pending_job = None
+            try:
+                job.set_result(fn(*args))
+            except Exception as error:
+                job.set_exception(error)
+        return packet
 
     def send(self, raw):
         routed = struct.unpack_from('>H', raw, 8)[0] == 0x1b
@@ -554,6 +581,7 @@ class FamilyTests(unittest.TestCase):
                 if handle == 77:
                     result = session.install(f.source, '9B47')
                     self.assertEqual('accepted', result[c.PRO3.case].phase)
+                    self.assertEqual(.1, f.now)
                     self.assertEqual(2, len(f.writes(13)))
                     self.assertEqual(2, len(f.writes(9)))
                     self.assertEqual([(17, b'')], f.writes(10))
