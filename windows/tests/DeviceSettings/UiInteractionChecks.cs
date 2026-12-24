@@ -106,6 +106,14 @@ internal static class UiInteractionChecks
         board.OutputVolume = new() { Percent = 55, Muted = true };
         check(board.OutputVolume.Muted && SetDongleVolumeCmd.For(board, muted: false) is { Muted: false },
             "A muted physical output preserves its level and can be unmuted explicitly.");
+        board.PairToken = 0;
+        check(!board.HasOutputVolume && SetDongleVolumeCmd.For(board, muted: false) is null,
+            "A reconnect cannot unmute before it identifies the selected pair.");
+        board.PairToken = 4;
+        board.Generation = 0;
+        check(!board.HasOutputVolume && SetDongleVolumeCmd.For(board, percent: 33) is null,
+            "A stale endpoint reading cannot enable volume before the new control session.");
+        board.Generation = 7;
         board.Connected = false;
         check(!board.HasOutputVolume && SetDongleVolumeCmd.For(board, percent: 33) is null,
             "Disconnect disables controls even when a previous endpoint reading is retained.");

@@ -908,15 +908,18 @@ impl Worker {
                 if !rpc.current() || due.load(Ordering::Acquire) { return None; }
                 crate::dongle_features::audio_owner(&bytes, rpc.peer())
             });
-        if let Some((session, owned)) = reply {
-            if *self.ownership_session.get_or_insert(session) == session {
-                self.health.audio_owned = Some(owned);
-                self.publish(ctx);
-            }
-        }
-        // AVDTP Suspend can arrive before AACP relinquishes ownership. Recheck
-        // that edge once, without polling a paused player or an idle connection.
-        if fresh && (reply.is_none() || (stopped && self.health.audio_owned == Some(true))) {
+        self.record_ownership(fresh, stopped, reply);
+        self.publish(ctx);
+    }
+
+    fn record_ownership(&mut self, fresh: bool, stopped: bool, reply: Option<(u32, bool)>) {
+        let owned = reply.and_then(|(session, owned)|
+            (*self.ownership_session.get_or_insert(session) == session).then_some(owned));
+        // Start and Suspend can both precede the matching ownership update.
+        // Hold a conflicting Start reply so the island doesn't announce a false handoff.
+        let starting = fresh && self.ownership_streaming && owned == Some(false);
+        self.health.audio_owned = if starting { None } else { owned };
+        if fresh && (owned.is_none() || starting || (stopped && owned == Some(true))) {
             self.ownership_retry = Some(Instant::now() + Duration::from_millis(500));
         }
     }
@@ -2127,6 +2130,29 @@ pub fn start(ctx: Ctx) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_returns_wait_for_one_ownership_recheck_on_a_conflicting_start() {
+        for confirmed in [Some(true), Some(false), None] {
+            let mut worker = Worker { ownership_streaming: true, ..Default::default() };
+            worker.record_ownership(true, false, Some((8, false)));
+            assert_eq!(worker.health.audio_owned, None);
+            assert!(worker.ownership_retry.take().is_some());
+            worker.record_ownership(false, false, confirmed.map(|owned| (8, owned)));
+            assert_eq!(worker.health.audio_owned, confirmed);
+            assert!(worker.ownership_retry.is_none());
+        }
+        let mut worker = Worker { ownership_streaming: true, ..Default::default() };
+        worker.record_ownership(true, false, Some((8, true)));
+        assert_eq!(worker.health.audio_owned, Some(true));
+        assert!(worker.ownership_retry.is_none());
+        worker.ownership_streaming = false;
+        worker.record_ownership(true, true, Some((8, true)));
+        assert!(worker.ownership_retry.take().is_some());
+        worker.record_ownership(false, false, Some((9, false)));
+        assert_eq!(worker.health.audio_owned, None);
+        assert!(worker.ownership_retry.is_none());
+    }
 
     #[test]
     fn ownership_survives_phone_presence_but_never_an_unverified_route_change() {

@@ -597,7 +597,8 @@ pub struct DongleVolume {
 impl DongleState {
     pub fn has_usb_volume_endpoint(&self) -> bool {
         self.present && !self.ambiguous && self.selected && self.connected && self.usb_audio_available
-            && self.session != 0 && self.serial.as_deref().is_some_and(valid_dongle_serial)
+            && self.session != 0 && self.generation != 0 && self.pair_token != 0
+            && self.serial.as_deref().is_some_and(valid_dongle_serial)
     }
 }
 

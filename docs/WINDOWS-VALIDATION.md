@@ -19,6 +19,12 @@ header while connected, after disconnect and after switching boards. Opening
 the popup must leave the audio route alone. Check that the tray disables noise
 controls until the selected pair reports a current mode.
 
+Play music on the PC, switch briefly to a phone and let PC music return.
+Check for one handoff notice in each direction. Pause and resume the PC
+player on its own and check that neither notice appears. During reconnect,
+check that volume and mute stay disabled until the pair and output level
+are known. A pending slider change must expire if Windows loses the output.
+
 Check all three battery readings and ages before and after the case stops
 reporting. Verify that cached percentages stay tied to the same pair. Test
 listening controls only on supported models. For spatial audio, calibrate

@@ -58,6 +58,7 @@ impl Edit {
         let state = ctx.state.lock().unwrap();
         if ctx.shutting_down.load(Ordering::Acquire)
             || !ctx.dongle.inventory_ready()
+            || state.dongle.output_volume.is_none()
             || Target::current(&state.dongle).as_ref() != Some(&self.target)
         {
             return false;
@@ -289,6 +290,12 @@ mod tests {
             ..Default::default()
         };
         let first = Target::current(&d).unwrap();
+        d.pair_token = 0;
+        assert!(Target::current(&d).is_none());
+        d.pair_token = 5;
+        d.generation = 0;
+        assert!(Target::current(&d).is_none());
+        d.generation = 2;
         d.connected = false;
         assert!(Target::current(&d).is_none());
         d.connected = true;
@@ -303,6 +310,20 @@ mod tests {
         d.serial = Some("board-a".into());
         d.generation += 1;
         assert!(Target::current(&d).unwrap() != first);
+    }
+
+    #[test]
+    fn a_queued_edit_expires_when_endpoint_readback_is_lost() {
+        let ctx = connected_ctx();
+        let target = Target::current(&ctx.state.lock().unwrap().dongle).unwrap();
+        let edit = Edit { target, percent: Some(60), muted: Some(false) };
+        ctx.state.lock().unwrap().dongle.output_volume = None;
+        edit.apply::<()>(
+            &ctx,
+            |_| panic!("Stale volume"),
+            || panic!("Stale mute read"),
+            |_| panic!("Stale unmute"),
+        ).unwrap();
     }
 
     #[test]
@@ -479,6 +500,7 @@ mod tests {
             generation: 4,
             pair_token: 9,
             serial: Some("a".into()),
+            output_volume: Some(DongleVolume { percent: 41, muted: true }),
             present: true,
             selected: true,
             connected: true,
@@ -491,6 +513,7 @@ mod tests {
     #[test]
     fn ipc_dispatch_accepts_only_explicit_edits_for_the_current_readable_output() {
         let ctx = connected_ctx();
+        ctx.state.lock().unwrap().dongle.output_volume = None;
         let send = |session, generation, pair_token, percent, muted| {
             crate::apply_dongle_command(
                 &ctx,

@@ -105,18 +105,20 @@ Check(OperatingSystem.IsWindows(), "Named-pipe process identity tests require Wi
 {
     var session = new SnapshotChanges();
     Snapshot Report(int level, bool muted = false, uint generation = 1, bool pending = false,
-        bool mic = false, string extra = "")
+        bool mic = false, string extra = "", ulong pair = 4)
     {
         string line = $$"""
             {"event":"state","dongle":{"serial":"TEST","selected":true,"session":3,"present":true,
-            "connected":true,"usb_audio_available":true,"generation":{{generation}},
+            "connected":true,"usb_audio_available":true,"generation":{{generation}},"pair_token":{{pair}},
             "output_volume":{"percent":{{level}},"muted":{{JsonSerializer.Serialize(muted)}}},
             "pending":{{JsonSerializer.Serialize(pending)}}},"mic_available":{{JsonSerializer.Serialize(mic)}}{{extra}}}
             """;
         return ((DaemonEvent.State)Wire.ParseEvent(line, session)!).Snapshot;
     }
 
-    Check(!Report(5).VolumeOnly, "A session must start with a full refresh.");
+    Check(!Report(3, pair: 0).VolumeOnly && !Report(4, pair: 0).VolumeOnly,
+        "Endpoint updates before pair discovery must not skip the full refresh.");
+    Check(!Report(5).VolumeOnly, "A newly identified pair needs a full refresh.");
     for (int level = 6; level <= 100; level++)
         Check(Report(level).VolumeOnly, "A slider burst must not refresh unrelated controls.");
     Check(Report(100, true).VolumeOnly, "Mute changes belong to the volume card.");

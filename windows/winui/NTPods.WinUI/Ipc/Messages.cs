@@ -388,7 +388,8 @@ public sealed class DongleState
     [JsonPropertyName("usb_audio_available")] public bool UsbAudioAvailable { get; set; }
     [JsonPropertyName("output_volume")] public DongleVolume? OutputVolume { get; set; }
     [JsonIgnore] public bool HasOutputVolume => Present && !Ambiguous && Selected && Connected &&
-        UsbAudioAvailable && Session != 0 && Serial is { Length: > 0 } && OutputVolume is { Percent: <= 100 };
+        UsbAudioAvailable && Session != 0 && Generation != 0 && PairToken != 0 &&
+        Serial is { Length: > 0 } && OutputVolume is { Percent: <= 100 };
     [JsonPropertyName("paired_device_id")] public string? PairedDeviceId { get; set; }
     [JsonPropertyName("present")] public bool Present { get; set; }
     [JsonPropertyName("ambiguous")] public bool Ambiguous { get; set; }

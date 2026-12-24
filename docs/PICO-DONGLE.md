@@ -74,8 +74,8 @@ confirmed states. Firmware performs timing adjustments.
 
 ## AirPods firmware
 
-For an AirPods update, use the dongle with the USB update bridge. This preview
-targets the 0.2.0 protocol. The AirPods updater leaves the Pico firmware alone.
+For an AirPods update, use dongle firmware with the USB update bridge.
+The AirPods updater leaves the Pico firmware alone.
 It is available on the device page without enabling experimental features.
 Internet access is required to check Apple’s catalog and download updates.
 To update the Pico itself, use the [dongle UF2](https://github.com/Ripthulhu/airpods-dongle#set-up-usb-audio).
