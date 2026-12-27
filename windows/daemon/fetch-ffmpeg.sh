@@ -35,7 +35,11 @@ if ! curl -fsSL -o "$tmp/ff.zip" "$URL"; then
   exit 1
 fi
 echo "${URL_SHA256}  $tmp/ff.zip" | sha256sum -c -
-unzip -q "$tmp/ff.zip" -d "$tmp/x"
+if command -v unzip >/dev/null; then
+  unzip -q "$tmp/ff.zip" -d "$tmp/x"
+else
+  python -m zipfile -e "$tmp/ff.zip" "$tmp/x"
+fi
 root="$(find "$tmp/x" -maxdepth 1 -type d -name 'ffmpeg*' | head -1)"
 
 mkdir -p "$dest/include" "$dest/lib" "$dest/bin" "$dest/licenses"
