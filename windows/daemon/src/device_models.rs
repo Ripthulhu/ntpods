@@ -135,7 +135,6 @@ pub fn control(s: &Snapshot, id: u8, value: u32) -> bool {
                 | 0x17
                 | 0x18
                 | 0x1A
-                | 0x1B
                 | 0x1F
                 | 0x23
                 | 0x24
@@ -164,7 +163,11 @@ pub fn control(s: &Snapshot, id: u8, value: u32) -> bool {
     if id == 0x1A && ((value & 8 != 0 && !adaptive(s)) || (value & 1 != 0 && !allow_off(s))) {
         return false;
     }
-    if id == 0x2E && !adaptive(s) {
+    if id == 0x2E && (!adaptive(s)
+        || s.anc_unconfirmed
+        || s.device_controls_pending.contains_key(&0x0D)
+        || s.device_controls.get(&0x0D) != Some(&4))
+    {
         return false;
     }
     if id == 0x35 && firmware_major(&s.firmware) < 8 {
@@ -192,6 +195,70 @@ pub fn unreported_choice(s: &Snapshot, id: u8, value: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn strength_and_hold_mask_follow_the_live_modes() {
+        let mut s = device("A3063", "9B47");
+        s.device_controls.insert(0x2E, 50);
+        assert!(!control(&s, 0x2E, 42));
+        s.device_controls.insert(0x0D, 4);
+        assert!(control(&s, 0x2E, 42));
+        s.anc_unconfirmed = true;
+        assert!(!control(&s, 0x2E, 42));
+        s.anc_unconfirmed = false;
+        s.device_controls_pending.insert(0x0D, 3);
+        assert!(!control(&s, 0x2E, 42));
+        s.device_controls.insert(0x1A, 7);
+        s.allow_off_requested = Some(false);
+        assert!(control(&s, 0x1A, 14));
+        assert!(!control(&s, 0x1A, 15));
+        assert!(!control(&s, 0x1A, 8));
+    }
+
+    #[test]
+    fn single_bud_anc_requires_a_known_compatible_pair_and_a_valid_report() {
+        for (model, supported) in [("A3063", true), ("A2096", false), ("A3053", false), ("unknown", false)] {
+            let mut s = device(model, "9B47");
+            assert!(!control(&s, 0x1B, 1));
+            s.device_controls.insert(0x1B, 2);
+            assert_eq!(control(&s, 0x1B, 1), supported, "{model}");
+            s.device_controls.insert(0x1B, 3);
+            assert!(!control(&s, 0x1B, 1));
+        }
+    }
+
+    #[test]
+    fn en352_needs_a_pro_three_and_a_boolean_report() {
+        for model in ["A3063", "A3064", "A3065", "A3047", "A3454", "unknown"] {
+            let mut s = device(model, "9B47");
+            let supported = matches!(model, "A3063" | "A3064" | "A3065");
+            assert!(!control(&s, 0x37, 1));
+            for raw in [0, 3, 0x101, 2, 1] {
+                s.device_controls.insert(0x37, raw);
+                for value in [0, 1, 2, 3] {
+                    assert_eq!(
+                        control(&s, 0x37, value),
+                        supported && matches!(raw, 1 | 2) && matches!(value, 1 | 2)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gain_swipe_needs_a_supported_model_and_a_current_boolean_report() {
+        for model in ["A2931", "A3047", "A3063", "A2084", "A3053", "unknown"] {
+            let mut s = device(model, "9B47");
+            assert!(!control(&s, 0x2F, 1));
+            s.device_controls.insert(0x2F, 0x101);
+            assert!(!control(&s, 0x2F, 1));
+            s.device_controls.insert(0x2F, 2);
+            assert_eq!(control(&s, 0x2F, 1), hearing_aid(&s));
+            assert_eq!(control(&s, 0x2F, 2), hearing_aid(&s));
+            assert!(!control(&s, 0x2F, 0));
+            assert!(!control(&s, 0x2F, 3));
+        }
+    }
+
     #[test]
     fn opaque_reports_block_legacy_writes_even_for_explicit_unreported_choices() {
         let mut s = device("A3063", "9A348");

@@ -31,7 +31,8 @@ public sealed partial class TransparencyCard : UserControl
     private bool Available => Client?.IsReady == true && _snapshot.Connected && !_snapshot.LinkStale &&
         DeviceModels.Find(_snapshot.Model).CustomTransparency;
     private bool Dongle => _snapshot.Dongle.Present && _snapshot.DeviceId.StartsWith("dongle:", StringComparison.Ordinal);
-    private bool OtherBusy => _snapshot.Dongle.Health.DeviceSettingsPending || _snapshot.HeadphoneAccommodations?.Pending == true || _snapshot.HearingAidPending ||
+    private bool OtherBusy => DongleHealthPresentation.RequestedHearingMode(_snapshot) is not null ||
+        _snapshot.Dongle.Health.DeviceSettingsPending || _snapshot.HeadphoneAccommodations?.Pending == true || _snapshot.HearingAidPending ||
         _snapshot.HardwareDiagnosticsPending || _snapshot.HearingMetadataPending || _snapshot.LoudSoundReductionPending ||
         _snapshot.MicCaptureActive || _snapshot.MicUplinkActive ||
         _snapshot.MicState is not ("idle" or "unavailable") ||
@@ -46,7 +47,9 @@ public sealed partial class TransparencyCard : UserControl
             _edit.Update(new(), false);
         }
         _snapshot = s;
+        if (DongleHealthPresentation.RequestedHearingMode(s) is not null) StopEditing();
         _edit.Update(s, Available);
+        if (_edit.Dirty && _edit.Draft?.Enabled == true && !TransparencyEditState.CanEnable(s)) _edit.Cancel();
         if (!_edit.Sending) _timeout.Stop();
         Render();
         if (_edit.Dirty && !_edit.Sending) Schedule();
@@ -61,9 +64,11 @@ public sealed partial class TransparencyCard : UserControl
             bool editable = Available && !OtherBusy && (!_snapshot.TransparencyPending || _edit.Sending) && _snapshot.Transparency is not null && _edit.Baseline is not null;
             var value = _edit.Draft;
             Options.Visibility = value is null ? Visibility.Collapsed : Visibility.Visible;
-            EnableSwitch.IsEnabled = BoostSwitch.IsEnabled = editable;
-            Amplification.IsEnabled = Balance.IsEnabled = editable;
-            Tone.IsEnabled = Ambient.IsEnabled = OwnVoice.IsEnabled = editable;
+            bool canEnable = TransparencyEditState.CanEnable(_snapshot);
+            EnableSwitch.IsEnabled = editable && (value?.Enabled == true || canEnable);
+            bool tuning = editable && _edit.CanTune(_snapshot);
+            BoostSwitch.IsEnabled = Tone.IsEnabled = Ambient.IsEnabled = OwnVoice.IsEnabled = tuning;
+            Amplification.IsEnabled = Balance.IsEnabled = tuning;
             if (value is not null)
             {
                 EnableSwitch.IsOn = value.Enabled;
@@ -77,8 +82,8 @@ public sealed partial class TransparencyCard : UserControl
                 Balance.Minimum = 100 * Math.Min(-balanceLimit, balance);
                 Balance.Maximum = 100 * Math.Max(balanceLimit, balance);
                 Balance.Value = 100 * balance;
-                Amplification.IsEnabled = editable && canonical && gainLimit > -1;
-                Balance.IsEnabled = editable && canonical && balanceLimit > 0;
+                Amplification.IsEnabled = tuning && canonical && gainLimit > -1;
+                Balance.IsEnabled = tuning && canonical && balanceLimit > 0;
                 string gainHelp = canonical ? "" : Localize.Get("Transparency.CustomGainRange");
                 AutomationProperties.SetHelpText(Balance, gainHelp);
                 AutomationProperties.SetHelpText(Amplification, gainHelp);
@@ -90,11 +95,18 @@ public sealed partial class TransparencyCard : UserControl
                 BoostSwitch.IsOn = value.LeftConversationBoost && value.RightConversationBoost;
             }
             string help = Localize.Get(!Available ? "DeviceSetting.Disconnected" : busy ? "DeviceSetting.Pending" :
+                value is null ? "DeviceSetting.Unknown" :
+                !canEnable ? _snapshot.HearingAidEnabled == true ? "HearingAid.TurnOff" :
+                    _snapshot.MediaAssistEnabled == true ? "MediaAssist.TurnOff" : "DeviceSetting.Unknown" :
                 _edit.Dirty ? "DeviceSetting.Unsent" : "Transparency.Help");
+            AutomationProperties.SetHelpText(EnableSwitch, canEnable ? "" : help);
             AutomationProperties.SetHelpText(this, help);
             ToolTipService.SetToolTip(this, help);
             ErrorText.Text = _snapshot.TransparencyError ?? "";
             ErrorText.Visibility = !busy && ErrorText.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+            MissingText.Text = help;
+            MissingText.Visibility = value is null && ErrorText.Visibility != Visibility.Visible
+                ? Visibility.Visible : Visibility.Collapsed;
         }
         finally { _applying = false; }
     }
@@ -104,7 +116,8 @@ public sealed partial class TransparencyCard : UserControl
 
     private void Edit(object sender)
     {
-        if (_applying || !Available || _snapshot.Transparency is null || _snapshot.TransparencyPending && !_edit.Sending || _edit.Draft is not { } value) return;
+        if (_applying || sender is not Control { IsEnabled: true } || !Available || OtherBusy ||
+            _snapshot.Transparency is null || _snapshot.TransparencyPending && !_edit.Sending || _edit.Draft is not { } value) return;
         if (ReferenceEquals(sender, EnableSwitch)) value = value with { Enabled = EnableSwitch.IsOn };
         else if (ReferenceEquals(sender, BoostSwitch)) value = value with
             { LeftConversationBoost = BoostSwitch.IsOn, RightConversationBoost = BoostSwitch.IsOn };
@@ -139,5 +152,12 @@ public sealed partial class TransparencyCard : UserControl
         _timeout.Start();
         Render();
     }
-    public void StopEditing() { _live.Stop(); _timeout.Stop(); _edit.Cancel(); }
+    public void StopEditing()
+    {
+        _live.Stop();
+        _timeout.Stop();
+        bool reset = _edit.Dirty || _edit.Sending;
+        _edit.Cancel();
+        if (reset && IsLoaded) Render();
+    }
 }

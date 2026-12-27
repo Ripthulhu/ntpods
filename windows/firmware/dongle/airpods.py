@@ -11,11 +11,11 @@ import airpods_catalog
 from airpods_battery import read_battery_state
 # Setting IDs, value names and encodings are generated from protocol/dongle-protocol.json;
 # model gating stays in firmware.
-from dongle_protocol import FEATURES, LAYOUTS, RPC_ERRORS, SETTINGS, TOGGLE
+from dongle_protocol import FEATURES, LAYOUTS, SETTINGS, TOGGLE
 
 
 GAME_BUFFER = LAYOUTS['game_buffer']
-GAME_BUFFER_MS = {str(ms): ms for ms in GAME_BUFFER['groups']['target'].values()}
+GAME_BUFFER_MS = frozenset(GAME_BUFFER['groups']['target'].values())
 
 
 def snapshot(data):
@@ -32,6 +32,10 @@ def snapshot(data):
 
 
 class Unconfirmed(RuntimeError):
+    pass
+
+
+class OptimizedChargingRequired(RuntimeError):
     pass
 
 
@@ -61,7 +65,7 @@ class SettingsClient:
             raise Unsupported('Charge to Full requires AirPods Pro 3 running 9B47')
         setting = self.read(extended=True).get(SETTINGS['optimized-charging'][0])
         if setting is None or setting[2] != TOGGLE['on']:
-            raise RuntimeError('Optimized charging must already be reported as on')
+            raise OptimizedChargingRequired()
         start, ns = divmod(time.time_ns(), 1_000_000_000)
         end = start + 4 * 3600
         if start <= 0 or end > 0xffffffff:
@@ -80,7 +84,6 @@ class SettingsClient:
             raise Unconfirmed('Missing or invalid charge request receipt')
         if result[0] != 3:
             raise Unconfirmed(f'Charge request interrupted after {result[0]} of 3 packets. No automatic retry.')
-        return datetime.fromtimestamp(end, timezone.utc).isoformat(timespec='seconds')
 
     def restart_audio(self):
         request_id = secrets.randbelow(0xffffffff) + 1
@@ -119,41 +122,29 @@ class SettingsClient:
                     reply[3] or reply[4:] != token or reply[1] not in phase.values() or reply[1] == phase['idle']):
                 raise Unconfirmed('Audio restart returned an invalid status')
             if reply[1] == phase['submitted']:
-                source = 'USB' if reply[2] == 1 else 'Bluetooth relay'
-                return f'Audio restarted on {source}. The dongle submitted a new AAC-ELD audio packet.'
+                return
             if reply[1] == phase['cancelled']:
                 raise Unconfirmed('Audio restart cancelled because the playback route changed')
             if reply[1] == phase['unconfirmed']:
                 raise Unconfirmed('The dongle could not confirm that audio restarted')
 
     def game_buffer(self, milliseconds=None):
-        if milliseconds is not None and milliseconds not in GAME_BUFFER_MS.values():
+        if milliseconds is not None and (type(milliseconds) is not int or milliseconds not in GAME_BUFFER_MS):
             raise ValueError('Unsupported buffer target')
         if not struct.unpack_from('<H', self.status, 42)[0] & 16:
             raise Unsupported('Game buffer requires newer dongle firmware. No changes sent.')
 
         def request(*args):
             payload = bytes((FEATURES['game_buffer'], *args))
-            try:
-                reply = typed_request(self.device, payload, self.generation)
-            except RequestRejected as error:
-                if error.code == RPC_ERRORS['busy']:
-                    raise RequestRejected(error.code, 'Pause playback and microphone use, then wait for the dongle '
-                                          'to settle. If still busy, close the player or stop spatial audio.') from error
-                raise
+            reply = typed_request(self.device, payload, self.generation)
             if (len(reply) != GAME_BUFFER['size'] or reply[0] != GAME_BUFFER['version'] or
-                    reply[1] not in GAME_BUFFER_MS.values()):
+                    reply[1] not in GAME_BUFFER_MS):
                 raise RuntimeError('Malformed game-buffer response')
             return reply[1]
 
         # Probe this optional feature before writing, even on firmware that supports Game Mode.
-        try:
-            current = request()
-        except Unsupported as error:
-            raise Unsupported('Game buffer unavailable. Check dongle firmware and saved settings. No changes sent.') from error
-        if milliseconds is None:
-            return current
-        if milliseconds == current:
+        current = request()
+        if milliseconds is None or milliseconds == current:
             return current
         accepted = False
         try:
@@ -165,7 +156,7 @@ class SettingsClient:
             if not accepted and (isinstance(error, Unsupported) or
                                  isinstance(error, RequestRejected) and error.code in (1, 2, 3, 4)):
                 raise
-            raise Unconfirmed(f'Game buffer unconfirmed. {error}. Run get game-buffer before retrying.') from error
+            raise Unconfirmed('Game buffer unconfirmed') from error
         return saved
 
 

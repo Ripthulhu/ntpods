@@ -5,6 +5,55 @@ const RUN: usize = 10_000; // 100 s at each rate.
 const PAUSE: usize = 200;
 
 #[test]
+fn overflowing_loopback_cannot_poison_subsequent_audio() -> Result<()> {
+    use super::{BLOCK, Orientation};
+    let mut room = Surround::new(8, 0x63f)?;
+    let mut input = [0.; BLOCK * 8];
+    let mut output = [[0.; 2]; BLOCK];
+    for frame in input.chunks_exact_mut(8) {
+        frame[0] = f32::MAX;
+    }
+    room.render(&input, Orientation::default(), &mut output)?;
+    assert_eq!(output, [[0.; 2]; BLOCK]);
+    input.fill(0.);
+    input[1] = 0.1;
+    room.render(&input, Orientation::default(), &mut output)?;
+    assert!(output.iter().flatten().all(|v| v.is_finite()));
+    assert!(output.iter().flatten().any(|v| v.abs() > 1e-5));
+    Ok(())
+}
+
+#[test]
+fn idle_speakers_preserve_tail_and_return_with_the_current_pose() -> Result<()> {
+    use super::{BLOCK, Orientation};
+    let mut room = Surround::new(8, 0x63f)?;
+    let mut continuous = Surround::new(8, 0x63f)?;
+    for block in 0..15 {
+        let mut input = [0.; BLOCK * 8];
+        if block == 0 {
+            input[BLOCK * 8 - 1] = 0.2;
+        } else if block == 10 {
+            assert_eq!(room.pending_samples, [0; 8]);
+            input[7] = 1e-12;
+        }
+        let pose = Orientation::from_yaw(block as f32 * 5.);
+        let mut actual = [[0.; 2]; BLOCK];
+        let mut expected = [[0.; 2]; BLOCK];
+        continuous.pending_samples.fill(BLOCK);
+        continuous.render(&input, pose, &mut expected)?;
+        room.render(&input, pose, &mut actual)?;
+        assert_eq!(actual, expected, "block {block}");
+        if block == 0 {
+            assert_eq!(room.speakers[0].2.tail_size(), 0);
+        }
+        if matches!(block, 1 | 10) {
+            assert!(actual.iter().flatten().any(|&v| v != 0.));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn correlated_front_and_surround_content_keep_stereo_peaks_in_range() -> Result<()> {
     use super::{BLOCK, LiveRoom, Orientation, playout::StereoPeaks};
     for (width, yaw, hz, active) in [

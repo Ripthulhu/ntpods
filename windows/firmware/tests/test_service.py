@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import service as s
+from test_airpods_catalog import asset, plist
 
 
 class AppFlow(unittest.TestCase):
@@ -29,8 +30,8 @@ class AppFlow(unittest.TestCase):
         self.family = s.catalog.PRO3
         self.parts = {model: SimpleNamespace(active='8B41', staged=None, route=n)
                       for n, model in enumerate((*self.family.buds, self.family.case))}
-        self.check = stack.enter_context(patch.object(s.update, 'check', return_value=(
-            self.parts, self.family, SimpleNamespace(build='9B47'))))
+        selected = s.catalog.latest_asset(plist(asset('9B47')))
+        self.check = stack.enter_context(patch.object(s.update, 'check', return_value=(self.parts, self.family, selected)))
         self.install = stack.enter_context(patch.object(s.update, 'install_checked', return_value=True))
         self.notify = Mock()
 
@@ -51,6 +52,20 @@ class AppFlow(unittest.TestCase):
         self.assertEqual(self.family.case, case['versions'][0]['model'])
         self.install.assert_not_called()
         self.assertEqual(2, self.device.close.call_count)
+
+    def test_unverifiable_latest_build_is_never_offered_or_replaced_with_an_older_build(self):
+        missing_digest = asset('9B47')
+        del missing_digest['_Measurement-SHA256']
+        for newest in (missing_digest, dict(asset('9B47'), _DownloadSize=s.catalog.MAX_PACKAGE)):
+            selected = s.catalog.latest_asset(plist(asset('9B46'), newest))
+            self.check.return_value = self.parts, self.family, selected
+            for action in ('check', 'install'):
+                reply = self.run_action(action)
+                self.assertEqual(('PackageFailed', '9B47'), (reply['status'], reply['build']))
+        self.install.assert_not_called()
+        for part in self.parts.values():
+            part.active = '9B47'
+        self.assertEqual('Current', self.run_action('check')['status'])
 
     def test_selection_revalidated_before_any_operation(self):
         for changed in (dict(serial='OTHER'), dict(peer='090807060504'), dict(generation=14)):
@@ -81,9 +96,14 @@ class AppFlow(unittest.TestCase):
             session.return_value.__enter__.return_value.verify.return_value = self.parts
             for part in self.parts.values():
                 part.staged = '9B47'
-            self.assertEqual('Unconfirmed', self.run_action('verify')['status'])
+            buds = self.run_action('verify')
+            self.assertEqual('Unconfirmed', buds['status'])
+            self.assertEqual([dict(model=m, active='8B41', staged='9B47') for m in self.family.buds],
+                             buds['versions'])
             self.parts[self.family.case].active = '9B47'
-            self.assertEqual('Installed', self.run_action('verify', case=True)['status'])
+            case = self.run_action('verify', case=True)
+            self.assertEqual('Installed', case['status'])
+            self.assertEqual([dict(model=self.family.case, active='9B47', staged='9B47')], case['versions'])
             self.assertEqual('Unconfirmed', self.run_action('verify')['status'])
             self.assertEqual(2, self.install.call_count)
 
@@ -105,6 +125,14 @@ class AppFlow(unittest.TestCase):
         self.assertEqual('Unconfirmed', self.run_action('install', case=True, connection=43, retry=True)['status'])
         self.install.assert_called_once()
 
+    def test_unknown_original_connection_cannot_authorize_case_retry(self):
+        model = self.family.case
+        journal = s.update._journal(self.target, '9B47')
+        s.update._mark_apply(journal, model, (model,), receipt=b'case:' + bytes(4))
+        self.assertEqual('Unconfirmed', self.run_action('check', case=True)['status'])
+        self.assertEqual('Unconfirmed', self.run_action('install', case=True, retry=True)['status'])
+        self.install.assert_not_called()
+
     def test_interrupted_apply_does_not_trigger_automatic_retry(self):
         def interrupted(*args, progress, **kwargs):
             progress('Apply')
@@ -120,6 +148,40 @@ class AppFlow(unittest.TestCase):
             self.assertEqual([b'\x1d', b'\x1d\x1e', b'\x1d'], [c.args[1] for c in send.call_args_list])
         with patch.object(s.airpods, 'typed_request', side_effect=[b'\1\x3c', b'\1\x1e', b'\1\x3c']):
             self.assertEqual('Unverified', self.run_action('buffer', buffer=30)['status'])
+
+    def test_local_usb_timeout_never_reports_an_apple_outage_or_retries_a_write(self):
+        for replies, expected in (([TimeoutError()], 'Failed'), ([b'\1\x1e', TimeoutError()], 'Unverified'),
+                                  ([b'\1\x1e', b'\1\x3c', TimeoutError()], 'Unverified')):
+            with self.subTest(step=len(replies)), patch.object(s.airpods, 'typed_request', side_effect=replies) as send:
+                self.assertEqual(dict(status=expected), self.run_action('buffer', buffer=60))
+                self.assertEqual(len(replies), send.call_count)
+        self.device.get.side_effect = TimeoutError()
+        for action in ('buffer', 'mic', 'charge', 'restart'):
+            self.assertEqual(dict(status='Failed'), self.run_action(action))
+
+    def test_buffer_probe_skips_unchanged_target_and_rejects_invalid_input(self):
+        with patch.object(s.airpods, 'typed_request', return_value=b'\1\x3c') as send:
+            for value in (0, 40, 30.0):
+                self.assertEqual('Failed', self.run_action('buffer', buffer=value)['status'])
+            send.assert_not_called()
+            self.assertEqual(dict(status='BufferSet', buffer=60), self.run_action('buffer', buffer=60))
+            send.assert_called_once_with(self.device, b'\x1d', 13)
+
+    def test_buffer_rejection_differs_from_an_unconfirmed_write(self):
+        for replies, expected in (([s.Unsupported()], 'Unavailable'), ([b'\1\x3c', s.RequestRejected(2)], 'Busy'),
+                                  ([b'\1\x3c', b'\1\x0f', s.RequestRejected(2)], 'Unverified')):
+            with self.subTest(expected=expected), patch.object(s.airpods, 'typed_request', side_effect=replies) as send:
+                self.assertEqual(dict(status=expected), self.run_action('buffer', buffer=15))
+                self.assertEqual(len(replies), send.call_count)
+
+    def test_local_tools_recheck_connection_and_capability_before_sending(self):
+        with patch.object(s.airpods, 'typed_request') as send:
+            for flags, capabilities, result in ((1, 0x38, 'Changed'), (2, 0x38, 'Changed'), (3, 8, 'Unavailable')):
+                self.raw[7] = flags
+                self.raw[42] = capabilities
+                for action in ('buffer', 'mic', 'charge', 'restart'):
+                    self.assertEqual(dict(status=result), self.run_action(action))
+            send.assert_not_called()
 
     def test_restart_once_and_mic_metadata_only(self):
         def accept(device, payload, generation):
@@ -159,7 +221,7 @@ class AppFlow(unittest.TestCase):
                 patch.object(client, 'AttSettings') as att, patch.object(client, 'typed_request') as send:
             att.return_value.firmware_fields.return_value = ('A3064', '9B47', '')
             send.side_effect = [snapshot(client.TOGGLE['off'])]
-            self.assertEqual('Failed', self.run_action('charge')['status'])
+            self.assertEqual('ChargeRequired', self.run_action('charge')['status'])
             send.side_effect = [snapshot(client.TOGGLE['on']), b'\x02']
             self.assertEqual('Unverified', self.run_action('charge')['status'])
             self.assertEqual(3, send.call_count)

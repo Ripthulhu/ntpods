@@ -26,7 +26,7 @@
                                 Style="{StaticResource QuietButton}" HorizontalAlignment="Stretch"
                                 Content="{Binding [Spatial_Stop], Source={StaticResource Loc}}" />
                         <InfoBar x:Name="PairingError" IsOpen="False" Visibility="Collapsed" Severity="Error" Closed="PairingError_Closed" />
-                        <ContentControl x:Name="DeviceBody" IsTabStop="False" HorizontalContentAlignment="Stretch">
+                        <ContentControl x:Name="DeviceBody" Visibility="Collapsed" IsTabStop="False" HorizontalContentAlignment="Stretch">
                             <StackPanel x:Name="DeviceSections" Spacing="16">
                                 <controls:NoiseControlCard x:Name="NoiseControlCard" />
                                 <controls:VolumeCard x:Name="VolumeCard" />
@@ -40,7 +40,7 @@
                                                     <ColumnDefinition Width="Auto" />
                                                 </Grid.ColumnDefinitions>
                                                 <TextBlock Text="{Binding [DeviceControls_Playback], Source={StaticResource Loc}}" FontSize="14" TextWrapping="Wrap" VerticalAlignment="Center" />
-                                                <TextBlock x:Name="PlaybackSummary" Grid.Column="1" FontSize="14" VerticalAlignment="Center" Foreground="{ThemeResource AppleSecondaryBrush}" />
+                                                <TextBlock x:Name="PlaybackSummary" Grid.Column="1" MaxWidth="144" TextWrapping="Wrap" TextAlignment="Right" FontSize="14" VerticalAlignment="Center" Foreground="{ThemeResource AppleSecondaryBrush}" />
                                                 <FontIcon Grid.Column="2" Glyph="" FontSize="14" Foreground="{ThemeResource AppleSecondaryBrush}" />
                                             </Grid>
                                         </Button>
@@ -57,19 +57,27 @@
                                         </Button>
                                     </StackPanel>
                                 </Border>
+                                <Button x:Name="FinderButton" Tag="finder" Click="Navigate_Click" Style="{StaticResource AppleNavigationButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="16,0" MinHeight="58" AutomationProperties.Name="{Binding [NearbyFinder_Title], Source={StaticResource Loc}}">
+                                    <Grid ColumnSpacing="16">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="{Binding [NearbyFinder_Title], Source={StaticResource Loc}}" FontSize="14" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                        <FontIcon Grid.Column="1" Glyph="" FontSize="14" Foreground="{ThemeResource AppleSecondaryBrush}" />
+                                    </Grid>
+                                </Button>
                                 <controls:FeaturesCard x:Name="FeaturesCard" />
-                                <StackPanel x:Name="VolumeSections" Spacing="12">
-                                    <Button x:Name="EqualizerButton" Tag="equalizer" Click="Navigate_Click" Style="{StaticResource AppleNavigationButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="16,0" MinHeight="58" AutomationProperties.Name="{Binding [Apple_Equalizer], Source={StaticResource Loc}}">
-                                        <Grid ColumnSpacing="16">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*" />
-                                                <ColumnDefinition Width="Auto" />
-                                            </Grid.ColumnDefinitions>
-                                            <TextBlock Text="{Binding [Apple_Equalizer], Source={StaticResource Loc}}" FontSize="14" TextWrapping="Wrap" VerticalAlignment="Center" />
-                                            <FontIcon Grid.Column="1" Glyph="" FontSize="14" Foreground="{ThemeResource AppleSecondaryBrush}" />
-                                        </Grid>
-                                    </Button>
-                                </StackPanel>
+                                <Button x:Name="EqualizerButton" Tag="equalizer" Click="Navigate_Click" Style="{StaticResource AppleNavigationButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="16,0" MinHeight="58" AutomationProperties.Name="{Binding [Apple_Equalizer], Source={StaticResource Loc}}">
+                                    <Grid ColumnSpacing="16">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="{Binding [Apple_Equalizer], Source={StaticResource Loc}}" FontSize="14" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                        <FontIcon Grid.Column="1" Glyph="" FontSize="14" Foreground="{ThemeResource AppleSecondaryBrush}" />
+                                    </Grid>
+                                </Button>
                                 <StackPanel x:Name="HealthSections" Spacing="0">
                                     <TextBlock Text="{Binding [Apple_HearingHealth], Source={StaticResource Loc}}" Style="{StaticResource SectionTitle}" />
                                     <Border Style="{StaticResource Card}" Padding="0">
@@ -120,7 +128,7 @@
                                                         <ColumnDefinition Width="Auto" />
                                                     </Grid.ColumnDefinitions>
                                                     <TextBlock Text="{Binding [Apple_Left], Source={StaticResource Loc}}" FontSize="14" TextWrapping="Wrap" VerticalAlignment="Center" />
-                                                    <TextBlock x:Name="LeftHoldValue" Grid.Column="1" FontSize="14" VerticalAlignment="Center" Foreground="{ThemeResource AppleSecondaryBrush}" />
+                                                    <TextBlock x:Name="LeftHoldValue" Grid.Column="1" TextWrapping="Wrap" MaxWidth="156" TextAlignment="Right" FontSize="14" VerticalAlignment="Center" Foreground="{ThemeResource AppleSecondaryBrush}" />
                                                     <FontIcon Grid.Column="2" Glyph="" FontSize="14" Foreground="{ThemeResource AppleSecondaryBrush}" />
                                                 </Grid>
                                             </Button>
@@ -133,10 +141,50 @@
                                                         <ColumnDefinition Width="Auto" />
                                                     </Grid.ColumnDefinitions>
                                                     <TextBlock Text="{Binding [Apple_Right], Source={StaticResource Loc}}" FontSize="14" TextWrapping="Wrap" VerticalAlignment="Center" />
-                                                    <TextBlock x:Name="RightHoldValue" Grid.Column="1" FontSize="14" VerticalAlignment="Center" Foreground="{ThemeResource AppleSecondaryBrush}" />
+                                                    <TextBlock x:Name="RightHoldValue" Grid.Column="1" TextWrapping="Wrap" MaxWidth="156" TextAlignment="Right" FontSize="14" VerticalAlignment="Center" Foreground="{ThemeResource AppleSecondaryBrush}" />
                                                     <FontIcon Grid.Column="2" Glyph="" FontSize="14" Foreground="{ThemeResource AppleSecondaryBrush}" />
                                                 </Grid>
                                             </Button>
+                                        </StackPanel>
+                                    </Border>
+                                </StackPanel>
+                                <StackPanel x:Name="TriplePressGroup" Visibility="Collapsed">
+                                    <TextBlock Text="{Binding [Stem_TriplePress], Source={StaticResource Loc}}" Style="{StaticResource SectionTitle}" />
+                                    <Border Style="{StaticResource Card}" Padding="0">
+                                        <StackPanel x:Name="StemRows">
+                                            <Grid x:Name="StemSwitchRow" Background="Transparent" Padding="16,15" ColumnSpacing="12" MinHeight="58">
+                                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                                <StackPanel VerticalAlignment="Center" Spacing="4">
+                                                    <TextBlock Text="{Binding [Stem_Shortcuts], Source={StaticResource Loc}}" FontSize="14" TextWrapping="Wrap" />
+                                                    <TextBlock Text="{Binding [Stem_Help], Source={StaticResource Loc}}" FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource AppleSecondaryBrush}" />
+                                                </StackPanel>
+                                                <ToggleSwitch x:Name="StemSwitch" Grid.Column="1" Style="{StaticResource SettingToggle}" Toggled="StemSwitch_Toggled"
+                                                              AutomationProperties.Name="{Binding [Stem_Shortcuts], Source={StaticResource Loc}}" />
+                                            </Grid>
+                                            <Border Style="{StaticResource InsetDivider}" />
+                                            <Grid Padding="16,12" ColumnSpacing="12" MinHeight="58">
+                                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="3*" MaxWidth="244" /></Grid.ColumnDefinitions>
+                                                <TextBlock Text="{Binding [Apple_Left], Source={StaticResource Loc}}" VerticalAlignment="Center" TextWrapping="Wrap" FontSize="14" />
+                                                <ComboBox x:Name="LeftStemAction" Grid.Column="1" HorizontalAlignment="Stretch" VerticalAlignment="Center"
+                                                          SelectionChanged="StemAction_Changed" AutomationProperties.Name="{Binding [Stem_Left], Source={StaticResource Loc}}">
+                                                    <ComboBoxItem><TextBlock Text="{Binding [Stem_Previous], Source={StaticResource Loc}}" TextWrapping="Wrap" /></ComboBoxItem>
+                                                    <ComboBoxItem><TextBlock Text="{Binding [Apple_HearingAid], Source={StaticResource Loc}}" TextWrapping="Wrap" /></ComboBoxItem>
+                                                    <ComboBoxItem><TextBlock Text="{Binding [FeatureCaSwitch_Header], Source={StaticResource Loc}}" TextWrapping="Wrap" /></ComboBoxItem>
+                                                </ComboBox>
+                                            </Grid>
+                                            <Border Style="{StaticResource InsetDivider}" />
+                                            <Grid Padding="16,12" ColumnSpacing="12" MinHeight="58">
+                                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="3*" MaxWidth="244" /></Grid.ColumnDefinitions>
+                                                <TextBlock Text="{Binding [Apple_Right], Source={StaticResource Loc}}" VerticalAlignment="Center" TextWrapping="Wrap" FontSize="14" />
+                                                <ComboBox x:Name="RightStemAction" Grid.Column="1" HorizontalAlignment="Stretch" VerticalAlignment="Center"
+                                                          SelectionChanged="StemAction_Changed" AutomationProperties.Name="{Binding [Stem_Right], Source={StaticResource Loc}}">
+                                                    <ComboBoxItem><TextBlock Text="{Binding [Stem_Previous], Source={StaticResource Loc}}" TextWrapping="Wrap" /></ComboBoxItem>
+                                                    <ComboBoxItem><TextBlock Text="{Binding [Apple_HearingAid], Source={StaticResource Loc}}" TextWrapping="Wrap" /></ComboBoxItem>
+                                                    <ComboBoxItem><TextBlock Text="{Binding [FeatureCaSwitch_Header], Source={StaticResource Loc}}" TextWrapping="Wrap" /></ComboBoxItem>
+                                                </ComboBox>
+                                            </Grid>
+                                            <TextBlock x:Name="StemSaveError" Visibility="Collapsed" Text="{Binding [Stem_SaveFailed], Source={StaticResource Loc}}"
+                                                       Margin="16,0,16,15" TextWrapping="Wrap" FontSize="14" AutomationProperties.LiveSetting="Polite" Foreground="{ThemeResource SystemFillColorCriticalBrush}" />
                                         </StackPanel>
                                     </Border>
                                 </StackPanel>
@@ -168,9 +216,11 @@
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
                                         <TextBlock Text="{Binding [Apple_MicrophoneMode], Source={StaticResource Loc}}" FontSize="14" TextWrapping="Wrap" VerticalAlignment="Center" />
-                                        <FontIcon Grid.Column="1" Glyph="" FontSize="14" Foreground="{ThemeResource AppleSecondaryBrush}" />
+                                        <TextBlock x:Name="MicrophoneSummary" Grid.Column="1" MaxWidth="144" TextWrapping="Wrap" TextAlignment="Right" FontSize="14" VerticalAlignment="Center" Foreground="{ThemeResource AppleSecondaryBrush}" />
+                                        <FontIcon Grid.Column="2" Glyph="" FontSize="14" Foreground="{ThemeResource AppleSecondaryBrush}" />
                                     </Grid>
                                 </Button>
                                 <Border x:Name="SleepGroup" Style="{StaticResource Card}" Padding="16,0">
@@ -190,19 +240,9 @@
                                     </Grid>
                                 </Button>
                                 <Border x:Name="OffListeningGroup" Style="{StaticResource Card}" Padding="0">
-                                    <ContentControl x:Name="OffListeningHost" HorizontalContentAlignment="Stretch" />
+                                    <ContentControl x:Name="OffListeningHost" IsTabStop="False" HorizontalContentAlignment="Stretch" />
                                 </Border>
                                 <StackPanel x:Name="ExtraSections" Spacing="16">
-                                    <Button x:Name="FinderButton" Tag="finder" Click="Navigate_Click" Style="{StaticResource AppleNavigationButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="16,0" MinHeight="58" AutomationProperties.Name="{Binding [NearbyFinder_Title], Source={StaticResource Loc}}">
-                                        <Grid ColumnSpacing="16">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*" />
-                                                <ColumnDefinition Width="Auto" />
-                                            </Grid.ColumnDefinitions>
-                                            <TextBlock Text="{Binding [NearbyFinder_Title], Source={StaticResource Loc}}" FontSize="14" TextWrapping="Wrap" VerticalAlignment="Center" />
-                                            <FontIcon Grid.Column="1" Glyph="" FontSize="14" Foreground="{ThemeResource AppleSecondaryBrush}" />
-                                        </Grid>
-                                    </Button>
                                     <Button x:Name="CaseButton" Tag="case" Click="Navigate_Click" Style="{StaticResource AppleNavigationButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="16,0" MinHeight="58" AutomationProperties.Name="{Binding [NearbyCase_Title], Source={StaticResource Loc}}">
                                         <Grid ColumnSpacing="16">
                                             <Grid.ColumnDefinitions>
@@ -260,7 +300,7 @@
                         </ContentControl>
                         <controls:DongleCard x:Name="DongleCard" />
                     </StackPanel>
-                    <ContentControl x:Name="DetailSections" Visibility="Collapsed" HorizontalContentAlignment="Stretch">
+                    <ContentControl x:Name="DetailSections" IsTabStop="False" Visibility="Collapsed" HorizontalContentAlignment="Stretch">
                         <StackPanel Spacing="16">
                             <StackPanel x:Name="RecorderPage" Spacing="16" Visibility="Collapsed">
                                 <controls:MicCard x:Name="MicCard" />
@@ -290,8 +330,11 @@
                                 <controls:HearingAidCard x:Name="HearingAidCard" />
                             </StackPanel>
                             <StackPanel x:Name="ProtectionPage" Spacing="16" Visibility="Collapsed">
-                                <Border Style="{StaticResource Card}" Padding="16">
-                                    <ContentControl x:Name="ProtectionHost" HorizontalContentAlignment="Stretch" />
+                                <Border x:Name="LoudSoundReductionGroup" Style="{StaticResource Card}" Padding="16">
+                                    <ContentControl x:Name="ProtectionHost" IsTabStop="False" HorizontalContentAlignment="Stretch" />
+                                </Border>
+                                <Border x:Name="En352Group" Style="{StaticResource Card}" Padding="16,0" Visibility="Collapsed">
+                                    <StackPanel x:Name="En352Rows" />
                                 </Border>
                             </StackPanel>
                             <StackPanel x:Name="AccessibilityPage" Spacing="16" Visibility="Collapsed">
@@ -301,10 +344,12 @@
                                 <Border x:Name="HoldDurationGroup" Style="{StaticResource Card}" Padding="16,0">
                                     <StackPanel x:Name="HoldDurationRows" />
                                 </Border>
-                                <TextBlock Text="{Binding [NoiseControlTitle_Text], Source={StaticResource Loc}}" Style="{StaticResource SectionTitle}" />
-                                <Border x:Name="OneBudGroup" Style="{StaticResource Card}" Padding="16,0">
-                                    <StackPanel x:Name="OneBudRows" />
-                                </Border>
+                                <StackPanel x:Name="OneBudGroup">
+                                    <TextBlock Text="{Binding [NoiseControlTitle_Text], Source={StaticResource Loc}}" Style="{StaticResource SectionTitle}" />
+                                    <Border Style="{StaticResource Card}" Padding="16,0">
+                                        <StackPanel x:Name="OneBudRows" />
+                                    </Border>
+                                </StackPanel>
                                 <Button x:Name="AccommodationsButton" Tag="accommodations" Click="Navigate_Click" Style="{StaticResource AppleNavigationButton}" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Padding="16,0" MinHeight="58" AutomationProperties.Name="{Binding [Accommodations_Title], Source={StaticResource Loc}}">
                                     <Grid ColumnSpacing="16">
                                         <Grid.ColumnDefinitions>
@@ -357,9 +402,11 @@
                                         <Border Style="{StaticResource InsetDivider}" Margin="0" />
                                         <TextBlock Text="{Binding [DeviceInfoFirmware_Text], Source={StaticResource Loc}}" FontSize="16" />
                                         <TextBlock x:Name="AboutFirmware" TextWrapping="Wrap" />
-                                        <TextBlock Text="{Binding [DeviceInfoSerial_Text], Source={StaticResource Loc}}" FontSize="16" />
-                                        <TextBox x:Name="AboutSerial" IsReadOnly="True" Visibility="Collapsed" />
-                                        <Button x:Name="RevealSerialButton" Content="{Binding [SettingsRevealSerial_Content], Source={StaticResource Loc}}" Click="RevealSerial_Click" />
+                                        <StackPanel x:Name="AboutSerialGroup" Spacing="16" Visibility="Collapsed">
+                                            <TextBlock Text="{Binding [DeviceInfoSerial_Text], Source={StaticResource Loc}}" FontSize="16" />
+                                            <ToggleButton x:Name="RevealSerialButton" Content="{Binding [SettingsRevealSerial_Content], Source={StaticResource Loc}}" Checked="RevealSerial_Toggled" Unchecked="RevealSerial_Toggled" />
+                                            <TextBox x:Name="AboutSerial" IsReadOnly="True" Visibility="Collapsed" AutomationProperties.Name="{Binding [DeviceInfoSerial_Text], Source={StaticResource Loc}}" />
+                                        </StackPanel>
                                     </StackPanel>
                                 </Border>
                             </StackPanel>

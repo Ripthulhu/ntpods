@@ -5,7 +5,7 @@
 | USB control, audio, motion and accessory updates | [Protocol map](../../docs/AIRPODS-PROTOCOL.md) |
 | How WinUI talks to the daemon | [Named pipes](daemon-ipc/PLAN.md) |
 | How the update helper talks to WinUI and the Pico | [Firmware helper](../firmware/README.md) |
-| Working with existing AirPods captures | [Packet discovery](aap-packet-discovery.md) |
+| Working with existing AirPods captures | [Packet discovery](aap-packet-discovery.md) and [research index](../../docs/research/README.md) |
 | Building and checking a change | [Developer guide](../../CONTRIBUTING.md) |
 
 The old [microphone](https://github.com/Ripthulhu/ntpods/blob/93419b876d5cb438c8b589fdeff7f51cce948c96/windows/docs/hires-mic/PLAN.md)

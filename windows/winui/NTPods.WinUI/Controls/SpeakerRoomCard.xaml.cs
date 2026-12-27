@@ -23,6 +23,7 @@ public sealed partial class SpeakerRoomCard : UserControl
     private readonly DispatcherTimer _save = new() { Interval = TimeSpan.FromMilliseconds(350) };
     private readonly DispatcherTimer _send = new() { Interval = TimeSpan.FromMilliseconds(60) };
     private bool _sync = true;
+    private bool _saveFailed;
     private RoomFrame? _frame;
     private readonly SpeakerSelection _selection = new();
     internal event Action<string>? LayoutChanged;
@@ -63,7 +64,10 @@ public sealed partial class SpeakerRoomCard : UserControl
     private void Flush()
     {
         _save.Stop();
-        AppSettings.SaveSpatialRoom(_room.Mask, Command);
+        bool failed = !AppSettings.SaveSpatialRoom(_room.Mask, Command);
+        if (_saveFailed == failed) return;
+        _saveFailed = failed;
+        if (IsLoaded) Draw();
     }
 
     private void Rebuild()
@@ -373,6 +377,7 @@ public sealed partial class SpeakerRoomCard : UserControl
         var activeNames = SpatialRoomLayout.Channels.Where(c => ((_frame?.Active ?? 0) & (1 << c.Bit)) != 0).Select(c => c.Label);
         var activity = _frame == null ? Localize.Get("Room_Preview") : _frame.Active == 0
             ? Localize.Get("Room_Quiet") : Localize.Get("Room_Active", string.Join(" · ", activeNames));
+        if (_saveFailed) activity += Environment.NewLine + Localize.Get("Settings.SaveFailed");
         if (ActivityLabel.Text != activity) ActivityLabel.Text = activity;
     }
 

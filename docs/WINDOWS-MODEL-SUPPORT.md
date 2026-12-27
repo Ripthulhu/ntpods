@@ -9,8 +9,8 @@ the model. Hardware checks cover a smaller set.
 
 **Standard** covers noise control without an Adaptive selector. **Adaptive**
 means the catalog also permits Adaptive. **Transparency** in the hearing
-column means the separate Custom Transparency settings. A dash means the
-corresponding feature has no mapping in this build.
+column covers [Headphone Accommodations and Custom Transparency](WINDOWS-FEATURES.md#hearing-settings).
+A dash means this build has no mapping for the feature.
 
 | Family | Model numbers | Listening modes | Hearing controls | Update catalog |
 | --- | --- | --- | --- | --- |
@@ -38,10 +38,26 @@ case signing still need verification on the target hardware.
 
 ## Features with narrower support
 
+- [Loud Sound Reduction](WINDOWS-FEATURES.md#hearing-settings) requires Pro 2
+  or Pro 3 and dongle firmware with settings leases. The switch appears
+  after the AirPods report a valid value. USB operation still needs a live check.
+- **Equalizer** requires AirPods 4, AirPods 5, Pro 2, Pro 3 or Max 2 on
+  AirPods firmware 9 or later. The dongle must supply a current EQ report.
+  Model eligibility alone does not establish hardware support.
+- [Find nearby](WINDOWS-FEATURES.md#find-nearby) can identify the
+  matching charging case and request keep-awake on AirPods Pro 3 with
+  firmware 9B47. Earbud search uses a separate paired identity.
 - The [spatial room](PICO-DONGLE.md#spatial-audio) currently accepts A3063,
   A3064 and A3065. The shared catalog also describes motion hardware in
   other families. The Windows renderer requires a compatible USB motion
-  report and a calibration for the reporting bud.
+  report. Calibrate each reporting bud for full motion. Horizontal turns can
+  still work before tilt calibration.
+- [Heart rate](WINDOWS-FEATURES.md#heart-rate) requires Pro 3 on 9-series
+  firmware and a successful USB support check. Live delivery is unverified.
+- [Game Mode](PICO-DONGLE.md#dongle-tools) requires Pro 3 with firmware
+  major 8 or later, AAC-ELD and Bluetooth delay reporting.
+- [Hardware checks](WINDOWS-FEATURES.md#hardware-checks) can read saved
+  results on Pro 2 and Pro 3. Starting an in-case check requires Pro 3 on 9A348.
 - **Charge to Full** and **Save hearing profile** use the Pro 3 / 9B47
   workflow in [Dongle tools](PICO-DONGLE.md#dongle-tools).
 - Listening controls, microphone support and codec availability depend on

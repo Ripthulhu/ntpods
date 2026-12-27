@@ -12,8 +12,11 @@ public sealed partial class NearbyFinderCard : UserControl
     private readonly NearbyFinderPresentation _presentation = new();
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(1) };
     private DaemonClient? _client;
-    private string _deviceId = "";
-    private string? _errorKey;
+    private string? _model;
+    private bool _foreground;
+    private bool _rendering;
+    private bool _startFailed;
+    public string DeviceId => _presentation.DeviceId;
 
     public DaemonClient? Client
     {
@@ -23,24 +26,14 @@ public sealed partial class NearbyFinderCard : UserControl
             if (ReferenceEquals(_client, value)) return;
             ResetSession();
             _client = value;
-            Render();
         }
     }
 
     public NearbyFinderCard()
     {
         InitializeComponent();
-        _timer.Tick += (_, _) =>
-        {
-            if (_presentation.ExpireStart(Environment.TickCount64) is { } target)
-            {
-                SendStop(target);
-                _errorKey = "NearbyFinder.StartFailed";
-                Client?.RequestState();
-            }
-            Render();
-        };
-        Loaded += (_, _) => { Loc.Instance.PropertyChanged += LanguageChanged; Render(); };
+        _timer.Tick += (_, _) => Pulse();
+        Loaded += (_, _) => { Loc.Instance.PropertyChanged += LanguageChanged; Pulse(); };
         Unloaded += (_, _) => { Stop(); Loc.Instance.PropertyChanged -= LanguageChanged; };
         Render();
     }
@@ -52,21 +45,34 @@ public sealed partial class NearbyFinderCard : UserControl
 
     public void Update(Snapshot snapshot)
     {
-        SendStop(_presentation.Update(snapshot, Environment.TickCount64));
-        if (!string.Equals(_deviceId, snapshot.DeviceId, StringComparison.OrdinalIgnoreCase))
+        var model = DeviceArt.ResolveModel(snapshot.Model, snapshot.DeviceId == DeviceId ? _model : null, null);
+        if (_model != model)
         {
-            Stop();
-            _errorKey = null;
+            _model = model;
+            bool headphone = DeviceModels.Find(model).Headphone;
+            ArtworkTransitions.SetSource(BudsImage, DeviceArt.IslandImage(model, headphone));
+            ArtworkTransitions.SetSource(CaseImage, headphone ? null : DeviceArt.SettingsCaseImage(model));
+            CaseDivider.Visibility = CaseRow.Visibility = headphone ? Visibility.Collapsed : Visibility.Visible;
         }
-        _deviceId = snapshot.DeviceId;
-        Render();
+        SendStop(_presentation.Update(snapshot, Environment.TickCount64));
+        if (_foreground) Pulse();
+    }
+
+    public void SetForeground(bool active)
+    {
+        if (_foreground == active) return;
+        if (!active) { Stop(); return; }
+        _foreground = true;
+        _timer.Start();
+        Pulse();
     }
 
     public void Stop()
     {
-        SendStop(_presentation.Stop());
+        _foreground = false;
         _timer.Stop();
-        Panel.IsExpanded = false;
+        SendStop(_presentation.Stop());
+        _startFailed = false;
         Render();
     }
 
@@ -74,7 +80,7 @@ public sealed partial class NearbyFinderCard : UserControl
     {
         Stop();
         _presentation.Reset();
-        _errorKey = null;
+        _model = null;
         Render();
     }
 
@@ -83,43 +89,67 @@ public sealed partial class NearbyFinderCard : UserControl
         if (target is not null) Client?.Send(new StopNearbyFinderCmd { DeviceId = target });
     }
 
-    private void Panel_Expanding(Expander sender, ExpanderExpandingEventArgs args)
+    private void Pulse()
     {
-        _timer.Start();
+        if (!_foreground || !IsLoaded) return;
+        long now = Environment.TickCount64;
+        if (_presentation.ExpireEdit(now)) Client?.RequestState();
+        if (_presentation.StartDue(Client?.IsReady == true, now))
+        {
+            _startFailed = Client?.Send(new StartNearbyFinderCmd { DeviceId = DeviceId }) != true;
+            _presentation.Started(now, !_startFailed);
+        }
         Render();
     }
 
-    private void Panel_Collapsed(Expander sender, ExpanderCollapsedEventArgs args) => Stop();
-
-    private void StartStop_Click(object sender, RoutedEventArgs args)
+    private void AwakeSwitch_Toggled(object sender, RoutedEventArgs args)
     {
-        _errorKey = null;
-        if (_presentation.Target is not null) SendStop(_presentation.Stop());
-        else if (_presentation.CanStart(Client?.IsReady == true))
-        {
-            if (Client?.Send(new StartNearbyFinderCmd { DeviceId = _deviceId }) == true)
-                _presentation.Started(Environment.TickCount64);
-            else _errorKey = "NearbyFinder.StartFailed";
-        }
+        if (_rendering || !_foreground || Client?.IsReady != true) return;
+        bool value = AwakeSwitch.IsOn;
+        if (_presentation.BeginEdit(value, Environment.TickCount64) is { } edit &&
+            !Client.SetCompanionPreference("case_keep_awake", value, edit.DeviceId, edit.RequestId))
+            _presentation.FailEdit(edit.RequestId);
+        Render();
+    }
+
+    public void CompletePreference(DaemonEvent.CommandResult result)
+    {
+        if (result.Command != "companion_set_preference" || result.Ok) return;
+        _presentation.FailEdit(result.RequestId);
         Render();
     }
 
     private void Render()
     {
         long now = Environment.TickCount64;
-        bool ready = Client?.IsReady == true;
-        bool searching = _presentation.Target is not null;
-        StatusText.Text = Localize.Get(_presentation.StatusKey(ready, now));
-        SignalBar.Value = _presentation.Signal;
-        SignalBar.Opacity = _presentation.Fresh(now) ? 1 : 0.4;
-        string trend = _presentation.TrendKey(now);
-        TrendText.Text = trend.Length > 0 ? Localize.Get(trend) : "";
-        LastHeardText.Text = _presentation.LastHeardText(now);
-        ActionText.Text = Localize.Get(searching ? "NearbyFinder.Stop" : "NearbyFinder.Start");
-        StartStopButton.IsEnabled = searching || _presentation.CanStart(ready);
-        AutomationProperties.SetName(StartStopButton, ActionText.Text);
-        AutomationProperties.SetHelpText(SignalBar, string.Join(". ", new[] { StatusText.Text, TrendText.Text, LastHeardText.Text }.Where(s => s.Length > 0)));
-        ErrorText.Text = _errorKey is null ? "" : Localize.Get(_errorKey);
-        ErrorText.Visibility = _errorKey is null ? Visibility.Collapsed : Visibility.Visible;
+        bool ready = _foreground && Client?.IsReady == true;
+        bool guiding = ready && _presentation.Target != null && !_presentation.Starting;
+        RenderSignal(_presentation.Buds, _presentation.StatusKey(ready, now), guiding, now, BudsValue, BudsBar, BudsStatus, BudsAge);
+        RenderSignal(_presentation.Case, _presentation.StatusKey(ready, now, true), guiding, now, CaseValue, CaseBar, CaseStatus, CaseAge);
+        Instructions.Text = Localize.Get("NearbyFinder.Description") +
+            (guiding && _presentation.ForegroundAwake ? " " + Localize.Get("NearbyFinder.Foreground") : "");
+        AwakeGroup.Visibility = _presentation.Supported || _presentation.KeepAwake ? Visibility.Visible : Visibility.Collapsed;
+        AwakeStatus.Text = _presentation.AwakeText(now);
+        AutomationProperties.SetHelpText(AwakeSwitch, AwakeStatus.Text);
+        _rendering = true;
+        try { AwakeSwitch.IsOn = _presentation.KeepAwake; }
+        finally { _rendering = false; }
+        AwakeSwitch.IsEnabled = ready && _presentation.CanEdit;
+        ErrorText.Text = _presentation.SaveFailed ? Localize.Get("NearbyFinder.SaveFailed") :
+            _startFailed ? Localize.Get("NearbyFinder.StartFailed") : "";
+        ErrorText.Visibility = ErrorText.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private static void RenderSignal(NearbySignal signal, string statusKey, bool guiding, long now,
+        TextBlock value, ProgressBar bar, TextBlock status, TextBlock age)
+    {
+        short? rssi = guiding ? signal.Reading(now) : null;
+        value.Text = rssi.HasValue ? $"{rssi} dBm" : "—";
+        bar.Value = guiding ? signal.Strength(now) : 0;
+        status.Text = Localize.Get(statusKey);
+        string trend = guiding ? signal.TrendKey(now) : "";
+        string last = guiding ? signal.LastHeardText(now) : "";
+        age.Text = trend.Length == 0 ? last : $"{Localize.Get(trend)} · {last}";
+        AutomationProperties.SetHelpText(bar, $"{status.Text}. {age.Text}");
     }
 }

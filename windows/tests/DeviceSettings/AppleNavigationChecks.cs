@@ -28,8 +28,32 @@ internal static class AppleNavigationChecks
         var named = page.Descendants().Where(e => e.Attribute(x + "Name") is not null).ToArray();
         check(named.Select(e => (string)e.Attribute(x + "Name")!).Distinct().Count() == named.Length,
             "Device navigation must keep one instance of each named control.");
+        foreach (var side in new[] { "Left", "Right" })
+        {
+            var picker = named.Single(e => (string?)e.Attribute(x + "Name") == side + "StemAction");
+            check(((string?)picker.Attribute("AutomationProperties.Name"))?.Contains($"[Stem_{side}]") == true &&
+                picker.Descendants().Attributes("Text").Select(a => a.Value).SequenceEqual(
+                    new[] { "Stem_Previous", "Apple_HearingAid", "FeatureCaSwitch_Header" }.Select(key =>
+                        $"{{Binding [{key}], Source={{StaticResource Loc}}}}")),
+                "Each triple press needs a distinct accessible name and its actions in selection order.");
+        }
         var source = File.ReadAllText(Path.Combine(ui, "Pages", "DevicePage.xaml.cs"));
+        var window = File.ReadAllText(Path.Combine(ui, "MainWindow.xaml.cs"));
+        check(window.Contains("VirtualKey.Left, Modifiers = VirtualKeyModifiers.Menu, ScopeOwner = SettingsView") &&
+            window.Contains("VirtualKey.GoBack, ScopeOwner = SettingsView"),
+            "The Settings Back shortcuts must be scoped to Settings so they cannot intercept device navigation.");
         var routes = Regex.Matches(source, "\\[\"([^\"]+)\"\\] = ").Select(m => m.Groups[1].Value).ToHashSet();
+        foreach (var route in routes)
+            check(SelectedDevicePresentation.DetailAvailable(route, true, true, true) &&
+                !SelectedDevicePresentation.DetailAvailable(route, false, true, true),
+                $"An open {route} page must close when its navigation row disappears.");
+        check(!SelectedDevicePresentation.DetailAvailable("left", true, false, true) &&
+            !SelectedDevicePresentation.DetailAvailable("right", true, false, true) &&
+            !SelectedDevicePresentation.DetailAvailable("transparency", true, true, false) &&
+            SelectedDevicePresentation.DetailAvailable("about", true, false, false) &&
+            source.Contains("SelectedDevicePresentation.DetailAvailable(_page, origin?.Visibility") &&
+            source.Contains("DeviceSettingsCard.ShowHoldSide(_page == \"right\")"),
+            "Recheck the active group and required hold pickers after reports change on the same pair.");
         foreach (var button in page.Descendants().Where(e => e.Name.LocalName == "Button" && e.Attribute("Tag") is not null))
         {
             check((string)button.Attribute("Tag")! == "rename" || routes.Contains((string)button.Attribute("Tag")!),
@@ -38,6 +62,23 @@ internal static class AppleNavigationChecks
                 "Device navigation must use the filled Apple list appearance.");
         }
         var sections = named.Single(e => (string?)e.Attribute(x + "Name") == "DeviceSections");
+        check(source.Contains("_identity.Update(presentation)") && source.Contains("_identity.SwitchedDevice") &&
+            source.Contains("VirtualKey.GoBack") && source.Contains("VirtualKeyModifiers.Menu") &&
+            source.Contains("_history.Push((_page, PageScrollViewer.VerticalOffset, origin))") &&
+            source.Contains("ShowPage(previous.Route, true, previous.Offset, previous.Origin)"),
+            "USB subpages must follow the presented pair and restore the previous control and scroll offset on Back.");
+        foreach (var (summary, button) in new[] { ("PlaybackSummary", "PlaybackButton"), ("MicrophoneSummary", "MicrophoneButton") })
+        {
+            var text = named.Single(e => (string?)e.Attribute(x + "Name") == summary);
+            check((string?)text.Attribute("TextWrapping") == "Wrap" && text.Attribute("MaxWidth") is not null &&
+                text.Ancestors().Any(e => (string?)e.Attribute(x + "Name") == button) &&
+                source.Contains($"AutomationProperties.SetHelpText({button}, {summary}.Text)"),
+                "Translated device summaries must wrap on narrow screens and be available to assistive technology.");
+        }
+        check(named.Single(e => (string?)e.Attribute(x + "Name") == "RevealSerialButton").Ancestors()
+            .Any(e => (string?)e.Attribute(x + "Name") == "AboutSerialGroup" && (string?)e.Attribute("Visibility") == "Collapsed") &&
+            source.Contains("AboutSerialGroup.Visibility = string.IsNullOrWhiteSpace(presentation.Serial)"),
+            "About must hide the reveal action when the selected device has no serial number.");
         var offlineStop = named.Single(e => (string?)e.Attribute(x + "Name") == "OfflineSpatialStop");
         check(offlineStop.Ancestors().Any(e => (string?)e.Attribute(x + "Name") == "MainSections") &&
               !offlineStop.Ancestors().Any(e => (string?)e.Attribute(x + "Name") == "DeviceBody") &&
@@ -50,10 +91,32 @@ internal static class AppleNavigationChecks
             .Select(e => (string?)e.Attribute("Tag")).SequenceEqual(["playback", "headtracking"]),
             "Playback and spatial audio share the next group, in keyboard navigation order.");
         var settingsPage = XDocument.Load(Path.Combine(ui, "Pages", "SettingsPage.xaml"));
+        check((string?)settingsPage.Descendants().Single(e => (string?)e.Attribute(x + "Name") == "SerialText").Attribute("Visibility") == "Collapsed" &&
+            named.Single(e => (string?)e.Attribute(x + "Name") == "RevealSerialButton").Name.LocalName == "ToggleButton" &&
+            named.Single(e => (string?)e.Attribute(x + "Name") == "AboutSerial").Attribute("AutomationProperties.Name") != null,
+            "Serial numbers start hidden from assistive technology and About exposes both the toggle state and field label.");
+        foreach (var host in new[] { "DeviceBody", "DetailSections", "ProtectionHost", "OffListeningHost" })
+            check((string?)named.Single(e => (string?)e.Attribute(x + "Name") == host).Attribute("IsTabStop") == "False",
+                $"{host} must leave keyboard focus to its controls.");
+        foreach (var side in new[] { "Left", "Right" })
+        {
+            var value = named.Single(e => (string?)e.Attribute(x + "Name") == side + "HoldValue");
+            check((string?)value.Attribute("TextWrapping") == "Wrap" && (int?)value.Attribute("MaxWidth") is > 0 and <= 156 &&
+                source.Contains($"AutomationProperties.SetHelpText({side}HoldButton, {side}HoldValue.Text)"),
+                "Both hold actions must fit narrow rows and be available to assistive technology.");
+        }
+        check((string?)named.Single(e => (string?)e.Attribute(x + "Name") == "DeviceBody").Attribute("Visibility") == "Collapsed" &&
+            named.Single(e => (string?)e.Attribute(x + "Name") == "OneBudGroup").Descendants()
+                .Any(e => (string?)e.Attribute("Style") == "{StaticResource SectionTitle}"),
+            "Hide device controls until selection and keep the Listening Mode title with its optional setting.");
         check(!page.Descendants().Concat(settingsPage.Descendants()).Any(e =>
             e.Name.LocalName.StartsWith("Companion", StringComparison.Ordinal) ||
             (string?)e.Attribute("Click") == "PhoneConnection_Click"),
             "The USB dongle pages must not offer a separate phone link.");
+        var features = XDocument.Load(Path.Combine(ui, "Controls", "FeaturesCard.xaml"));
+        check(features.Descendants().Any(e => (string?)e.Attribute(x + "Name") == "ConvAwarenessSwitch") &&
+            !features.Descendants().Any(e => (string?)e.Attribute(x + "Name") is "ConversationVolumeSlider" or "ConversationSecondSlider"),
+            "The dongle controls speech detection and uses fixed playback levels.");
         var dongle = XDocument.Load(Path.Combine(ui, "Controls", "DongleCard.xaml"));
         check(dongle.Descendants().Any(e => (string?)e.Attribute("Click") == "Phone_Click"),
             "Bluetooth audio pairing remains available on the dongle.");
@@ -142,6 +205,11 @@ internal static class AppleNavigationChecks
                 "The entire pressed glass thumb must stay inside the 24-DIP card inset at both endpoints.");
         }
         var accommodations = XDocument.Load(Path.Combine(ui, "Controls", "AccommodationsCard.xaml"));
+        var accommodationsSource = File.ReadAllText(Path.Combine(ui, "Controls", "AccommodationsCard.xaml.cs"));
+        check(accommodationsSource.Contains("TransparencyButton.IsEnabled = DeviceModels.Find(_snapshot.Model).CustomTransparency;") &&
+            source.Contains("AccommodationsCard.TransparencyRequested +=") &&
+            source.Contains("OpenPage(\"transparency\", AccommodationsCard.FindName(\"TransparencyButton\") as Button)"),
+            "Supported dongle models must reach Custom Transparency from Headphone Accommodations.");
         var optimization = accommodations.Descendants().Single(e => (string?)e.Attribute(x + "Name") == "OptimizationSlider");
         check((string?)optimization.Attribute("Minimum") == "0" && (string?)optimization.Attribute("Maximum") == "2" &&
             (string?)optimization.Attribute("StepFrequency") == "1", "Optimization must have exactly three fixed choices.");

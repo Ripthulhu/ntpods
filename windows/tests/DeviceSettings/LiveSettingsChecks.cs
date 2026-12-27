@@ -17,14 +17,37 @@ internal static class LiveSettingsChecks
             LiveDeviceChoices.HoldIndex(0x05010105, right: true) == 0,
             "Asymmetric current hold actions decode to the correct picker labels without using previous actions.");
         check(LiveDeviceChoices.HoldIndex(null, right: false) == -1 &&
-            LiveDeviceChoices.HoldIndex(0x0000, right: true) == -1,
+            LiveDeviceChoices.HoldIndex(0x0000, right: true) == -1 &&
+            LiveDeviceChoices.HoldIndex(0x0500, right: false) == -1,
             "Missing and unknown hold actions do not invent a picker selection.");
+        check(LiveDeviceChoices.HoldSides(null, right: false) == (true, true) &&
+            LiveDeviceChoices.HoldSides(null, right: true) == (true, true) &&
+            LiveDeviceChoices.HoldSides(0x0501, right: false) == (true, false) &&
+            LiveDeviceChoices.HoldSides(0x01050501, right: true) == (false, true),
+            "Offer both choices until a complete pair allows one side to change independently.");
         check(LiveDeviceChoices.NoiseCycle(0) is null && LiveDeviceChoices.NoiseCycle(1) is null &&
             LiveDeviceChoices.NoiseCycle(3) == 3 && LiveDeviceChoices.NoiseCycle(6) == 6 && LiveDeviceChoices.NoiseCycle(0x13) is null,
             "Noise cycling requires at least two supported modes, never a partial mask.");
         check(!LiveDeviceChoices.CanToggleNoiseMode(6, 1) && !LiveDeviceChoices.CanToggleNoiseMode(6, 2) &&
             LiveDeviceChoices.CanToggleNoiseMode(6, 3) && LiveDeviceChoices.CanToggleNoiseMode(14, 2),
             "The last two selected modes stay checked until another listening mode is added.");
+        var cycle = new Snapshot { Model = "A3063", Firmware = "9B47", Connected = true, AllowOffRequested = true };
+        check(LiveDeviceChoices.SupportedNoiseCycle(cycle) == 15 &&
+            LiveDeviceChoices.NoiseCycle(9, LiveDeviceChoices.SupportedNoiseCycle(cycle)) == 9,
+            "A saved Allow Off choice permits cycling between Off and Adaptive.");
+        cycle.DeviceControlsPending[Feature.AllowOff] = 2;
+        check(LiveDeviceChoices.NoiseCycle(9, LiveDeviceChoices.SupportedNoiseCycle(cycle)) is null,
+            "A pending Off change invalidates a queued cycle containing Off.");
+        cycle.DeviceControlsPending.Clear();
+        cycle.AllowOffRequested = false;
+        check(LiveDeviceChoices.SupportedNoiseCycle(cycle) == 14 &&
+            LiveDeviceChoices.NoiseCycle(7, LiveDeviceChoices.SupportedNoiseCycle(cycle)) is null,
+            "Disabling Off rejects the entire stale edit instead of silently rewriting it.");
+        cycle.Model = "A2084";
+        cycle.AllowOffRequested = null;
+        check(LiveDeviceChoices.SupportedNoiseCycle(cycle) == 7 &&
+            LiveDeviceChoices.NoiseCycle(14, LiveDeviceChoices.SupportedNoiseCycle(cycle)) is null,
+            "Legacy models retain Off but cannot inherit an Adaptive choice.");
         live.Update("pair/session1", true, old, null);
         check(live.Take() is null, "Hydration must never produce a write.");
         live.Edit(first);
@@ -118,8 +141,56 @@ internal static class LiveSettingsChecks
         check(eq.Take() == latest, "EQ final band values follow the previous acknowledgement.");
         eq.Edit(custom); eq.Update(snapshot, true, 2);
         check(!eq.Dirty && eq.Requested is null, "A new client session invalidates EQ edits even for the same pair.");
+        CheckDongleEq(check);
         var variable = new PlaybackBitrate { BestEffort = true, Kbps = 256, Variable = true };
         check(variable.IsValidFor("aac_eld"), "Variable bitrate commands retain their valid best-effort wire flag.");
         Console.WriteLine("Live setting queue checks passed.");
+    }
+
+    private static void CheckDongleEq(Action<bool, string> check)
+    {
+        var current = new Equalizer { Mode = 2, Low = 10, Mid = 40, High = 90 };
+        var next = current with { Mid = 65 };
+        var state = new Snapshot { Eq = EqualizerEditState.Recommended, Dongle = new() {
+            Present = true, Selected = true, Session = 7, Generation = 3, PairToken = 21,
+            Connected = true, ControlsReady = true,
+            Health = new() { Available = true, Model = "A3063", Firmware = "9B47" }
+        } };
+        var health = state.Dongle.Health;
+        Snapshot Project() => DongleHealthPresentation.Project(state);
+        const string target = "dongle:7:3";
+        object? Submit() => DongleHealthPresentation.Route(state, target,
+            new SetDongleEqCmd { DeviceId = target, PairToken = 21, Expected = current, Requested = next });
+        check(!DongleHealthPresentation.ShowDongleEq(Project()) && Submit() is null,
+            "A native EQ report cannot enable a USB edit.");
+        health.Eq = current;
+        check(DongleHealthPresentation.ShowDongleEq(Project()) && Project().Eq == current &&
+            Submit() is DongleHealthCmd { Session: 7, Generation: 3, Command: SetDongleEqCmd },
+            "USB EQ uses the reported bands and the selected connection.");
+        health.Firmware = "8A1";
+        check(!DongleHealthPresentation.ShowDongleEq(Project()) && Submit() is null, "EQ requires firmware 9 or later.");
+        health.Firmware = "9B47";
+        state.Dongle.MicrophoneActive = true;
+        check(Submit() is null, "Recording blocks USB EQ writes.");
+        state.Dongle.MicrophoneActive = false;
+        var edit = new EqualizerEditState();
+        edit.Update(Project(), true);
+        edit.Edit(next);
+        health.Eq = current with { High = 60 };
+        edit.Update(Project(), true);
+        check(Submit() is null && edit.Take() is null, "Changing another band invalidates the entire draft.");
+        health.Eq = current;
+        health.EqPending = next;
+        edit.Update(Project(), true);
+        check(edit.Displayed == next && Project().Eq == current && Submit() is null,
+            "Pending bands remain visible without replacing the device report or allowing a second write.");
+        edit.Edit(EqualizerEditState.Recommended);
+        state.Dongle.PairToken++;
+        health.EqPending = null;
+        edit.Update(Project(), true);
+        check(!edit.Dirty && edit.Take() is null && Submit() is null, "Switching pairs discards the queued preset and old target.");
+        state.Dongle.PairToken = 21;
+        state.Dongle.Generation++;
+        check(Submit() is null, "A reconnect invalidates the previous EQ target.");
     }
 }

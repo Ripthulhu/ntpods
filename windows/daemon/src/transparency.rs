@@ -5,7 +5,7 @@ use crate::{att_settings::Characteristic, driver::Driver, hearing};
 use ntpods_ipc::TransparencySettings;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const CHARACTERISTIC: [u8; 16] = [
+pub(super) const CHARACTERISTIC: [u8; 16] = [
     0x90, 0x53, 0x4d, 0x74, 0xaf, 0x9e, 0x03, 0x94, 0xdb, 0x45, 0xab, 0xf7, 0xc1, 0x1c, 0x62, 0xd5,
 ];
 const VALUE_LEN: usize = 104;
@@ -124,6 +124,13 @@ fn discover(
     crate::att_settings::discover(exchange, &CHARACTERISTIC, "Custom Transparency")
 }
 
+pub(super) fn parse_read_response(response: &[u8]) -> Result<(&[u8], TransparencySettings), String> {
+    let Some(value) = response.strip_prefix(&[0x0b]) else {
+        return Err(hearing::att_error("Could not read Custom Transparency.", response));
+    };
+    Ok((value, parse(value)?))
+}
+
 fn confirm(
     exchange: &mut impl FnMut(&[u8]) -> Result<Vec<u8>, String>,
     read: &[u8],
@@ -175,13 +182,7 @@ pub(super) fn transaction(
     };
     let read = [0x0a, handle as u8, (handle >> 8) as u8];
     let response = exchange(&read)?;
-    let Some(value) = response.strip_prefix(&[0x0b]) else {
-        return Err(hearing::att_error(
-            "Could not read Custom Transparency.",
-            &response,
-        ));
-    };
-    let current = parse(value)?;
+    let (value, current) = parse_read_response(&response)?;
     if requested.is_some() && expected != Some(&current) {
         return Err(
             "Custom Transparency changed on the AirPods. Try your change again.".into(),

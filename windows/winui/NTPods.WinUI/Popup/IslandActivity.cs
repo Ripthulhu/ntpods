@@ -38,9 +38,8 @@ internal sealed class IslandActivity
             _source = source;
         }
         var mode = ObserveMode(d, now);
-        // A pause, the relay phone connecting, and an unanswered ownership read
-        // all leave the last confirmed route alone.
-        if (d.Health.AudioOwned == true && d.Streaming && d.UsbPlayback)
+        var owned = d.PcPlaybackOwned;
+        if (owned == true)
         {
             _playedHere = true;
             if (_away)
@@ -49,9 +48,7 @@ internal sealed class IslandActivity
                 if (prefs.Handoffs) return new(Localize.Get("Island_Returned"), IslandMessageIcon.Returned);
             }
         }
-        else if (_playedHere && (d.Health.AudioOwned == false ||
-            d is { Streaming: true, UsbPlayback: false, PhoneConnected: true, MicrophoneActive: false, Health.AudioOwned: true,
-                Health.Audio: { Input: 2, Streaming: true, MicrophoneActive: false } }))
+        else if (_playedHere && owned == false)
         {
             _playedHere = false;
             _away = true;
@@ -82,10 +79,17 @@ internal sealed class IslandActivity
         if ((d.Capabilities & 2) == 0 || mode is < 1 or > 4) return null;
         bool manual = mode == _requested;
         _requested = 0;
+        // A session can start mid-conversation, before the original mode is known.
+        if (_mode == 0 && !manual && mode == 3 && (_speaking || now < _restoreUntil)) return null;
         byte previous = _mode;
         _mode = mode;
+        if (!manual && mode == _restore)
+        {
+            // The mode can return between phrases while the dongle is still ducking.
+            if (!_speaking) _restore = 0;
+            return null;
+        }
         if (previous == 0 || previous == mode) return null;
-        if (!manual && mode == _restore) { _restore = 0; return null; }
         if (!manual && mode == 3 && (_speaking || _restore != 0)) return null;
         _restore = 0;
         return mode switch

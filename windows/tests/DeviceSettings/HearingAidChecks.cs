@@ -5,6 +5,7 @@ internal static class HearingAidChecks
 {
     public static void Run(Action<bool, string> check)
     {
+        HearingBackupChecks.Run(check);
         CheckDraft(check);
         CheckEnableRecovery(check);
         CheckMediaRequest(check);
@@ -112,8 +113,13 @@ internal static class HearingAidChecks
         var snapshot = new Snapshot { DeviceId = "pair", HearingAidEditable = true, HearingAidSettings = original };
         var edit = new HearingAidEditState();
         edit.Update(snapshot, true);
-        edit.EditTone(0.75f);
         request.Update(true, 5);
+        edit.EditTone(0.75f);
+        check(request.QueueEdit(fittingOnly: true, dirty: edit.Dirty), "Changing the tone queues a fitting edit.");
+        edit.EditTone(0);
+        check(!request.QueueEdit(fittingOnly: true, dirty: edit.Dirty) && !request.EditQueued,
+            "Returning to the saved tone before submission releases the gain swipe switch.");
+        edit.EditTone(0.75f);
         request.QueueEdit();
         if (request.Update(false, 6)) edit.Reset();
         edit.Update(snapshot, true);
@@ -319,7 +325,14 @@ internal static class HearingAidChecks
             "A later editable read starts from device values without restoring discarded edits.");
         edit.Reset();
         edit.Update(snapshot, true);
-        check(edit.EditConversationBoost(false) && edit.Draft!.SameValues(original with { LeftConversationBoost = false }),
+        check(edit.SplitBoostLabel == "HearingAid.LeftOnly", "A mixed Boost report must name the active ear.");
+        snapshot.HearingAidSettings = original with { LeftConversationBoost = false, RightConversationBoost = true };
+        edit.Update(snapshot, true);
+        check(edit.SplitBoostLabel == "HearingAid.RightOnly" && !edit.Dirty, "Displaying right-only Boost must not send a change.");
+        snapshot.HearingAidSettings = original;
+        edit.Update(snapshot, true);
+        check(edit.EditConversationBoost(false) && edit.SplitBoostLabel is null &&
+            edit.Draft!.SameValues(original with { LeftConversationBoost = false }),
             "Changing conversation boost must preserve asymmetric tone and every unrelated setting.");
         edit.Reset();
         edit.Update(snapshot, true);

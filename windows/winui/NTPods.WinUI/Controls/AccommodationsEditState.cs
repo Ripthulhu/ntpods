@@ -48,7 +48,9 @@ internal sealed class AccommodationsEditState
         var value = snapshot.HeadphoneAccommodations;
         string preferenceKey = preferenceDeviceId ?? (snapshot.DeviceId.StartsWith("dongle:", StringComparison.Ordinal)
             ? $"unidentified:{snapshot.DeviceId}:{value?.Session}" : snapshot.DeviceId);
-        _editable = available && value?.Editable == true && !value.Pending;
+        bool awaitingMode = DongleHealthPresentation.RequestedHearingMode(snapshot) is not null;
+        if (awaitingMode) Cancel();
+        _editable = available && !awaitingMode && value?.Editable == true && !value.Pending;
         bool changedConnection = _deviceId != snapshot.DeviceId || _preferencesId != preferenceKey || Baseline?.Session != value?.Session || !available;
         bool changedReport = Baseline?.Revision != value?.Revision || Baseline?.EditVersion != value?.EditVersion;
         if (!changedConnection && _written is not null)

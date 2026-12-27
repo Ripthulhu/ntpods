@@ -8,7 +8,9 @@ internal static class DongleChecks
     {
         var result = new List<string>();
         var lines = File.ReadAllLines(input);
-        if (lines.Length != 3 || Wire.ParseEvent(lines[2]) is not DaemonEvent.ReceiverReport {
+        var currentEq = new Equalizer { Mode = 2, Low = 40, Mid = 50, High = 60 };
+        var nextEq = new Equalizer { Mode = 1, Low = 50, Mid = 50, High = 50 };
+        if (lines.Length != 4 || Wire.ParseEvent(lines[2]) is not DaemonEvent.ReceiverReport {
                 Session: ulong.MaxValue, Generation: uint.MaxValue, RequestId: 91, Report.Skipped: 0, Report.CompletionUnconfirmed: true } report ||
             report.Report.Rows.Single().Fields["force_peak"] != -34)
             throw new InvalidOperationException("The selected dongle's signed diagnostic data must survive IPC.");
@@ -22,6 +24,14 @@ internal static class DongleChecks
                 ?? throw new InvalidOperationException("USB state did not parse.");
             if (!JsonNode.DeepEquals(JsonNode.Parse(line)!["dongle"], JsonSerializer.SerializeToNode(state.Dongle, Wire.Json)))
                 throw new InvalidOperationException("USB fields changed across IPC.");
+            if (line == lines[0] && (state.Dongle.Health.Eq != currentEq || state.Dongle.Health.EqPending != nextEq))
+                throw new InvalidOperationException("Confirmed and pending USB EQ values must stay separate.");
+            if (line == lines[0] && state.Dongle.BatteryAgeAsOfMs != 1_750_000_000_200)
+                throw new InvalidOperationException("The HID observation time must survive in Unix milliseconds.");
+            if (line == lines[0] && state.Dongle.Health is not {
+                CaseFinder: { AvailableIdentity: true, Active: true, Paused: false, Rssi: -56, Trend: "stronger", LastHeardAgeMs: 123, Revision: 42 },
+                CaseKeepAwakeSupported: true, CaseKeepAwakeEnabled: true, CaseKeepAwakeActive: true, CaseKeepAwakeRemainingMs: 12345678 })
+                throw new InvalidOperationException("The case's signal and awake interval must be independent of the earbud signal.");
             var roundtrip = JsonSerializer.SerializeToNode(state, Wire.Json)!.AsObject();
             roundtrip["event"] = "state";
             result.Add(roundtrip.ToJsonString());
@@ -45,9 +55,42 @@ internal static class DongleChecks
         if (Wire.ParseEvent(nullSerial.ToJsonString()) is not null)
             throw new InvalidOperationException("Null discovery identities must be rejected without throwing.");
         var oldBoard = JsonNode.Parse(lines[0])!.AsObject();
+        var modes = JsonNode.Parse(lines[0])!.AsObject();
+        var health = modes["dongle"]!["health"]!.AsObject();
+        health["hearing_aid_enabled"] = null;
+        foreach (bool? requested in new bool?[] { true, false, null })
+        {
+            health["hearing_aid_requested"] = requested;
+            var state = (Wire.ParseEvent(modes.ToJsonString()) as DaemonEvent.State)?.Snapshot;
+            if (state is null || state.Dongle.Health.HearingAidRequested != requested ||
+                state.Dongle.Health.HearingAidEnabled is not null)
+                throw new InvalidOperationException("The switch request must remain separate from the dongle report.");
+            var resultState = JsonSerializer.SerializeToNode(state, Wire.Json)!.AsObject();
+            if (resultState.ContainsKey("hearing_aid_requested") ||
+                resultState["dongle"]!["health"]!.AsObject().ContainsKey("hearing_aid_requested") != requested.HasValue)
+                throw new InvalidOperationException("Only a dongle with an outstanding mode request serializes that field.");
+        }
+        health["hearing_aid_requested"] = "true";
+        if (Wire.ParseEvent(modes.ToJsonString()) is not null)
+            throw new InvalidOperationException("A string cannot be interpreted as a Hearing Aid request.");
+        oldBoard["dongle"]!["health"]!.AsObject().Remove("hearing_aid_requested");
+        foreach (var key in new[] { "case_finder", "case_keep_awake_supported", "case_keep_awake_enabled", "case_keep_awake_active", "case_keep_awake_remaining_ms" })
+            oldBoard["dongle"]!["health"]!.AsObject().Remove(key);
+        if (Wire.ParseEvent(oldBoard.ToJsonString()) is not DaemonEvent.State { Snapshot.Dongle.Health: {
+            CaseFinder.AvailableIdentity: false, CaseKeepAwakeSupported: false, CaseKeepAwakeEnabled: false,
+            HearingAidRequested: null } })
+            throw new InvalidOperationException("Older dongles cannot inherit a case identity or enable keep awake.");
+        foreach (var invalid in new[] { -127, 127 })
+        {
+            var broken = JsonNode.Parse(lines[0])!.AsObject();
+            broken["dongle"]!["health"]!["case_finder"]!["rssi"] = invalid;
+            if (Wire.ParseEvent(broken.ToJsonString()) is not null)
+                throw new InvalidOperationException("Invalid case signals must not become live readings.");
+        }
+        oldBoard["dongle"]!["health"]!.AsObject().Remove("stem_shortcuts_available");
         foreach (string field in new[] { "serial", "available_devices", "usb_audio_available" }) oldBoard["dongle"]!.AsObject().Remove(field);
-        if (Wire.ParseEvent(oldBoard.ToJsonString()) is not DaemonEvent.State)
-            throw new InvalidOperationException("Legacy dongle snapshots must remain readable without board discovery metadata.");
+        if (Wire.ParseEvent(oldBoard.ToJsonString()) is not DaemonEvent.State { Snapshot.Dongle.Health.StemShortcutsAvailable: false })
+            throw new InvalidOperationException("Legacy snapshots must remain readable without enabling stem shortcuts.");
         foreach (string identity in new[] { "", "000000000000", "00112233445z", "dongle:7:1" })
         {
             var broken = JsonNode.Parse(lines[0])!.AsObject();
@@ -74,8 +117,9 @@ internal static class DongleChecks
         var old = JsonNode.Parse(lines[1])!.AsObject();
         old["dongle"]!.AsObject().Remove("battery_present");
         old["dongle"]!.AsObject().Remove("battery_case_source");
-        if (Wire.ParseEvent(old.ToJsonString()) is not DaemonEvent.State)
-            throw new InvalidOperationException("Older dongle snapshots remain readable without battery masks.");
+        old["dongle"]!.AsObject().Remove("battery_age_as_of_ms");
+        if (Wire.ParseEvent(old.ToJsonString()) is not DaemonEvent.State { Snapshot.Dongle.BatteryAgeAsOfMs: null })
+            throw new InvalidOperationException("Older dongle snapshots keep relative ages without battery masks or an observation time.");
         result.Add(Wire.ToLine(new DongleControlCmd { Session = ulong.MaxValue, Generation = uint.MaxValue, Opcode = 3, Argument = 2 }).TrimEnd('\n'));
         object[] healthCommands = [
             new SetHearingAidModeCmd { RequestId = ulong.MaxValue, On = false },
@@ -85,6 +129,10 @@ internal static class DongleChecks
             new GetDonglePerformanceCmd(),
             new SetDongleReconnectPolicyCmd { Automatic = false },
             new ReadDongleReportCmd { RequestId = 91 },
+            new SetDeviceControlCmd { Id = 0x2E, Value = 50, DeviceId = $"dongle:{ulong.MaxValue}:{uint.MaxValue}" },
+            new SetAncCmd { Mode = 4, DeviceId = $"dongle:{ulong.MaxValue}:{uint.MaxValue}" },
+            new SetDongleEqCmd { DeviceId = $"dongle:{ulong.MaxValue}:{uint.MaxValue}", PairToken = ulong.MaxValue - 2,
+                Expected = currentEq, Requested = nextEq },
         ];
         foreach (object command in healthCommands)
             result.Add(Wire.ToLine(new DongleHealthCmd { Session = ulong.MaxValue, Generation = uint.MaxValue, Command = command }).TrimEnd('\n'));
@@ -110,6 +158,47 @@ internal static class DongleChecks
             if (Wire.ParseEvent(broken.ToJsonString()) is not null)
                 throw new InvalidOperationException("Malformed dongle feature data must not authorize controls.");
         }
+        if (volumeBoard.Health is not { HearingBoostRequested: false, HearingAidSettings: { } fitting })
+            throw new InvalidOperationException("Keep the last Boost request separate from the reported fitting.");
+        result.Add(Wire.ToLine(new DongleHealthCmd {
+            Session = ulong.MaxValue, Generation = uint.MaxValue,
+            Command = new EditDongleFittingCmd { RequestId = 93, Expected = fitting, Settings = fitting, ExpectedBoostRequest = false },
+        }).TrimEnd('\n'));
+        foreach (string field in new[] { "eq", "eq_pending" })
+        {
+            var broken = JsonNode.Parse(lines[0])!.AsObject();
+            broken["dongle"]!["health"]![field]!["high"] = 101;
+            if (Wire.ParseEvent(broken.ToJsonString()) is not null)
+                throw new InvalidOperationException("Out-of-range USB EQ bands must not become editable.");
+        }
+        if (!volumeBoard.Health.HeartRateSupported ||
+            Wire.ParseEvent(lines[3]) is not DaemonEvent.HeartRate(ulong.MaxValue, uint.MaxValue,
+                ulong.MaxValue - 2, ulong.MaxValue - 1, true, 72, 2499, 1_750_000_000_200))
+            throw new InvalidOperationException("The private reading must keep its exact pair, foreground request and age.");
+        foreach (var (field, value) in new (string, string)[] {
+            ("session", "0"), ("generation", "0"), ("pair_token", "0"), ("request_id", "0"),
+            ("active", "false"), ("bpm", "29"), ("bpm", "221"), ("bpm", "null"),
+            ("age_ms", "2500"), ("as_of_ms", "0"),
+        })
+        {
+            var broken = JsonNode.Parse(lines[3])!.AsObject();
+            broken[field] = JsonNode.Parse(value);
+            if (Wire.ParseEvent(broken.ToJsonString()) is not null)
+                throw new InvalidOperationException("An invalid reading must never reach the live view.");
+            broken.Remove(field);
+            if (Wire.ParseEvent(broken.ToJsonString()) is not null)
+                throw new InvalidOperationException("An incomplete reading must never reach the live view.");
+        }
+        var waiting = JsonNode.Parse(lines[3])!.AsObject();
+        waiting["bpm"] = null;
+        waiting["age_ms"] = 0;
+        if (Wire.ParseEvent(waiting.ToJsonString()) is not DaemonEvent.HeartRate { Active: true, Bpm: null })
+            throw new InvalidOperationException("A view can be active without a reading.");
+        foreach (string action in new[] { "start", "renew", "stop" })
+            result.Add(Wire.ToLine(new HeartRateCmd {
+                Session = volumeBoard.Session, Generation = volumeBoard.Generation,
+                PairToken = volumeBoard.PairToken, RequestId = ulong.MaxValue - 1, Action = action,
+            }).TrimEnd('\n'));
         File.WriteAllLines(output, result);
     }
 }

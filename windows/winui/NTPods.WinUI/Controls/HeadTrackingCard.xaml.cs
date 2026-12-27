@@ -9,23 +9,19 @@ namespace NTPods.WinUI.Controls;
 
 public sealed partial class HeadTrackingCard : UserControl
 {
-    private enum Activity { Playback, Calibration, Comparison }
-
     private static readonly string Renderer = Path.Combine(AppContext.BaseDirectory, "spatial", "windows-surround.exe");
     private DongleState _dongle = new();
     private readonly SpatialPlaybackReturn _return = new();
     private SpatialTrackingStatus _tracking = new();
     private string? _returningPair;
     internal bool WaitingForRoute => _return.Waiting;
+    internal bool Tracking => _session is not null || WaitingForRoute;
+    internal event Action? TrackingChanged;
     internal event Action<double?>? MotionRate;
     private Process? _session;
-    private Activity _activity;
     private string? _status;
     private bool _stopping;
-    private bool _profileReady;
-    private bool _saving;
     private string? _calibrationFailure;
-    private bool _profileSaved;
     private readonly DispatcherTimer _calibrationTimer = new() { Interval = TimeSpan.FromMilliseconds(100) };
     private readonly Stopwatch _calibrationClock = new();
     private int _phase;
@@ -39,10 +35,11 @@ public sealed partial class HeadTrackingCard : UserControl
         InitializeComponent();
         Room.LayoutChanged += command =>
         {
-            if (_session is not { } process || _activity != Activity.Playback || _stopping || !Room.HasStreamFormat) return;
+            if (_session is not { } process || _tracking.Activity != SpatialActivity.Playback || _stopping || !Room.HasStreamFormat) return;
             try { process.StandardInput.WriteLine(command); }
             catch (IOException) { StopRenderer(); }
         };
+        ProfilePicker.SelectionChanged += (_, _) => UpdateProfileActions();
         Loaded += (_, _) => Render();
         _calibrationTimer.Tick += (_, _) =>
         {
@@ -50,34 +47,42 @@ public sealed partial class HeadTrackingCard : UserControl
         };
     }
 
-    public static bool Supports(DongleState d) => d.Selected && d.Health.Model.Trim().ToUpperInvariant() is
-        ("A3063" or "A3064" or "A3065");
+    public static bool Supports(DongleState d) => SpatialPlaybackReturn.Supports(d);
 
     internal void ShowRoom(bool visible)
     {
         _roomPage = visible;
+        if (!visible) LeaveSetup();
         Room.SetSceneVisible(visible && Room.Visibility == Visibility.Visible);
     }
 
-    internal void SetRoomWindowVisible(bool visible) => Room.SetWindowVisible(visible);
+    internal void SetRoomWindowVisible(bool visible)
+    {
+        if (!visible) LeaveSetup();
+        Room.SetWindowVisible(visible);
+    }
 
-    private string? Serial => _dongle is { Present: true, Ambiguous: false, Connected: true, UsbAudioAvailable: true,
-        MicrophoneActive: false, Serial: { Length: > 0 } serial } && Supports(_dongle) ? serial : null;
+    private void LeaveSetup()
+    {
+        if (_session is not null && _tracking.CanCancelSetup) Stop();
+    }
+
+    private string? Serial => SpatialPlaybackReturn.ReadySerial(_dongle);
 
     public void Update(DongleState dongle)
     {
         bool hadPlayback = _return.Armed;
+        bool needsRoute = _returningPair is not null || _session is not null && _tracking.CanCancelSetup;
         _return.Observe(dongle, Environment.TickCount64);
         if (_return.Waiting)
         {
             StopRenderer();
         }
-        else if (_returningPair is not null && (!dongle.Connected || !dongle.UsbAudioAvailable || dongle.MicrophoneActive ||
-                 !dongle.Selected || dongle.Ambiguous || !string.Equals(dongle.PairedDeviceId, _returningPair, StringComparison.OrdinalIgnoreCase)) ||
+        else if (needsRoute && SpatialPlaybackReturn.ReadySerial(dongle) is null ||
+                 _returningPair is not null && !string.Equals(dongle.PairedDeviceId, _returningPair, StringComparison.OrdinalIgnoreCase) ||
                  hadPlayback && !_return.Armed && _session is not null ||
                  _dongle.Serial != dongle.Serial || _dongle.PairToken != dongle.PairToken)
         {
-            _status = null;
             Stop();
         }
         _dongle = dongle;
@@ -87,8 +92,14 @@ public sealed partial class HeadTrackingCard : UserControl
 
     private void TryReturn()
     {
-        if (_session is null && _return.Take(_dongle, Serial is not null))
-            Launch(Activity.Playback, "listen-managed-return");
+        if (_session is null && _return.Take(_dongle))
+            Launch(SpatialActivity.Playback, "listen-managed-return");
+    }
+
+    private void UpdateProfileActions()
+    {
+        ProfilePicker.IsEnabled = PreviewButton.IsEnabled = _tracking.ProfileReady && !_stopping;
+        SaveButton.IsEnabled = !_stopping && _tracking.CanSave(ProfilePicker.SelectedIndex);
     }
 
     private void Render()
@@ -96,17 +107,17 @@ public sealed partial class HeadTrackingCard : UserControl
         bool active = _session is not null;
         bool installed = File.Exists(Renderer);
         bool ready = !active && !_return.Waiting && installed && Serial is not null;
-        bool playback = _return.Waiting || active && _activity == Activity.Playback;
+        bool playback = _return.Waiting || active && _tracking.Activity == SpatialActivity.Playback;
         StartButton.IsEnabled = ready || playback && (!_stopping || _return.Waiting);
         CalibrateButton.IsEnabled = CompareButton.IsEnabled = ready;
         StartLabel.Text = Localize.Get(playback ? "Spatial_Stop" : "Spatial_Start");
         AutomationProperties.SetName(StartButton, StartLabel.Text);
-        CancelButton.Visibility = active && _activity != Activity.Playback ? Visibility.Visible : Visibility.Collapsed;
-        CancelButton.IsEnabled = !_stopping && !_saving;
-        ProfileChoices.Visibility = active && _activity == Activity.Comparison ? Visibility.Visible : Visibility.Collapsed;
-        ProfilePicker.IsEnabled = PreviewButton.IsEnabled = SaveButton.IsEnabled = _profileReady && !_stopping;
-        bool calibrating = active && _activity == Activity.Calibration && !_stopping;
-        var setup = active && _activity != Activity.Playback;
+        bool setup = active && _tracking.Activity != SpatialActivity.Playback;
+        CancelButton.Visibility = setup ? Visibility.Visible : Visibility.Collapsed;
+        CancelButton.IsEnabled = !_stopping && _tracking.CanCancelSetup;
+        ProfileChoices.Visibility = active && _tracking.Activity == SpatialActivity.Comparison ? Visibility.Visible : Visibility.Collapsed;
+        UpdateProfileActions();
+        bool calibrating = active && _tracking.Activity == SpatialActivity.Calibration && !_stopping;
         Room.Visibility = StartButton.Visibility = ActionDivider.Visibility = CalibrateButton.Visibility = CompareButton.Visibility =
             setup ? Visibility.Collapsed : Visibility.Visible;
         Room.SetSceneVisible(_roomPage && !setup);
@@ -131,13 +142,13 @@ public sealed partial class HeadTrackingCard : UserControl
         else
         {
             _return.Clear();
-            Launch(Activity.Playback, "listen-managed");
+            Launch(SpatialActivity.Playback, "listen-managed");
         }
     }
 
     private void Cancel_Click(object sender, RoutedEventArgs args) => Stop();
-    private void Calibrate_Click(object sender, RoutedEventArgs args) => Launch(Activity.Calibration, "calibrate-managed");
-    private void Compare_Click(object sender, RoutedEventArgs args) => Launch(Activity.Comparison, "compare-managed");
+    private void Calibrate_Click(object sender, RoutedEventArgs args) => Launch(SpatialActivity.Calibration, "calibrate-managed");
+    private void Compare_Click(object sender, RoutedEventArgs args) => Launch(SpatialActivity.Comparison, "compare-managed");
     private void Preview_Click(object sender, RoutedEventArgs args) => SendProfile(save: false);
     private void Save_Click(object sender, RoutedEventArgs args) => SendProfile(save: true);
 
@@ -171,11 +182,9 @@ public sealed partial class HeadTrackingCard : UserControl
 
     private void SendProfile(bool save)
     {
-        if (_session is not { } session || !_profileReady || ProfilePicker.SelectedIndex is < 0 or > 2) return;
-        char option = (char)('a' + ProfilePicker.SelectedIndex);
-        _profileReady = false;
-        _saving = save;
-        try { session.StandardInput.WriteLine(save ? $"save {option}" : option.ToString()); }
+        if (_session is not { } session || _stopping ||
+            _tracking.ChooseProfile(ProfilePicker.SelectedIndex, save) is not string command) return;
+        try { session.StandardInput.WriteLine(command); }
         catch (IOException) { Stop(); }
         Render();
     }
@@ -189,7 +198,7 @@ public sealed partial class HeadTrackingCard : UserControl
                     System.Globalization.CultureInfo.InvariantCulture, out double rate) && rate is >= 0 and <= 200)
                 DispatcherQueue.TryEnqueue(() =>
                 {
-                    if (ReferenceEquals(_session, process) && !_stopping && _activity == Activity.Playback)
+                    if (ReferenceEquals(_session, process) && !_stopping && _tracking.Activity == SpatialActivity.Playback)
                         MotionRate?.Invoke(rate);
                 });
             return;
@@ -211,8 +220,6 @@ public sealed partial class HeadTrackingCard : UserControl
             "CAL_RETRY_UP" => "Spatial_RetryUp",
             "CAL_RETRY_RETURN" => "Spatial_RetryReturn",
             "CAL_RETRY_MOTION" => "Spatial_RetryMotion",
-            "PROFILE_READY" => "Spatial_ProfileReady",
-            "PROFILE_PLAYING" => "Spatial_ProfilePlaying",
             _ => null
         };
         bool playback = line.StartsWith("SPATIAL_", StringComparison.Ordinal) || line.StartsWith("CAL_STATUS_", StringComparison.Ordinal);
@@ -222,13 +229,13 @@ public sealed partial class HeadTrackingCard : UserControl
         bool stage = fields is ["CAL", _, _] && int.TryParse(fields[1], out phase) && phase is >= 1 and <= 3
             && int.TryParse(fields[2], out seconds) && seconds is >= 1 and <= 10;
         if (stage) status = phase == 1 ? "Spatial_Face" : phase == 2 ? "Spatial_LookUp" : "Spatial_FaceAgain";
-        if (status is null && !playback && !calibrationSave && line != "PROFILE_SAVED") return;
+        if (status is null && !playback && !calibrationSave && !line.StartsWith("PROFILE_", StringComparison.Ordinal)) return;
         DispatcherQueue.TryEnqueue(() =>
         {
             if (!ReferenceEquals(_session, process) || _stopping) return;
             if (playback)
             {
-                if (_activity != Activity.Playback || !_tracking.ReadPlayback(line)) return;
+                if (!_tracking.ReadPlayback(line)) return;
                 if (line == "SPATIAL_READY")
                 {
                     _return.Arm(_dongle);
@@ -239,11 +246,11 @@ public sealed partial class HeadTrackingCard : UserControl
             }
             if (calibrationSave)
             {
-                if (_activity == Activity.Calibration) _tracking.ReadSaved(line);
+                _tracking.ReadSaved(line);
                 return;
             }
-            if (line == "PROFILE_SAVED") { _profileSaved = _activity == Activity.Comparison; return; }
-            if (_saving || status is null) return;
+            if (_tracking.Activity != SpatialActivity.Calibration) status = _tracking.ReadProfile(line);
+            if (status is null) return;
             if (status.StartsWith("Spatial_Retry", StringComparison.Ordinal)) _calibrationFailure = status;
             if (stage)
             {
@@ -253,7 +260,6 @@ public sealed partial class HeadTrackingCard : UserControl
                 _calibrationClock.Restart();
                 _calibrationTimer.Start();
             }
-            _profileReady = line == "PROFILE_READY";
             _status = status;
             Render();
         });
@@ -271,7 +277,7 @@ public sealed partial class HeadTrackingCard : UserControl
         if (latest is { } item && ReferenceEquals(_session, item.Source) && !_stopping) Room.ShowFrame(item.Frame);
     }
 
-    private void Launch(Activity activity, string command)
+    private void Launch(SpatialActivity activity, string command)
     {
         if (_session is not null || Serial is not { } serial || !File.Exists(Renderer)) return;
         _return.Clear();
@@ -288,7 +294,7 @@ public sealed partial class HeadTrackingCard : UserControl
         info.ArgumentList.Add("--dongle-serial");
         info.ArgumentList.Add(serial);
         info.ArgumentList.Add(command);
-        if (activity == Activity.Playback)
+        if (activity == SpatialActivity.Playback)
             foreach (int mask in new[] { 0x3f, 0x60f, 0x63f })
                 info.ArgumentList.Add(Room.LayoutFor(mask));
         var process = new Process { StartInfo = info, EnableRaisingEvents = true };
@@ -300,17 +306,18 @@ public sealed partial class HeadTrackingCard : UserControl
             DispatcherQueue.TryEnqueue(() =>
             {
                 if (!ReferenceEquals(_session, process)) return;
-                _status = _stopping ? null : process.ExitCode != 0 || (_activity == Activity.Calibration && _tracking.SavedKey is null)
-                    ? (_activity == Activity.Playback ? "Spatial_Error" : _calibrationFailure ?? "Spatial_SetupError")
-                    : _activity == Activity.Calibration ? _tracking.SavedKey : _profileSaved ? "Spatial_ProfileSaved" : null;
+                _status = _stopping ? null : activity == SpatialActivity.Playback
+                    ? (process.ExitCode == 0 ? null : "Spatial_Error")
+                    : process.ExitCode == 0 && _tracking.SavedKey is string saved ? saved : _calibrationFailure ?? "Spatial_SetupError";
                 if (_return.Armed) _return.Exited(Environment.TickCount64);
                 _session = null;
                 MotionRate?.Invoke(null);
                 _returningPair = null;
                 Room.ShowFrame(null);
-                _stopping = _profileReady = _saving = false;
+                _stopping = false;
                 process.Dispose();
                 TryReturn();
+                TrackingChanged?.Invoke();
                 Render();
             });
         };
@@ -319,12 +326,11 @@ public sealed partial class HeadTrackingCard : UserControl
             if (!process.Start()) throw new InvalidOperationException();
             _session = process;
             _returningPair = command == "listen-managed-return" ? _dongle.PairedDeviceId : null;
-            _activity = activity;
             _phase = 0;
-            _tracking = new();
-            _profileSaved = false;
+            _tracking = new(activity);
+            if (activity == SpatialActivity.Comparison) ProfilePicker.SelectedIndex = 0;
             _calibrationFailure = null;
-            _status = activity == Activity.Calibration ? "Spatial_WaitMotion" : "Spatial_Starting";
+            _status = activity == SpatialActivity.Calibration ? "Spatial_WaitMotion" : "Spatial_Starting";
             process.BeginOutputReadLine();
         }
         catch (Exception error) when (error is System.ComponentModel.Win32Exception or InvalidOperationException)
@@ -334,6 +340,7 @@ public sealed partial class HeadTrackingCard : UserControl
             process.Dispose();
             _status = "Spatial_Error";
         }
+        TrackingChanged?.Invoke();
         Render();
     }
 }

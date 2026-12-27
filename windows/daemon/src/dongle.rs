@@ -222,6 +222,7 @@ fn poll_interval(state: &DongleState, pending: bool) -> Duration {
 
 fn update_status(current: &mut DongleState, next: DongleState, since_push: Duration) -> bool {
     // Keep ages accurate for other IPC readers without redrawing the UI on every poll.
+    current.battery_age_as_of_ms = next.battery_age_as_of_ms;
     let ages = std::mem::replace(&mut current.battery_age_ms, next.battery_age_ms);
     if *current != next {
         *current = next;
@@ -243,8 +244,8 @@ fn update_status(current: &mut DongleState, next: DongleState, since_push: Durat
 
 fn publish(ctx: &Ctx, mut value: DongleState, pending: bool, error: &Option<String>, last_push: &mut Instant) {
     value.error = error.clone();
-    let changed = {
-        let mut state = ctx.state.lock().unwrap();
+    let (changed, pair_changed) = {
+        let (mut state, pair_changed) = super::companion_prefs::lock_for_dongle_update(ctx, &value);
         if state.dongle.session == value.session
             && state.dongle.pair_token == value.pair_token
             && state.dongle.generation == value.generation
@@ -258,16 +259,19 @@ fn publish(ctx: &Ctx, mut value: DongleState, pending: bool, error: &Option<Stri
             && state.dongle.session == value.session
             && state.dongle.pair_token == value.pair_token
         {
-            value.health.nearby_finder = state.dongle.health.nearby_finder.clone();
+            super::dongle_health::retain_finders(&mut value.health, &state.dongle.health);
         }
         value.pending = pending || ctx.dongle.queued.lock().unwrap().is_some()
             || ctx.dongle.select.lock().unwrap().is_some();
         super::dongle_health::observe_route(ctx, &state.dongle, &mut value);
-        update_status(&mut state.dongle, value, last_push.elapsed())
+        (update_status(&mut state.dongle, value, last_push.elapsed()), pair_changed)
     };
     if changed {
         *last_push = Instant::now();
         ctx.push_state();
+    }
+    if pair_changed {
+        super::companion_prefs::publish(ctx);
     }
 }
 
@@ -293,6 +297,8 @@ fn unavailable(previous: &DongleState, elapsed: Duration) -> DongleState {
         capabilities: previous.capabilities & 64,
         battery,
         battery_age_ms: previous.battery_age_ms.map(|age| aged(age, elapsed)),
+        battery_age_as_of_ms: previous.battery_age_as_of_ms
+            .map(|ms| ms.saturating_add(elapsed.as_millis() as u64)),
         battery_case_source: previous.battery_case_source,
         ..Default::default()
     }
@@ -335,6 +341,9 @@ pub fn start(ctx: Ctx) {
                     error = Some("io".into());
                 } else {
                     if preferred.as_deref() != Some(serial.as_str()) {
+                        if let Some(usb) = device.as_ref() {
+                            crate::dongle_rpc::Session::stop_leases(&ctx, usb, &state);
+                        }
                         preferred = Some(serial);
                         known_path = None;
                         device = None;
@@ -432,6 +441,8 @@ pub fn start(ctx: Ctx) {
                         state.usb_audio_available = usb.usb_audio_available;
                         last_observation = Instant::now();
                         pair.apply_report(&mut state, report.address, last_observation);
+                        state.battery_age_as_of_ms = state.battery_age_ms.iter().any(Option::is_some)
+                            .then(crate::unix_millis);
                         if let Some((waiting, _lock)) = pending.as_ref() {
                             if let Some(result) =
                                 waiting.poll(Some(&report), session, Instant::now())
@@ -506,6 +517,9 @@ pub fn start(ctx: Ctx) {
             thread::sleep(poll_interval(&state, pending.is_some()));
         }
         drop(pending);
+        if let Some(usb) = device.as_ref() {
+            crate::dongle_rpc::Session::stop_leases(&ctx, usb, &state);
+        }
         if let Some(usb) = device.filter(|_| super::dongle_health::owns_finder(&ctx, &state)) {
             let _ = crate::dongle_rpc::Session::stop_finder_at_shutdown(
                 ctx.clone(),
@@ -561,10 +575,16 @@ mod tests {
         let mut next = current.clone();
         let tick = Duration::from_millis(100);
         next.battery_age_ms = [Some(29_900), None, Some(89_800)];
+        next.battery_age_as_of_ms = Some(100_000);
         assert!(update_status(&mut current, next.clone(), tick));
         next.battery_age_ms = [Some(30_000), None, Some(89_900)];
+        next.battery_age_as_of_ms = Some(100_100);
         assert!(!update_status(&mut current, next.clone(), tick));
         assert_eq!(current.battery_age_ms, next.battery_age_ms);
+        assert_eq!(current.battery_age_as_of_ms, Some(100_100));
+        next.battery_age_as_of_ms = Some(100_101);
+        assert!(!update_status(&mut current, next.clone(), tick));
+        assert_eq!(current.battery_age_as_of_ms, Some(100_101));
         for ages in [
             [Some(30_001), None, Some(89_901)],
             [Some(30_100), None, Some(90_000)],
@@ -599,10 +619,12 @@ mod tests {
             capabilities: 127, battery_case_source: 4,
             controls_ready: true, battery_present: 7, usb_audio_available: true,
             battery: ntpods_ipc::Battery { case: Some(61), case_charging: true, ..Default::default() },
+            battery_age_as_of_ms: Some(100_000),
             battery_age_ms: [None, Some(u32::MAX - 2), Some(2000)], ..Default::default() };
         let stale = unavailable(&previous, Duration::from_secs(1));
         assert_eq!(stale.battery.case, Some(61));
         assert_eq!(stale.battery_age_ms, [None, Some(u32::MAX - 1), Some(3000)]);
+        assert_eq!(stale.battery_age_as_of_ms, Some(101_000));
         assert_eq!(stale.serial, previous.serial);
         assert!(!stale.connected && !stale.controls_ready && !stale.usb_audio_available);
         assert!(!stale.battery.case_charging);

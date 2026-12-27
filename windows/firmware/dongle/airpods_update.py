@@ -221,8 +221,8 @@ def case_attempt(target, components, family, build):
         return 'pending'
     with pending.open('rb') as marker:
         receipt = marker.read(10)
-    if (len(receipt) == 9 and receipt[:5] == b'case:' and
-            int.from_bytes(receipt[5:], 'little') != target.connection_id and
+    previous = int.from_bytes(receipt[5:], 'little')
+    if (len(receipt) == 9 and receipt[:5] == b'case:' and previous and previous != target.connection_id and
             airpods_catalog.release_order(case.active) < airpods_catalog.release_order(build)):
         return 'retry'
     return 'pending'
@@ -257,15 +257,17 @@ def _install_case(device, target, components, family, asset, progress, retry):
             transfer = session.install(image, build,
                                        before_apply=lambda name: _mark_apply(journal, name, (model,), receipt=receipt),
                                        discovery_timeout=90)
-    case = transfer.get(model)
+            case = transfer.get(model)
+            if case and case.phase == 'declined' and (journal / model).exists():
+                # Record refusal before a failing CLOSE can make Apply look interrupted.
+                with (journal / model).open('ab') as marker:
+                    marker.write(b'!')
+                    marker.flush()
+                    os.fsync(marker.fileno())
     if not case:
         return False
     if case.active == build:
         return True
-    if case.phase == 'declined' and (journal / model).exists():
-        # A refusal is terminal. Do not treat it as an interrupted Apply.
-        with (journal / model).open('ab') as marker:
-            marker.write(b'!')
     if case.phase not in ('accepted', 'deferred', 'awaiting-readback') or not (journal / model).exists():
         print(f'{model} update status: {case.phase}')
         return False

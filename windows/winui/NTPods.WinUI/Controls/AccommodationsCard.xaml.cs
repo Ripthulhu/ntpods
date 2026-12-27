@@ -111,7 +111,7 @@ public sealed partial class AccommodationsCard : UserControl
                 "balanced_tone" => "Accommodations.BalancedHelp", "vocal_range" => "Accommodations.VocalHelp",
                 "brightness" => "Accommodations.BrightnessHelp", _ => "Accommodations.CustomHelp"
             });
-            TransparencyButton.IsEnabled = SendCommand is null && DeviceModels.Find(_snapshot.Model).CustomTransparency;
+            TransparencyButton.IsEnabled = DeviceModels.Find(_snapshot.Model).CustomTransparency;
             string help = Localize.Get(!Available ? "DeviceSetting.Disconnected" : busy ? "DeviceSetting.Pending" :
                 receivedReadOnly ? "Accommodations.ReadOnly" : _edit.Dirty ? "DeviceSetting.Unsent" :
                 !editable ? "DeviceSetting.Unknown" : "Accommodations.Help");

@@ -106,6 +106,8 @@
                         <TextBlock Text="{Binding [LoudSoundReduction_Title], Source={StaticResource Loc}}" Style="{StaticResource DeviceLabel}" VerticalAlignment="Center" />
                         <ToggleSwitch x:Name="LoudSoundReductionSwitch" Grid.Column="1" Style="{StaticResource SettingToggle}" VerticalAlignment="Center"
                                       AutomationProperties.Name="{Binding [LoudSoundReduction_Title], Source={StaticResource Loc}}" Toggled="LoudSoundReduction_Toggled" />
+                        <Button x:Name="LoudSoundReductionRead" Grid.Column="1" Content="{Binding [HardwareChecks_Refresh], Source={StaticResource Loc}}"
+                                Visibility="Collapsed" Click="LoudSoundReductionRead_Click" VerticalAlignment="Center" />
                         <TextBlock x:Name="LoudSoundReductionError" Grid.Row="1" Grid.ColumnSpan="2" Margin="0,8,0,0" Visibility="Collapsed"
                                    Style="{StaticResource DeviceStatus}" AutomationProperties.LiveSetting="Polite" />
                     </Grid>

@@ -27,18 +27,22 @@ internal sealed class VolumeEditState
 {
     private byte _reported;
     private bool _waitForRelease;
+    private bool? _owned;
     public byte? Requested { get; private set; }
     public bool Interacting { get; private set; }
     public byte Displayed => Requested ?? _reported;
 
-    public void Update(byte reported, bool connected)
+    public void Update(byte reported, bool connected, bool? owned = null)
     {
         bool changed = reported != _reported;
         _reported = reported;
-        if (!connected) Cancel();
+        // The same endpoint can survive a handoff. An unanswered ownership
+        // read is neither a handoff nor evidence that an earlier one ended.
+        if (!connected || (_owned.HasValue && owned.HasValue && _owned != owned)) RetireRoute();
         // Core Audio can quantize a requested percentage. A newer physical
         // level wins once the pointer is up, even without an exact echo.
         else if (!Interacting && (changed || MatchesReport)) Requested = null;
+        if (connected && owned.HasValue) _owned = owned;
     }
 
     private bool MatchesReport => Requested is byte value && System.Math.Abs(value - _reported) <= 1;
@@ -55,6 +59,7 @@ internal sealed class VolumeEditState
     // Do not let the remainder of an interrupted drag adjust a different endpoint.
     public void RetireRoute()
     {
+        _owned = null;
         _waitForRelease |= Interacting;
         Cancel();
     }

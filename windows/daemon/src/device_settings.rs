@@ -177,7 +177,7 @@ pub fn save_allow_off_choice(mac: u64, enabled: bool) -> std::io::Result<()> {
 pub fn is_toggle(id: u8) -> bool {
     matches!(
         id,
-        0x0A | 0x1B | 0x20 | 0x25 | 0x26 | 0x28 | 0x31 | 0x34 | 0x35 | 0x36 | 0x3B
+        0x0A | 0x1B | 0x20 | 0x25 | 0x26 | 0x28 | 0x2F | 0x31 | 0x34 | 0x35 | 0x36 | 0x37 | 0x3B
     )
 }
 
@@ -243,6 +243,8 @@ pub struct PendingSettings {
     controls: BTreeMap<u8, Instant>,
     eq: Option<Instant>,
     unconfirmed_anc: Option<u32>,
+    // At most four listening modes can have an older echo in flight.
+    older_anc: u8,
     session: u64,
     reports: BTreeMap<u8, u64>,
     in_flight: BTreeSet<u8>,
@@ -263,6 +265,7 @@ impl PendingSettings {
         self.controls.clear();
         self.eq = None;
         self.unconfirmed_anc = None;
+        self.older_anc = 0;
         state.device_controls.clear();
         state.device_controls_requested.clear();
         state.device_controls_pending.clear();
@@ -339,7 +342,7 @@ impl PendingSettings {
         token.unreported_choice = unreported_choice;
         self.in_flight.insert(id);
         if unreported_choice
-            || id == 0x28
+            || matches!(id, 0x28 | 0x2F | 0x37)
             || id == 0x2E
             || (id == 0x34 && supports_silent_allow_off(&state.model))
         {
@@ -371,8 +374,8 @@ impl PendingSettings {
             }
             state.device_settings_error =
                 Some("Could not send the setting. Check the AirPods connection.".into());
-        } else if token.unreported_choice || id == 0x28 {
-            // Conversation Awareness can apply silently; retain the choice, not a confirmation.
+        } else if token.unreported_choice || matches!(id, 0x28 | 0x2F | 0x37) {
+            // Conversation Awareness and Hearing Aid swipes can apply without an echo.
             if token.report == self.token(id).report {
                 state.device_controls_requested.insert(id, value);
                 state.device_settings_error = None;
@@ -435,6 +438,11 @@ impl PendingSettings {
     pub fn control_attempted(&mut self, state: &mut Snapshot, id: u8, value: u32) {
         if id == 0x0D {
             // A timeout or failed send does not prove that the mode stayed unchanged.
+            if let Some(old @ 1..=4) = self.unconfirmed_anc {
+                if old != value && state.device_controls.get(&id) != Some(&old) {
+                    self.older_anc |= 1 << old;
+                }
+            }
             self.unconfirmed_anc = Some(value);
             state.anc_unconfirmed = true;
         }
@@ -466,21 +474,31 @@ impl PendingSettings {
         *count = count.wrapping_add(1);
         let strength_reported = id == 0x2E && state.adaptive_strength_requested.take().is_some();
         let allow_off_reported = id == 0x34 && state.allow_off_requested.take().is_some();
-        let changed = state.device_controls.insert(id, value) != Some(value);
+        let previous = state.device_controls.insert(id, value);
+        let changed = previous != Some(value);
         let requested_cleared = state.device_controls_requested.remove(&id).is_some();
-        let matched =
+        let mut mode_resolved = false;
+        if let (0x0D, Some(mode), Some(target)) = (id, current, self.unconfirmed_anc) {
+            let echo = self.older_anc & (1 << mode) != 0;
+            self.older_anc &= !(1 << mode);
+            // A repeated baseline can be a delayed read. A new physical selection
+            // supersedes the write even if the requested mode never came back.
+            mode_resolved = mode == target || (!echo && changed &&
+                previous.is_some_and(|old| valid_control(id, old)));
+            if mode_resolved {
+                self.older_anc = 0;
+                self.unconfirmed_anc = None;
+                state.anc_unconfirmed = false;
+            }
+        }
+        let resolved = mode_resolved ||
             current.is_some_and(|value| state.device_controls_pending.get(&id) == Some(&value));
-        if matched {
+        if resolved {
             state.device_controls_pending.remove(&id);
             self.controls.remove(&id);
             if id == 0x28 {
                 state.conversational_awareness_pending = None;
             }
-        }
-        let anc_confirmed = id == 0x0D && current.is_some() && self.unconfirmed_anc == current;
-        if anc_confirmed {
-            self.unconfirmed_anc = None;
-            state.anc_unconfirmed = false;
         }
         match (id, current) {
             (0x0D, Some(value)) => state.anc = value as u8,
@@ -490,9 +508,8 @@ impl PendingSettings {
             _ => (),
         }
         changed
-            || matched
+            || resolved
             || requested_cleared
-            || anc_confirmed
             || strength_reported
             || allow_off_reported
     }
@@ -741,6 +758,29 @@ mod tests {
         pending.reset(&mut state);
         assert!(state.device_controls_requested.is_empty());
         assert!(!pending.finish_control(&mut state, 0x23, 2, second, true));
+    }
+
+    #[test]
+    fn gain_swipe_keeps_the_last_successful_choice_until_a_fresh_report_or_reset() {
+        let mut pending = PendingSettings::default();
+        let mut state = pro_three();
+        pending.confirm_control(&mut state, 0x2F, 2);
+        for (value, sent, choice) in [(1, true, 1), (2, false, 1), (2, true, 2), (1, true, 1)] {
+            let token = pending.begin_control(&mut state, 0x2F, value, false);
+            assert!(pending.finish_control(&mut state, 0x2F, value, token, sent));
+            assert!(!pending.expire(&mut state, Instant::now() + CONFIRM_TIMEOUT));
+            assert_eq!(state.device_controls_requested.get(&0x2F), Some(&choice));
+            assert_eq!(state.device_controls.get(&0x2F), Some(&2));
+            assert!(state.device_controls_pending.is_empty());
+        }
+        let token = pending.begin_control(&mut state, 0x2F, 1, false);
+        pending.confirm_control(&mut state, 0x2F, 2);
+        pending.finish_control(&mut state, 0x2F, 1, token, true);
+        assert!(state.device_controls_requested.is_empty());
+        let token = pending.begin_control(&mut state, 0x2F, 1, false);
+        pending.reset(&mut state);
+        assert!(!pending.finish_control(&mut state, 0x2F, 1, token, true));
+        assert!(state.device_controls_requested.is_empty());
     }
 
     #[test]
@@ -1299,7 +1339,7 @@ mod tests {
     }
 
     #[test]
-    fn background_anc_writes_wait_for_the_requested_mode_even_after_timeout() {
+    fn background_anc_writes_wait_for_a_definitive_report_even_after_timeout() {
         let mut pending = PendingSettings::default();
         let mut state = Snapshot::default();
         let now = Instant::now();
@@ -1322,7 +1362,7 @@ mod tests {
             "timeout does not prove the write failed"
         );
         pending.confirm_control(&mut state, 0x0D, 4);
-        assert_eq!(pending.anc_to_reassert(&state), None);
+        assert_eq!(pending.anc_to_reassert(&state), Some(4), "a new physical selection wins");
         pending.confirm_control(&mut state, 0x0D, 3);
         assert_eq!(pending.anc_to_reassert(&state), Some(3));
 
@@ -1372,6 +1412,39 @@ mod tests {
         }
         assert!(!pending.confirm_control(&mut state, 0x03, 1));
         assert!(state.eq.is_none() && state.device_controls.is_empty());
+    }
+
+    #[test]
+    fn a_stem_selection_during_a_send_retires_the_request_and_its_timeout() {
+        let mut pending = PendingSettings::default();
+        let mut state = Snapshot::default();
+        pending.confirm_control(&mut state, 0x0D, 2);
+        let token = pending.begin_control(&mut state, 0x0D, 4, false);
+        pending.confirm_control(&mut state, 0x0D, 3);
+        pending.finish_control(&mut state, 0x0D, 4, token, true);
+        assert_eq!(pending.anc_to_reassert(&state), Some(3));
+        assert!(state.device_controls_pending.is_empty() && !state.anc_unconfirmed);
+        assert!(!pending.expire(&mut state, Instant::now() + CONFIRM_TIMEOUT));
+        assert!(state.device_settings_error.is_none());
+    }
+
+    #[test]
+    fn late_mode_echo_preserves_the_newer_return_to_the_baseline() {
+        let mut pending = PendingSettings::default();
+        let mut state = Snapshot::default();
+        let now = Instant::now();
+        pending.confirm_control(&mut state, 0x0D, 4);
+        pending.control_sent(&mut state, 0x0D, 2, now);
+        pending.control_sent(&mut state, 0x0D, 4, now);
+        pending.confirm_control(&mut state, 0x0D, 2);
+        assert!(state.anc_unconfirmed);
+        assert_eq!(state.device_controls_pending[&0x0D], 4);
+        pending.confirm_control(&mut state, 0x0D, 4);
+        assert_eq!(pending.anc_to_reassert(&state), Some(4));
+        assert!(!state.anc_unconfirmed);
+        pending.control_sent(&mut state, 0x0D, 3, now);
+        pending.confirm_control(&mut state, 0x0D, 2);
+        assert_eq!(pending.anc_to_reassert(&state), Some(2));
     }
 
     #[test]

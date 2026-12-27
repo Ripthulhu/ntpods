@@ -126,8 +126,8 @@
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Text="{Binding [DeviceInfoSerial_Text], Source={StaticResource Loc}}" FontSize="14" VerticalAlignment="Center" />
                                 <Grid Grid.Column="1" VerticalAlignment="Center">
-                                    <TextBlock x:Name="SerialText" Text="—" FontSize="14" TextWrapping="Wrap" TextAlignment="Right" Foreground="{ThemeResource AppleSecondaryBrush}" />
-                                    <Border x:Name="InfoBlur" CornerRadius="4" Margin="-2,-1">
+                                    <TextBlock x:Name="SerialText" Visibility="Collapsed" FontSize="14" TextWrapping="Wrap" TextAlignment="Right" Foreground="{ThemeResource AppleSecondaryBrush}" />
+                                    <Border x:Name="InfoBlur" MinHeight="20" CornerRadius="4" Margin="-2,-1">
                                         <Border.Background>
                                             <AcrylicBrush TintOpacity="0.55" TintLuminosityOpacity="0.9" FallbackColor="{ThemeResource CardBackgroundFillColorDefault}" />
                                         </Border.Background>

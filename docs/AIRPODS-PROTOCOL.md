@@ -40,11 +40,45 @@ integers are little-endian.
 | 2 | Send command | Opcode at 7, generation at 8, address at 12, sequence at 18 and argument at 22. Match the result in status bytes 36–41 against the pending sequence and opcode. |
 | 3 | RPC | Operation at 7, generation at 8, transaction sequence at 12, total length at 16, fragment offset at 18, fragment length at 20, phase at 21 and up to 42 payload bytes at 22. |
 
-Report 2 covers reconnect, pairing, listening mode and phone pairing.
+Report 2 covers reconnect, AirPods pairing and listening mode. Standard and
+diagnostic firmware expect a phone to pair directly with the AirPods.
+Opcode 4 opens phone pairing on the dongle only when the board advertises
+capability `0x0004`.
+
 [RPC](../windows/daemon/src/dongle_rpc.rs) carries ATT requests, AACP
 packets, cached records and typed features. A report ID, capability bit and
 typed feature number belong to different namespaces. For example, feature
 26 selects the update transport and capability `0x0400` advertises it.
+
+## Triple presses
+
+The [Windows handler](../windows/daemon/src/dongle_stems.rs) probes USB
+feature 35 before offering [the shortcuts](WINDOWS-FEATURES.md#triple-press).
+It renews a three-second lease only for the selected pair and current
+PC audio route. The Pico delivers one classified event at a time. Windows
+checks the bud, sequence, session, saved assignment and owner. A repeated
+event cannot start a second toggle.
+
+For Hearing Aid, Windows acknowledges the press within 1.5 seconds, before
+reading the stored fitting and checking Custom Transparency. Each write
+must pass another route and assignment check within three seconds of that
+acknowledgment. Renewing with the original sequence cannot acquire a new
+lease after a handoff or consume a later press. The fitting stays intact.
+
+Windows requests reports once if it still owns the route. Some AirPods
+apply Hearing Aid without echoing either control. After a successful
+toggle, the switch and next press can use the last sent value for that
+pair and control session. A new report supersedes the request. The
+reported values stay separate for profile edits and related controls.
+
+An abort before USB commit keeps the previous reading usable. A partial
+send or lost commit reply cannot establish a requested value. Windows
+waits for new reports for any controls that may have changed. The other
+stem can still use Conversation Awareness or Previous Track.
+Selecting Previous Track on both sides releases the lease. In a mixed
+assignment, action 3 requests one USB Previous Track key for the exact
+pending sequence. It cannot issue a key without a current press.
+Older firmware keeps its native gestures.
 
 ## Confirming a change
 
@@ -57,6 +91,16 @@ typed feature number belong to different namespaces. For example, feature
    back the affected fields. For Game Mode, check the fresh receiver report
    and transition state. For an update, read the active build after reconnect.
    Avoid repeating a write just because the reply was lost.
+
+When the board supports primary status, NTPods checks the control session,
+primary earbud and role generation around hearing transactions. A switch away
+and back counts as a change. Older boards that explicitly report this feature
+as unsupported retain the session and lease checks.
+
+In the listening selector, a stem change retires an outstanding selection
+and any queued Adaptive strength. A cached report or a recognized earlier
+echo cannot confirm the new selection. The dongle checks queued writes
+again when Bluetooth is ready to send.
 
 See [setting layouts and evidence](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md)
 and [firmware update stages](../windows/firmware/README.md).
@@ -75,15 +119,8 @@ protocol copy to check during a refresh.
 
 ## Bluetooth references
 
-Use decoded packet fields to compare firmware behavior. Host captures
-cannot show all traffic between the buds or prove what a listener heard.
-Keep device identifiers, hearing records and audio-bearing packets private.
-
-- [AAP observations and attribution](AAP%20Definitions.md), [opcodes](opcodes.md),
-  [control commands](control_commands.md) and [device information](device-info.md).
-- [Apple Profile Fast Connect](APPLE-FAST-CONNECT.md) and the [native sensor contract](SENSOR-PROTOCOL.md).
-  These describe Bluetooth formats underneath the USB interface.
-- [macOS capture procedure](MACOS-PROTOCOL-CAPTURE.md), [audio](MACOS-AUDIO-CAPTURE-2026-10-12.md),
-  [case and sensors](MACOS-CASE-CAPTURE-2026-10-12.md), [Headphone Accommodations](MACOS-ACCOMMODATIONS-CAPTURE-2026-10-24.md)
-  and [ATT writes](NOTE8-ATT-WRITES-2026-10-24.md).
-- [Hardware validation](WINDOWS-VALIDATION.md) separates software tests from checks on a connected pair.
+[Apple Profile Fast Connect](APPLE-FAST-CONNECT.md) and the
+[native sensor contract](SENSOR-PROTOCOL.md) describe Bluetooth formats
+underneath the USB interface. See the [research index](research/README.md)
+for packet tables, capture procedures and macOS and Android comparisons.
+Use [hardware validation](WINDOWS-VALIDATION.md) for tests on a connected board.

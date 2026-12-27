@@ -108,8 +108,7 @@ public sealed partial class NoiseControlCard : UserControl
     private bool GestureAvailable => ListeningModePolicy.CanContinueGesture(_snapshot);
     private bool ModeAvailable => ListeningModePolicy.CanChooseMode(_snapshot,
         _dragging || _editingStrength || _request.IsPending || _request.HasTarget);
-    private bool StrengthAvailable => GestureAvailable && !_snapshot.AncUnconfirmed && ConfirmedMode == 4 &&
-        _snapshot.DeviceControls.ContainsKey(StrengthId);
+    private bool StrengthAvailable => ListeningModePolicy.StrengthAvailable(_snapshot);
     private static double MotionTime => Stopwatch.GetTimestamp() * 1000d / Stopwatch.Frequency;
     private bool Animate => IsLoaded && GestureAvailable && _uiSettings.AnimationsEnabled;
 
@@ -137,6 +136,7 @@ public sealed partial class NoiseControlCard : UserControl
         try
         {
             uint mode = _dragging ? _previewMode : _request.DisplayMode(ConfirmedMode);
+            if (!ListeningModePolicy.ModeSupported(_snapshot, mode)) mode = 0;
             uint strength = _dragging || _editingStrength ? _previewStrength : _request.DisplayStrength(DisplayedStrength);
             bool adaptive = DeviceModels.Adaptive(_snapshot);
             var layout = ListeningModeLayout.Create(Track.ActualWidth, mode, AllowOff, adaptive);
@@ -148,7 +148,7 @@ public sealed partial class NoiseControlCard : UserControl
             {
                 uint value = Convert.ToUInt32((string)button.Tag);
                 button.IsChecked = value == ConfirmedMode && !_snapshot.AncUnconfirmed;
-                button.IsEnabled = ModeAvailable && ListeningModePolicy.ModeSupported(_snapshot, value) && (value != 1 || AllowOff);
+                button.IsEnabled = ModeAvailable && ListeningModePolicy.CanTarget(_snapshot, value);
             }
             StrengthSlider.IsEnabled = StrengthAvailable;
             StrengthSlider.Value = strength;
@@ -358,7 +358,7 @@ public sealed partial class NoiseControlCard : UserControl
         Render();
     }
 
-    private void QueueGesture(uint mode, uint strength, bool selectMode)
+    private void QueueGesture(uint mode, uint? strength, bool selectMode)
     {
         if (Client is null || !GestureAvailable) return;
         _timedOut = false;
@@ -436,7 +436,8 @@ public sealed partial class NoiseControlCard : UserControl
         uint previousMode = _previewMode;
         (_previewMode, _previewStrength, _dragLeft) = layout.ResolveDrag(
             _dragLeft + e.HorizontalChange, _previewStrength, AllowOff);
-        QueueGesture(_previewMode, _previewStrength, selectMode: _previewMode != previousMode);
+        // Crossing the collapsed Adaptive icon selects its mode without overwriting strength.
+        QueueGesture(_previewMode, layout.CanAdjustStrength ? _previewStrength : null, selectMode: _previewMode != previousMode);
         // Retain every input, but update layout only once for the next display frame.
         _gestureRenderPending = true;
         StartMotion();
@@ -455,6 +456,7 @@ public sealed partial class NoiseControlCard : UserControl
     {
         if (!StrengthAvailable) return;
         var layout = _motion.Layout;
+        if (!layout.CanAdjustStrength) return;
         double localX = e.GetPosition(AdaptiveRail).X;
         QueueGesture(4, layout.StrengthAt(layout.AdaptiveStart + localX - layout.Segment / 2), selectMode: false);
         FlushGesture();

@@ -510,10 +510,13 @@ pub struct DongleHealthState {
     pub device_controls_pending: BTreeMap<u8, u32>,
     pub device_settings_pending: bool,
     pub device_settings_error: Option<String>,
+    pub eq: Option<Equalizer>,
+    pub eq_pending: Option<Equalizer>,
     pub allow_off_requested: Option<bool>,
     pub adaptive_strength_requested: Option<u32>,
     pub anc_unconfirmed: bool,
     pub firmware_auto_pause: bool,
+    pub stem_shortcuts_available: bool,
     pub reconnect_automatically: Option<bool>,
     pub reconnect_policy_error: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -521,8 +524,20 @@ pub struct DongleHealthState {
     pub audio: Option<DongleAudioState>,
     pub performance: Option<DonglePerformanceState>,
     pub motion_status: Option<DongleMotionStatus>,
+    pub heart_rate_supported: bool,
     pub nearby_finder: NearbyFinderState,
+    /// Signals for the matching case are separate from earbud advertisements.
+    pub case_finder: NearbyFinderState,
+    pub case_keep_awake_supported: bool,
+    pub case_keep_awake_enabled: bool,
+    pub case_keep_awake_active: bool,
+    /// None before the first matching signal or while disabled. Zero waits for a new opening.
+    pub case_keep_awake_remaining_ms: Option<u64>,
     pub hearing_aid_enabled: Option<bool>,
+    /// Last completed toggle on this session, while mode reports are silent.
+    /// Never authorizes fitting edits or changes to other assistance settings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hearing_aid_requested: Option<bool>,
     pub hearing_aid_revision: u64,
     pub hearing_aid_enrolled: Option<bool>,
     pub media_assist_enabled: Option<bool>,
@@ -530,12 +545,20 @@ pub struct DongleHealthState {
     pub media_assist_available: bool,
     pub headphone_accommodations: Option<HeadphoneAccommodationsState>,
     pub hearing_aid_settings: Option<HearingAidSettings>,
+    /// Session-local display choice. The fitting above always holds the actual readback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hearing_boost_requested: Option<bool>,
     pub hearing_aid_editable: bool,
     pub hearing_aid_pending: bool,
     pub hearing_aid_error: Option<String>,
     pub hardware_diagnostics: Option<HardwareDiagnostics>,
     pub hardware_diagnostics_pending: bool,
     pub hardware_diagnostics_error: Option<String>,
+    pub loud_sound_reduction_available: bool,
+    pub loud_sound_reduction: Option<bool>,
+    pub loud_sound_reduction_writable: bool,
+    pub loud_sound_reduction_pending: bool,
+    pub loud_sound_reduction_error: Option<String>,
     pub hearing_metadata: Option<HearingMetadata>,
     pub hearing_metadata_pending: bool,
     pub hearing_metadata_error: Option<String>,
@@ -577,6 +600,8 @@ pub struct DongleState {
     pub anc: u8,
     pub battery: Battery,
     pub battery_age_ms: [Option<u32>; 3],
+    /// Unix time when the worker measured these ages, unchanged on IPC replays.
+    pub battery_age_as_of_ms: Option<u64>,
     #[serde(deserialize_with = "deserialize_battery_mask")]
     pub battery_present: u8,
     #[serde(deserialize_with = "deserialize_battery_mask")]
@@ -878,6 +903,49 @@ where
     Ok(percent)
 }
 
+// Only wrapped controls may use a USB target in place of a Bluetooth address.
+fn deserialize_dongle_health<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<(u64, u32, Box<Command>), D::Error> {
+    #[derive(Deserialize)]
+    struct Envelope {
+        session: u64,
+        generation: u32,
+        command: Nested,
+    }
+    #[derive(Deserialize)]
+    #[serde(tag = "cmd", rename_all = "snake_case")]
+    enum Nested {
+        SetAnc { mode: u8, device_id: String },
+        SetDeviceControl { id: u8, value: u32, device_id: String },
+        SetDongleEq { expected: Equalizer, requested: Equalizer, device_id: String, pair_token: u64 },
+        #[serde(untagged)]
+        Other(Box<Command>),
+    }
+    let Envelope { session, generation, command } = Envelope::deserialize(deserializer)?;
+    let target = |id: String| -> Result<String, D::Error> {
+        if session == 0 || id != format!("dongle:{session}:{generation}") {
+            return Err(serde::de::Error::custom("dongle control target mismatch"));
+        }
+        Ok(id)
+    };
+    let command = match command {
+        Nested::SetAnc { mode, device_id } => Box::new(Command::SetAnc {
+            mode, device_id: Some(target(device_id)?),
+        }),
+        Nested::SetDeviceControl { id, value, device_id } => Box::new(Command::SetDeviceControl {
+            id, value, device_id: Some(target(device_id)?),
+        }),
+        Nested::SetDongleEq { expected, requested, device_id, pair_token } => {
+            Box::new(Command::SetDongleEq {
+                expected, requested, device_id: target(device_id)?, pair_token,
+            })
+        }
+        Nested::Other(command) => command,
+    };
+    Ok((session, generation, command))
+}
+
 fn deserialize_command_device_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1054,6 +1122,35 @@ pub mod feature {
     pub const ALLOW_OFF: u8 = 0x34;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeartRateTarget {
+    pub session: u64,
+    pub generation: u32,
+    pub pair_token: u64,
+    /// One foreground view, unchanged across renewals.
+    pub request_id: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeartRateAction {
+    Start,
+    Renew,
+    Stop,
+}
+
+/// Private reply. Keeping it outside Event prevents broadcasting a reading.
+#[derive(Serialize)]
+#[serde(tag = "event", rename = "heart_rate")]
+pub struct HeartRateEvent {
+    #[serde(flatten)]
+    pub target: HeartRateTarget,
+    pub active: bool,
+    pub bpm: Option<u8>,
+    pub age_ms: u32,
+    pub as_of_ms: u64,
+}
+
 /// Client commands, including volume changes, are handled by the daemon.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -1063,6 +1160,7 @@ pub enum Command {
         serial: String,
     },
     /// Only the allowlisted dongle command subset may cross this target-pinned envelope.
+    #[serde(deserialize_with = "deserialize_dongle_health")]
     DongleHealth {
         session: u64,
         generation: u32,
@@ -1075,6 +1173,13 @@ pub enum Command {
         opcode: u8,
         #[serde(default)]
         argument: u8,
+    },
+    #[serde(skip_deserializing)] // Requires the enclosing USB session and generation.
+    SetDongleEq {
+        pair_token: u64,
+        expected: Equalizer,
+        requested: Equalizer,
+        device_id: String,
     },
     SetDongleAudioProfile {
         codec: u8,
@@ -1090,6 +1195,11 @@ pub enum Command {
         muted: Option<bool>,
     },
     GetDonglePerformance,
+    /// Only inside DongleHealth. Omit on to read from the selected pair.
+    DongleLoudSoundReduction {
+        pair_token: u64,
+        on: Option<bool>,
+    },
     ReadDongleReport { request_id: u64 },
     SetDongleReconnectPolicy { automatic: bool },
     /// Legacy query name for the local preference snapshot.
@@ -1208,6 +1318,13 @@ pub enum Command {
     SetHeartRate {
         on: bool,
     },
+    /// Only the originating command pipe can renew or release this view.
+    HeartRate {
+        #[serde(flatten)]
+        target: HeartRateTarget,
+        action: HeartRateAction,
+        sent_at_ms: u64,
+    },
     /// Start/stop live movement for this command client; closing its pipe stops it.
     SetHeadTracking {
         on: bool,
@@ -1276,6 +1393,14 @@ pub enum Command {
     SetMediaAssist {
         request_id: u64,
         on: bool,
+    },
+    /// A dongle edit can never enable Hearing Aid. Older daemons must reject this
+    /// command rather than interpreting it as an enable-and-edit operation.
+    EditDongleFitting {
+        request_id: u64,
+        expected: HearingAidSettings,
+        expected_boost_request: Option<bool>,
+        settings: HearingAidSettings,
     },
     /// Enabling or editing requires complete settings and a read in this connection.
     /// Disabling remains available without settings, including after a read failure.
@@ -1451,6 +1576,26 @@ pub fn from_line<T: for<'de> Deserialize<'de>>(line: &str) -> Option<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heart_rate_requires_an_explicit_action_and_private_reply() {
+        let target = HeartRateTarget { session: 8, generation: 7, pair_token: 6, request_id: 5 };
+        let command = Command::HeartRate { target, action: HeartRateAction::Renew, sent_at_ms: 123 };
+        let mut wire = serde_json::to_value(&command).unwrap();
+        for key in ["session", "generation", "pair_token", "request_id", "action", "sent_at_ms"] {
+            let mut missing = wire.clone();
+            missing.as_object_mut().unwrap().remove(key);
+            assert!(serde_json::from_value::<Command>(missing).is_err());
+        }
+        wire["action"] = "resume".into();
+        assert!(serde_json::from_value::<Command>(wire).is_err());
+        let line = to_line(&HeartRateEvent {
+            target, active: true, bpm: Some(72), age_ms: 3, as_of_ms: 123,
+        });
+        assert!(from_line::<Event>(&line).is_none());
+        let old: DongleHealthState = serde_json::from_str("{}").unwrap();
+        assert!(!old.heart_rate_supported);
+    }
 
     #[test]
     fn dongle_selection_requires_a_bounded_printable_serial() {
@@ -1638,6 +1783,34 @@ mod tests {
             r#"{"event":"paired_lid","device_id":"001122334455","lid_open":true,"sequence":-1}"#,
         ] {
             assert!(from_line::<Event>(malformed).is_none());
+        }
+    }
+
+    #[test]
+    fn usb_controls_require_the_exact_enclosing_session_and_generation() {
+        for mut edit in [
+            serde_json::json!({"cmd":"set_device_control", "id":13, "value":3}),
+            serde_json::json!({"cmd":"set_anc", "mode":3}),
+            serde_json::json!({"cmd":"set_dongle_eq","pair_token":7,
+                "expected":{"mode":1,"low":50,"mid":50,"high":50},
+                "requested":{"mode":2,"low":60,"mid":50,"high":30}}),
+        ] {
+            let wrap = |command: &serde_json::Value| serde_json::json!({
+                "cmd":"dongle_health", "session":u64::MAX, "generation":42, "command":command,
+            });
+            let legacy = wrap(&edit);
+            assert_eq!(from_line::<Command>(&legacy.to_string()).is_some(), edit["cmd"] != "set_dongle_eq");
+            edit["device_id"] = format!("dongle:{}:42", u64::MAX).into();
+            let wire = wrap(&edit);
+            let parsed = from_line::<Command>(&wire.to_string()).unwrap();
+            assert_eq!(serde_json::to_value(parsed).unwrap(), wire);
+            assert!(from_line::<Command>(&edit.to_string()).is_none());
+            for id in ["dongle:1:42", "dongle:18446744073709551615:43", "001122334455", ""] {
+                edit["device_id"] = id.into();
+                assert!(from_line::<Command>(&wrap(&edit).to_string()).is_none());
+            }
+            edit["device_id"] = serde_json::Value::Null;
+            assert!(from_line::<Command>(&wrap(&edit).to_string()).is_none());
         }
     }
 

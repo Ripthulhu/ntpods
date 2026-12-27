@@ -1,11 +1,10 @@
 # AAP definitions and historical observations
 
-The current Windows wire formats are documented in the
-[control reference](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md) and
-[audio reference](WINDOWS-AIRPODS-AUDIO-PROTOCOL.md). This page retains additional
-LibrePods observations from Pro 2 USB-C firmware 7A305 and iOS 26.5.2 / Pro 3
-firmware 8B41. Model-specific observations do not establish support on other
-firmware.
+These LibrePods observations cover Pro 2 USB-C firmware 7A305 and Pro 3
+firmware 8B41 with iOS 26.5.2. See the [research index](research/README.md)
+for later captures and the [USB interface](AIRPODS-PROTOCOL.md)
+for the current implementation. The Windows sender examples below describe
+the native Bluetooth client. The Pico manages that link in this edition.
 
 AAP uses Bluetooth Classic L2CAP PSM `0x1001` (4097). Most packets begin
 `04 00 04 00`, followed by a 16-bit little-endian opcode.
@@ -163,16 +162,18 @@ NTPods uses control `0x31` (1 enabled, 2 disabled) on supported models.
 <a id="headphone-accomodation"></a>
 ## Headphone accommodation
 
-Opcode `0x53` has a two-byte length followed by 132 bytes: a four-byte prefix
-and four eight-band float32 blocks. The historical template is:
+Opcode `0x53` has a two-byte length followed by 132 bytes. The historical
+template contains a four-byte prefix and four eight-band float32 blocks.
 
 ```text
 04 00 04 00 53 00 84 00 02 02 [flag1] [flag2] [four blocks of eight float32 values]
 ```
 
-The floats are little-endian. LibrePods' sender and receiver disagree on which
-flag is phone and which is media; captures with equal flags cannot resolve that.
-This format differs from NTPods' three-band EQ at `0x63`.
+The floats are little-endian. The historical sender and receiver disagreed
+on the flag order. In [isolated Pro 3 changes](research/MACOS-ACCOMMODATIONS-CAPTURE-2026-10-24.md#confirmed-controls),
+Phone changed body byte 2 and Media changed byte 3. See the
+[current PME layout](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#pme-record-aacp-0x53).
+The three-band EQ uses a separate packet at `0x63`.
 
 ## Customize Transparency mode
 
@@ -199,9 +200,11 @@ service settings. The iOS / 8B41 observations include two forms:
 The settings record carries a service, report type 2 and five bytes
 `01 period_us_LE32`; period zero stops reporting. Sequence varints change the
 payload length. Form differences do not establish one universal startup form.
-NTPods' current HR writer includes top-level field 2 and addresses services
-84/19 after its HR initialization sequence. See
-[sensor activation and parsing](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#sensors).
+The [native heart-rate writer](../windows/daemon/src/aap.rs) includes
+top-level field 2 and addresses services 84 and 19 after initialization.
+The [Pico path](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#heart-rate) uses only
+command service 84. On [Pro 3 firmware 9A348](research/MACOS-CASE-CAPTURE-2026-10-12.md#sensor-descriptions),
+service 19 identified `HostLibHID`.
 
 Legacy captures labelled type 16 as raw PPG and type 18 as wear-related activity.
 Pro 3 firmware 9A348 descriptors instead identify service 16 as `devmotion6` and
@@ -246,12 +249,12 @@ command.
 
 | Control | Captured values | Limit |
 | --- | --- | --- |
-| `0x0B` | 60, 150 | Reference name Jitter Buffer; [Tahoe's sender](MACOS-AUDIO-CAPTURE-2026-10-12.md#buffer-control-encoding-in-the-saved-daemon) uses millisecond targets and a four-byte value; effects on these captured models remain unverified |
+| `0x0B` | 60, 150 | Reference name Jitter Buffer; [Tahoe's sender](research/MACOS-AUDIO-CAPTURE-2026-10-12.md#buffer-control-encoding-in-the-saved-daemon) uses millisecond targets and a four-byte value; effects on these captured models remain unverified |
 | `0x38` | 82 | Reference name PPE cap level; units and writable range unverified |
 | `0x1A/0x32/0x3D` | `0E/01/01` | Observed together during setup; no additional semantics established |
 
 See the [opcode catalog](opcodes.md) and
-[Tahoe capture findings](MACOS-CASE-CAPTURE-2026-10-12.md) for other messages.
+[Tahoe capture findings](research/MACOS-CASE-CAPTURE-2026-10-12.md) for other messages.
 
 ## License
 

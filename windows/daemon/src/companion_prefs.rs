@@ -19,6 +19,8 @@ pub const KEYS: &[&str] = &[
     "desired_case_volume",
     "desired_allow_off",
     "desired_hold_actions",
+    "stem_shortcuts",
+    "case_keep_awake",
 ];
 
 #[derive(Default, Serialize, Deserialize)]
@@ -33,6 +35,9 @@ struct Saved {
     observed: BTreeMap<String, CompanionPreference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     selected_dongle: Option<String>,
+    // Per-pair wall and uptime deadlines stay local, outside the shared preference records.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    case_deadlines: BTreeMap<String, [u64; 2]>,
 }
 
 pub struct Store {
@@ -93,11 +98,13 @@ fn word(value: &Value, allowed: &[&str]) -> bool {
 pub fn valid(key: &str, value: &Value) -> bool {
     match key {
         "host_auto_pause"
+        | "case_keep_awake"
         | "connection_popup_enabled"
         | "cache_disconnected_battery"
         | "call_takeover_enabled"
         | "call_return_enabled" => value.is_boolean(),
         "theme" => word(value, &["system", "light", "dark"]),
+        "stem_shortcuts" => value.as_str().and_then(crate::dongle_health::StemAssignments::parse).is_some(),
         "conversation_policy" => {
             serde_json::from_value::<ConversationPolicy>(value.clone()).is_ok_and(|v| v.is_valid())
         }
@@ -191,6 +198,21 @@ impl Store {
         }
         crate::atomic_file::write(self.storage.as_ref().ok_or_else(invalid)?, &bytes)
     }
+    fn host_policy(&self, address: u64) -> (bool, ConversationPolicy) {
+        let auto_pause = self.get(address, "host_auto_pause")
+            .and_then(|record| record.value.as_bool())
+            .unwrap_or_else(|| legacy(self.migrate_legacy, "auto-pause").is_none_or(|s| s.trim() != "false"));
+        let conversation = self.get(address, "conversation_policy")
+            .and_then(|record| serde_json::from_value(record.value.clone()).ok())
+            .unwrap_or_else(|| {
+                let limit = legacy(self.migrate_legacy, "conversation-volume")
+                    .and_then(|s| s.trim().parse::<u8>().ok())
+                    .filter(|n| *n <= 100)
+                    .unwrap_or(25);
+                ConversationPolicy::from_legacy(limit)
+            });
+        (auto_pause, conversation)
+    }
     pub fn ensure_device(&mut self, address: u64) -> io::Result<()> {
         if self.error.is_some() {
             return Err(invalid());
@@ -208,18 +230,10 @@ impl Store {
             return Err(invalid());
         }
         let mut entries = BTreeMap::new();
-        let auto_pause =
-            legacy(self.migrate_legacy, "auto-pause").is_none_or(|s| s.trim() != "false");
-        let limit = legacy(self.migrate_legacy, "conversation-volume")
-            .and_then(|s| s.trim().parse::<u8>().ok())
-            .filter(|n| *n <= 100)
-            .unwrap_or(25);
+        let (auto_pause, conversation) = self.host_policy(address);
         for (key, value) in [
             ("host_auto_pause", json!(auto_pause)),
-            (
-                "conversation_policy",
-                json!(ConversationPolicy::from_legacy(limit)),
-            ),
+            ("conversation_policy", json!(conversation)),
             ("connection_popup_enabled", json!(true)),
             ("cache_disconnected_battery", json!(true)),
         ] {
@@ -342,7 +356,15 @@ impl Store {
             value,
         };
         self.put(address, new.clone());
+        let prior_deadline = if key == "case_keep_awake" {
+            self.saved.case_deadlines.remove(&device(address))
+        } else {
+            None
+        };
         if let Err(error) = self.persist() {
+            if let Some(deadline) = prior_deadline {
+                self.saved.case_deadlines.insert(device(address), deadline);
+            }
             if let Some(old) = old {
                 self.put(address, old);
             } else {
@@ -351,6 +373,28 @@ impl Store {
             return Err(error);
         }
         Ok(new)
+    }
+    pub(crate) fn case_deadline(&self, address: u64) -> Option<[u64; 2]> {
+        self.saved.case_deadlines.get(&device(address)).copied()
+    }
+
+    pub(crate) fn save_case_deadline(&mut self, address: u64, revision: &str, deadline: [u64; 2]) -> bool {
+        if !self.get(address, "case_keep_awake").is_some_and(|p|
+            p.origin == "pc" && p.rev == revision && p.value == true)
+        {
+            return false;
+        }
+        let key = device(address);
+        let old = self.saved.case_deadlines.insert(key.clone(), deadline);
+        if self.persist().is_ok() {
+            return true;
+        }
+        if let Some(previous) = old {
+            self.saved.case_deadlines.insert(key, previous);
+        } else {
+            self.saved.case_deadlines.remove(&key);
+        }
+        false
     }
     pub fn selected_dongle(&self) -> Option<&str> {
         self.saved.selected_dongle.as_deref()
@@ -486,10 +530,44 @@ pub fn supported(ctx: &Ctx, key: &str, value: &Value) -> bool {
 fn selected_address(ctx: &Ctx) -> Option<u64> {
     let d = ctx.state.lock().unwrap().dongle.clone();
     if !d.present && !d.ambiguous && d.available_devices.is_empty() { return Some(ctx.mac()); }
-    if !d.present || d.ambiguous || d.session == 0 || !d.selected || d.capabilities & 512 == 0 { return None; }
+    dongle_address(&d)
+}
+fn dongle_address(d: &ntpods_ipc::DongleState) -> Option<u64> {
+    use crate::dongle_protocol::spec::control::capability::EXPLICIT_ROUTING_HANDOVER;
+    if !d.present || d.ambiguous || d.session == 0 || !d.selected || d.capabilities & EXPLICIT_ROUTING_HANDOVER == 0 { return None; }
     d.paired_device_id.as_ref().filter(|id| id.len() == 12)
         .and_then(|id| u64::from_str_radix(id,16).ok()).filter(|address| *address != 0 && *address < 0xffff_ffff_ffff)
 }
+
+fn volume_limit(policy: &ConversationPolicy) -> u8 {
+    policy.first.parse::<f32>().unwrap_or(25.0).round().clamp(0.0, 100.0) as u8
+}
+
+/// Only the HID worker changes the selected pair. Release the snapshot during file I/O,
+/// then keep it locked until the worker installs the matching dongle state.
+pub(super) fn lock_for_dongle_update<'a>(
+    ctx: &'a Ctx,
+    next: &ntpods_ipc::DongleState,
+) -> (std::sync::MutexGuard<'a, ntpods_ipc::Snapshot>, bool) {
+    let state = ctx.state.lock().unwrap();
+    let address = dongle_address(next);
+    if address == dongle_address(&state.dongle) {
+        return (state, false);
+    }
+    drop(state);
+    let _actions = ctx.local_actions.lock().unwrap();
+    let (auto_pause, conversation) = ctx.companion_preferences.lock().unwrap()
+        .host_policy(address.unwrap_or(0));
+    let mut pause = ctx.auto_pause.lock().unwrap();
+    let mut duck = ctx.conv_duck.lock().unwrap();
+    let mut state = ctx.state.lock().unwrap();
+    pause.set_enabled(auto_pause);
+    state.auto_pause = auto_pause;
+    state.conversation_volume = volume_limit(&conversation);
+    duck.set_policy(conversation);
+    (state, true)
+}
+
 pub fn publish(ctx: &Ctx) {
     let mac = selected_address(ctx).unwrap_or(0);
     let mut store = ctx.companion_preferences.lock().unwrap();
@@ -523,13 +601,7 @@ pub fn apply(ctx: &Ctx, key: &str, value: &Value) {
         "conversation_policy" => {
             if let Ok(policy) = serde_json::from_value::<ConversationPolicy>(value.clone()) {
                 ctx.conv_duck.lock().unwrap().set_policy(policy.clone());
-                ctx.state.lock().unwrap().conversation_volume = policy
-                    .first
-                    .parse::<f32>()
-                    .unwrap_or(25.0)
-                    .round()
-                    .clamp(0.0, 100.0)
-                    as u8;
+                ctx.state.lock().unwrap().conversation_volume = volume_limit(&policy);
                 ctx.push_state();
             }
         }
@@ -665,7 +737,22 @@ pub fn apply_local(ctx: &Ctx, cmd: &Command) -> bool {
         return false;
     }
     let _actions = ctx.local_actions.lock().unwrap();
-    let address = if desired(key) { Some(ctx.mac()) } else { selected_address(ctx) };
+    let address = if key == "case_keep_awake" {
+        let state = ctx.state.lock().unwrap();
+        let d = &state.dongle;
+        dongle_address(d).filter(|_| {
+            device_id == d.paired_device_id.as_deref()
+                && (value == false || d.health.case_keep_awake_supported)
+        })
+    } else if key == "stem_shortcuts" {
+        let state = ctx.state.lock().unwrap();
+        let d = &state.dongle;
+        dongle_address(d).filter(|_| {
+            device_id == d.paired_device_id.as_deref()
+                && value.as_str().and_then(crate::dongle_health::StemAssignments::parse)
+                    .is_some_and(|assignments| assignments.can_enable(d))
+        })
+    } else if desired(key) { Some(ctx.mac()) } else { selected_address(ctx) };
     let current = (global(key) || address.is_some_and(|address| address != 0)) &&
         device_id.is_none_or(|id| u64::from_str_radix(id, 16).ok() == address);
     let outcome = if !current || !supported(ctx, key, &value) {
@@ -728,6 +815,7 @@ fn valid_saved(saved: &Saved) -> bool {
             global(key) && key == &r.key && valid(key, &r.value) && rank(r).is_some()
         })
         && saved.devices.len() <= 16
+        && saved.case_deadlines.keys().all(|address| saved.devices.contains_key(address))
         && saved.devices.iter().all(|(address, entries)| {
             address.len() == 12
                 && address

@@ -6,13 +6,18 @@ internal sealed class HearingAidEditState
 {
     private string _deviceId = "";
     private HearingAidSettings? _baseline;
+    public bool? ExpectedBoostRequest { get; private set; }
+    private HearingAidSettings? DisplayBaseline => ExpectedBoostRequest is bool boost && _baseline is { } reported
+        ? WithBoost(reported, boost) : _baseline;
     private HearingAidSettings? _written;
     private bool _pending;
     private ulong? _session;
     public bool Sending => _written is not null;
     public HearingAidSettings? Baseline => _baseline is { } value ? Copy(value) : null;
     public HearingAidSettings? Draft { get; private set; }
-    public bool Dirty { get; private set; }
+    public string? SplitBoostLabel => Draft is { } d && d.LeftConversationBoost != d.RightConversationBoost
+        ? (d.LeftConversationBoost ? "HearingAid.LeftOnly" : "HearingAid.RightOnly") : null;
+    public bool Dirty => Draft?.SameValues(_written ?? DisplayBaseline) == false;
     public bool InvalidCurve { get; private set; }
     public bool Editable { get; private set; }
     public bool CanApply => Editable && Draft is { IsValid: true } && !InvalidCurve;
@@ -29,18 +34,23 @@ internal sealed class HearingAidEditState
             _session = snapshot.HeadphoneAccommodations?.Session;
         }
         if (!available || !validRead || snapshot.HearingAidSettings is not { } settings) return true;
+        bool? boost = DongleHealthPresentation.CanEditFitting(snapshot) ? snapshot.Dongle.Health.HearingBoostRequested : null;
+        if (_written is null && Editable == snapshot.HearingAidEditable &&
+            ExpectedBoostRequest == boost && settings.SameValues(_baseline)) return false;
+        var displayed = boost is bool on ? WithBoost(settings, on) : settings;
         if (_written is not null)
         {
-            if (!snapshot.HearingAidPending && settings.SameValues(_written))
+            if (!snapshot.HearingAidPending && displayed.SameValues(_written))
             {
                 _baseline = Copy(settings);
+                ExpectedBoostRequest = boost;
                 _written = null;
                 _pending = false;
                 Editable = snapshot.HearingAidEditable;
-                Dirty = Draft?.SameValues(settings) == false;
                 return !Dirty && !InvalidCurve;
             }
-            if (_pending && !snapshot.HearingAidPending || !settings.SameValues(_baseline) && !settings.SameValues(_written))
+            if (_pending && !snapshot.HearingAidPending ||
+                !displayed.SameValues(DisplayBaseline) && !displayed.SameValues(_written))
             {
                 _written = null;
                 _pending = false;
@@ -55,13 +65,16 @@ internal sealed class HearingAidEditState
         bool editable = snapshot.HearingAidEditable;
         bool editabilityChanged = Editable != editable;
         Editable = editable;
-        if (_baseline?.SameValues(settings) == true && !editabilityChanged) return false;
+        // An echo of a sent Boost choice must not discard a newer gesture.
+        bool sameDisplay = !editabilityChanged && displayed.SameValues(DisplayBaseline);
         _baseline = Copy(settings);
-        Draft = Copy(settings);
+        ExpectedBoostRequest = boost;
+        if (sameDisplay) return false;
+        Draft = Copy(displayed);
         // Keep stored gains exact until a gain slider is edited, even outside its combined range.
         Amplification = Math.Clamp((settings.LeftAmplification + settings.RightAmplification + 2) / 4, 0, 1);
         Balance = Math.Clamp(settings.RightAmplification - settings.LeftAmplification, -1, 1);
-        Dirty = InvalidCurve = false;
+        InvalidCurve = false;
         return true;
     }
 
@@ -92,44 +105,52 @@ internal sealed class HearingAidEditState
     }
 
     public bool EditTone(float tone) => Draft is { } value && Edit(value with { LeftTone = tone, RightTone = tone });
-    public bool EditConversationBoost(bool on) => Draft is { } value &&
-        Edit(value with { LeftConversationBoost = on, RightConversationBoost = on });
+    private static HearingAidSettings WithBoost(HearingAidSettings value, bool on) =>
+        value with { LeftConversationBoost = on, RightConversationBoost = on };
+
+    public bool EditConversationBoost(bool on) => Draft is { } value && Edit(WithBoost(value, on));
 
     private bool Edit(HearingAidSettings value)
     {
         if (!CanApply || !value.IsValid) return false;
         Draft = value;
-        Dirty = !value.SameValues(_written ?? _baseline);
         return true;
     }
 
-    public void Begin()
+    public HearingAidSettings? Begin()
     {
-        _written = Draft is { } value ? Copy(value) : null;
-        Dirty = false;
+        if (Sending || !CanApply || !Dirty || Draft is not { } target || DisplayBaseline is not { } basis)
+            return null;
+        // A silent Boost reversal must reach the buds alone, even if it matches the last report.
+        if (target.LeftConversationBoost != basis.LeftConversationBoost ||
+            target.RightConversationBoost != basis.RightConversationBoost)
+            target = WithBoost(basis, target.LeftConversationBoost);
+        _written = Copy(target);
         _pending = false;
+        return Copy(target);
     }
 
     public void CancelWrite()
     {
         _written = null;
         _pending = false;
-        Draft = _baseline is { } value ? Copy(value) : null;
+        Draft = DisplayBaseline is { } value ? Copy(value) : null;
         if (Draft is { } restored)
         {
             Amplification = Math.Clamp((restored.LeftAmplification + restored.RightAmplification + 2) / 4, 0, 1);
             Balance = Math.Clamp(restored.RightAmplification - restored.LeftAmplification, -1, 1);
         }
-        Dirty = InvalidCurve = false;
+        InvalidCurve = false;
     }
 
     public void Reset()
     {
         _baseline = Draft = _written = null;
+        ExpectedBoostRequest = null;
         _pending = false;
         Amplification = 0.5f;
         Balance = 0;
-        Dirty = InvalidCurve = Editable = false;
+        InvalidCurve = Editable = false;
     }
 
     private static HearingAidSettings Copy(HearingAidSettings value) =>

@@ -75,7 +75,6 @@ public sealed class IslandWindow : Window
             double now = _clock.Elapsed.TotalMilliseconds;
             _snapshot = snapshot;
             _view.Apply(snapshot, now, _motion.Visible && !_motion.Closing && _uiSettings.AnimationsEnabled);
-            _motion.Pin(false, now);
             Show();
         }
         catch { Hide(); }
@@ -83,8 +82,11 @@ public sealed class IslandWindow : Window
 
     internal bool Connecting => _motion.Visible && _view.IsConnecting;
 
+    // The dispatcher may deliver a snapshot or a click before an overdue dismissal tick.
+    private bool CanUpdate(double now) => !_closed && !_frozen && _motion.AcceptsUpdate(now);
+
     internal bool CanUpdateNearby(Snapshot snapshot) =>
-        !_closed && !_frozen && _view.IsNearbyConnection && _motion.AcceptsUpdate(_clock.Elapsed.TotalMilliseconds) &&
+        CanUpdate(_clock.Elapsed.TotalMilliseconds) && _view.IsNearbyConnection &&
         _snapshot is { } current && current.Dongle.Session == snapshot.Dongle.Session &&
         string.Equals(current.DeviceId, snapshot.DeviceId, StringComparison.OrdinalIgnoreCase);
 
@@ -95,7 +97,6 @@ public sealed class IslandWindow : Window
         {
             _frozen = false;
             _holdConnect = false;
-            _motion.Pin(false, _clock.Elapsed.TotalMilliseconds);
             _snapshot = snapshot ?? new Snapshot { Model = model ?? "" };
             bool animate = _motion.Visible && !_motion.Closing && _uiSettings.AnimationsEnabled;
             double now = _clock.Elapsed.TotalMilliseconds;
@@ -108,17 +109,17 @@ public sealed class IslandWindow : Window
 
     public void SetConnectState(IslandConnectState state, bool hold = false)
     {
-        if (_closed || _frozen || _motion.Closing) return;
+        double now = _clock.Elapsed.TotalMilliseconds;
+        if (!CanUpdate(now)) return;
         state = _view.IsNearbyConnection ? state : IslandConnectState.Hidden;
         hold &= _view.IsNearbyConnection;
         if (_view.ConnectState == state && _holdConnect == hold) return;
         try
         {
-            double now = _clock.Elapsed.TotalMilliseconds;
             _view.SetConnectState(state, now, _uiSettings.AnimationsEnabled);
             _holdConnect = hold;
             _motion.Pin(_view.IsConnecting || _holdConnect, now);
-            if (_motion.Visible) AdvanceFrame();
+            AdvanceFrame();
         }
         catch { Hide(); }
     }
@@ -148,10 +149,10 @@ public sealed class IslandWindow : Window
 
     public void UpdateSnapshot(Snapshot snapshot)
     {
-        if (_closed || !_motion.Visible || _frozen || _motion.Closing) return;
+        double now = _clock.Elapsed.TotalMilliseconds;
+        if (!CanUpdate(now)) return;
         try
         {
-            double now = _clock.Elapsed.TotalMilliseconds;
             _snapshot = snapshot;
             _view.UpdateSnapshot(snapshot, now, _uiSettings.AnimationsEnabled);
             _motion.Pin(_view.IsConnecting || _holdConnect && _view.IsNearbyConnection, now);
@@ -168,7 +169,7 @@ public sealed class IslandWindow : Window
         // Snap a hidden popup to its final size; reverse dismissal before measuring a visible one.
         bool wasVisible = _motion.Visible;
         if (!wasVisible) Prepare();
-        _motion.Show(_clock.Elapsed.TotalMilliseconds, _uiSettings.AnimationsEnabled);
+        _motion.Show(_clock.Elapsed.TotalMilliseconds, _uiSettings.AnimationsEnabled, pinned: _view.IsConnecting);
         if (wasVisible) Prepare();
         Render(_clock.Elapsed.TotalMilliseconds);
         AppWindow.Show(false);
@@ -293,8 +294,7 @@ public sealed class IslandWindow : Window
     private void OnConnectRequested()
     {
         var callback = ConnectRequested;
-        if (_closed || _frozen || !_view.CanConnect || callback is null) return;
-        if (_motion.Closing) _motion.Show(_clock.Elapsed.TotalMilliseconds, _uiSettings.AnimationsEnabled);
+        if (!CanUpdate(_clock.Elapsed.TotalMilliseconds) || !_view.CanConnect || callback is null) return;
         SetConnectState(IslandConnectState.Connecting);
         callback();
     }

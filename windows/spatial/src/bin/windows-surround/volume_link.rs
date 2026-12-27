@@ -64,6 +64,10 @@ fn gain_for(steam: State, dongle: State, db: f32) -> f32 {
     10f32.powf((-db).min(36.) / 20.)
 }
 
+fn same_level(a: f32, b: f32) -> bool {
+    (a == 0.) == (b == 0.) && (a - b).abs() <= 0.0001
+}
+
 fn write(
     endpoint: &impl Volume,
     before: State,
@@ -78,8 +82,7 @@ fn write(
     // A COM read or setter can block through shutdown or another user edit.
     let live = || !signal.stop.load(Ordering::Acquire) && signal.changes() == changes;
     let level = current.level == before.level
-        && ((current.level == 0.) != (goal.level == 0.)
-            || (current.level - goal.level).abs() > 0.0001)
+        && !same_level(current.level, goal.level)
         && (0.0..=1.0).contains(&goal.level);
     let mute = current.muted == before.muted && current.muted != goal.muted;
     if mute && goal.muted && live() {
@@ -140,6 +143,22 @@ impl Signal {
             self.mute.load(Ordering::Acquire),
         ]
     }
+
+    fn publish_gain(&self, token: u64, published: Option<u64>, gain: f32) -> Option<u64> {
+        let before = f32::from_bits(token as u32);
+        // A missed notification still needs the stale-packet and mute guards.
+        let missed = published == Some(token) && before != gain;
+        let revision = (token >> 32) + u64::from(missed);
+        let next = revision << 32 | u64::from(gain.to_bits());
+        // A callback during the COM calls owns the newer state.
+        self.target
+            .compare_exchange(token, next, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        if missed && (before == 0. || gain == 0.) {
+            self.discard.store(true, Ordering::Release);
+        }
+        Some(next)
+    }
 }
 
 // Either endpoint's edit may be overwritten by an older setter already in flight.
@@ -165,16 +184,21 @@ fn reflected_goal(
     changes: [u64; 2],
     current: [u64; 2],
     done: [u64; 2],
-    startup: bool,
+    previous: Option<(State, State)>,
 ) -> State {
-    let reflect = |i: usize| changes[i] == current[i] && (startup || changes[i] != done[i]);
+    // A delayed USB readback can settle without another Core Audio callback.
+    // Follow it only on a still-linked Steam slider. Polling never issues a mute edit.
+    let linked =
+        previous.is_none_or(|(s, d)| steam.level == s.level && same_level(s.level, d.level));
+    let reflect =
+        |i: usize, follow: bool| changes[i] == current[i] && (follow || changes[i] != done[i]);
     State {
-        level: if reflect(0) {
+        level: if reflect(0, linked) {
             actual.level
         } else {
             steam.level
         },
-        muted: if reflect(1) {
+        muted: if reflect(1, previous.is_none()) {
             actual.muted
         } else {
             steam.muted
@@ -249,20 +273,20 @@ fn synchronize(
     dongle: &impl Volume,
     signal: &Signal,
     done: &mut [u64; 2],
-    startup: bool,
+    previous: Option<(State, State)>,
 ) -> windows::core::Result<(State, State)> {
     let changes = signal.changes();
     let s = steam.read()?;
     let d = dongle.read()?;
     // Steam may have changed before the physical endpoint was observable.
     // Always open at the current headphone level and mute state.
-    let actual = if startup {
+    let actual = if previous.is_none() {
         d
     } else {
         let goal = physical_goal(d, changes, *done);
         write(dongle, d, goal, signal, changes)?
     };
-    let goal = reflected_goal(s, actual, changes, signal.changes(), *done, startup);
+    let goal = reflected_goal(s, actual, changes, signal.changes(), *done, previous);
     let reflected = write(steam, s, goal, signal, changes)?;
     if signal.changes() == changes {
         *done = changes;
@@ -282,31 +306,29 @@ fn monitor(
     let dongle = Watch::open(enumerator.get_device(&ids[1])?, signal, wake)?;
     let mut done = signal.changes();
     let mut startup = Some(started);
+    let mut previous = None;
+    let mut published = None;
     loop {
         let token = signal.target.load(Ordering::Acquire);
         if signal.stop.load(Ordering::Acquire) {
             return Ok(());
         }
-        let (reflected, actual) =
-            synchronize(&steam.0, &dongle.0, signal, &mut done, startup.is_some())?;
+        let (reflected, actual) = synchronize(&steam.0, &dongle.0, signal, &mut done, previous)?;
         if signal.stop.load(Ordering::Acquire) {
             return Ok(());
         }
         let db = unsafe { steam.0.GetMasterVolumeLevel()? };
         let gain = gain_for(reflected, actual, db);
-        // If a user edit arrived during these COM calls its callback owns the newer state.
-        let accepted = signal.target.compare_exchange(
-            token,
-            (token & !u64::from(u32::MAX)) | u64::from(gain.to_bits()),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-        if accepted.is_ok()
-            && let Some(ready) = startup.take()
-        {
-            let _ = ready.send(());
+        if let Some(next) = signal.publish_gain(token, published, gain) {
+            previous = Some((reflected, actual));
+            published = Some(next);
+            if let Some(ready) = startup.take() {
+                let _ = ready.send(());
+            }
         }
-        if events.recv().is_err() {
+        if let Err(mpsc::RecvTimeoutError::Disconnected) =
+            events.recv_timeout(Duration::from_millis(500))
+        {
             return Ok(());
         }
     }
@@ -659,11 +681,79 @@ mod tests {
             for state in [quiet, zero] {
                 endpoint.external(state);
                 assert_eq!(
-                    synchronize(&steam, &dongle, &signal, &mut done, false).unwrap(),
+                    synchronize(&steam, &dongle, &signal, &mut done, Some((zero, zero))).unwrap(),
                     (state, state)
                 );
             }
         }
+    }
+
+    #[test]
+    fn late_usb_level_follows_through_without_replaying_gain_or_changing_mute() {
+        let signal = Signal::default();
+        let mut done = signal.changes();
+        let steam = Endpoint::new(
+            &signal,
+            State {
+                level: 0.41001,
+                ..INITIAL
+            },
+        );
+        let dongle = Endpoint::new(&signal, INITIAL);
+        let initial = synchronize(&steam, &dongle, &signal, &mut done, None).unwrap();
+        assert_ne!(initial.0.level, initial.1.level);
+        let quiet = State {
+            level: 0.12,
+            ..INITIAL
+        };
+        // The hardware settles after the first read, without notifying the renderer.
+        dongle.state.set(quiet);
+        dongle.during_set.set(Some(INITIAL));
+        steam.state.set(State {
+            muted: true,
+            ..initial.0
+        });
+        let pair = synchronize(&steam, &dongle, &signal, &mut done, Some(initial)).unwrap();
+        assert_eq!(pair.0.level, quiet.level);
+        assert!(pair.0.muted);
+        assert_eq!(pair.1, quiet);
+        assert_eq!(dongle.during_set.get(), Some(INITIAL));
+        // A manual Steam change racing a second readback wins on that endpoint.
+        let manual = State {
+            level: 0.09,
+            muted: true,
+        };
+        steam.state.set(manual);
+        dongle.state.set(INITIAL);
+        let pair = synchronize(&steam, &dongle, &signal, &mut done, Some(pair)).unwrap();
+        assert_eq!(pair, (manual, INITIAL));
+        assert_eq!(
+            synchronize(&steam, &dongle, &signal, &mut done, Some(pair)).unwrap(),
+            pair
+        );
+        assert_eq!(dongle.during_set.get(), Some(INITIAL));
+    }
+
+    #[test]
+    fn missed_readbacks_fence_old_packets_and_cannot_release_a_newer_mute() {
+        let signal = Signal::default();
+        let first = signal.publish_gain(0, None, 4.).unwrap();
+        assert_eq!(signal.publish_gain(first, Some(first), 4.), Some(first));
+        let silent = signal.publish_gain(first, Some(first), 0.).unwrap();
+        assert_eq!(silent >> 32, 1);
+        assert!(signal.discard.swap(false, Ordering::AcqRel));
+        let resumed = signal.publish_gain(silent, Some(silent), 4.).unwrap();
+        assert_eq!(resumed >> 32, 2);
+        assert!(signal.discard.swap(false, Ordering::AcqRel));
+        signal.changed(
+            INITIAL,
+            State {
+                muted: true,
+                ..INITIAL
+            },
+        );
+        assert_eq!(signal.publish_gain(resumed, Some(resumed), 4.), None);
+        assert_eq!(signal.target.load(Ordering::Acquire) as u32, 0);
     }
 
     #[test]
@@ -686,8 +776,8 @@ mod tests {
             muted: true,
         };
         let dongle = Endpoint::new(&signal, quiet);
-        for startup in [true, false] {
-            let pair = synchronize(&steam, &dongle, &signal, &mut done, startup).unwrap();
+        for previous in [None, Some((quiet, quiet))] {
+            let pair = synchronize(&steam, &dongle, &signal, &mut done, previous).unwrap();
             assert_eq!(pair, (quiet, quiet));
         }
     }
@@ -719,10 +809,11 @@ mod tests {
                 };
                 first.external(requested);
                 last.during_set.set(Some(latest));
-                synchronize(&steam, &dongle, &signal, &mut done, false).unwrap();
+                let previous = Some((initial, initial));
+                synchronize(&steam, &dongle, &signal, &mut done, previous).unwrap();
                 assert!(last.during_set.get().is_none());
                 assert_eq!(last.state.get(), requested);
-                let pair = synchronize(&steam, &dongle, &signal, &mut done, false).unwrap();
+                let pair = synchronize(&steam, &dongle, &signal, &mut done, previous).unwrap();
                 assert_eq!(pair, (latest, latest));
             }
         }
@@ -742,14 +833,15 @@ mod tests {
             level: 0.15,
             ..INITIAL
         }));
-        synchronize(&steam, &dongle, &signal, &mut done, false).unwrap();
+        let previous = Some((INITIAL, INITIAL));
+        synchronize(&steam, &dongle, &signal, &mut done, previous).unwrap();
         let expected = State {
             level: 0.15,
             muted: true,
         };
         assert_eq!(dongle.state.get(), expected);
         assert_eq!(
-            synchronize(&steam, &dongle, &signal, &mut done, false).unwrap(),
+            synchronize(&steam, &dongle, &signal, &mut done, previous).unwrap(),
             (expected, expected)
         );
     }
@@ -769,10 +861,10 @@ mod tests {
         };
         let steam = Endpoint::new(&signal, INITIAL);
         let dongle = Endpoint::new(&signal, changed);
-        synchronize(&steam, &dongle, &signal, &mut [0; 2], true).unwrap();
+        synchronize(&steam, &dongle, &signal, &mut [0; 2], None).unwrap();
         assert_eq!(steam.state.get(), INITIAL);
         let next = link();
-        synchronize(&steam, &dongle, &next.signal, &mut [0; 2], true).unwrap();
+        synchronize(&steam, &dongle, &next.signal, &mut [0; 2], None).unwrap();
         assert_eq!(steam.state.get(), changed);
     }
 
@@ -867,7 +959,7 @@ mod tests {
         let signal = Signal::default();
         let zero = signal.changes();
         assert_eq!(physical_goal(old, zero, zero), old);
-        assert_eq!(reflected_goal(level, mute, zero, zero, zero, true), mute);
+        assert_eq!(reflected_goal(level, mute, zero, zero, zero, None), mute);
         signal.changed(old, level);
         signal.changed(old, mute);
         let changes = signal.changes();
@@ -912,7 +1004,14 @@ mod tests {
         signal.changed(a, b);
         let captured_b = signal.changes();
         assert_eq!(
-            reflected_goal(b, rounded_a, captured_a, captured_b, initial, false),
+            reflected_goal(
+                b,
+                rounded_a,
+                captured_a,
+                captured_b,
+                initial,
+                Some((original, original))
+            ),
             b
         );
         assert_eq!(physical_goal(rounded_a, captured_b, captured_a), b);
@@ -921,7 +1020,14 @@ mod tests {
             ..original
         };
         assert_eq!(
-            reflected_goal(b, rounded_b, captured_b, captured_b, captured_a, false),
+            reflected_goal(
+                b,
+                rounded_b,
+                captured_b,
+                captured_b,
+                captured_a,
+                Some((b, rounded_a))
+            ),
             rounded_b
         );
         assert_eq!(physical_goal(rounded_b, captured_b, captured_b), rounded_b);

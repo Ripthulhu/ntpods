@@ -27,8 +27,9 @@ internal sealed class IslandMotion(double holdMilliseconds = 4000, double openin
     public double PayloadOffset => -8 * (1 - Expansion);
     public double DismissDelay(double now) => Math.Max(1, holdMilliseconds - (now - _started));
 
-    public void Show(double now, bool animate)
+    public void Show(double now, bool animate, bool pinned = false)
     {
+        Pin(pinned, now);
         Advance(now);
         _animate = animate;
         if (animate && _phase == Phase.Opening) return;

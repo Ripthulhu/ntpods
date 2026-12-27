@@ -13,10 +13,20 @@ import airpods_hearing as hearing
 import airpods_update as update
 from airpods_update_usb import ConnectionChanged, identify
 from audio_diagnostics import HEADER, Hid, RequestRejected, SessionChanged, Unsupported
+from dongle_protocol import CAPABILITIES, STATUS_FLAGS
+
+
+FIRMWARE_ACTIONS = ('check', 'verify', 'install')
 
 
 def result(status, **fields):
     return dict(status=status, **fields)
+
+
+def part_versions(components, family, case):
+    models = (family.case,) if case else family.buds
+    return [dict(model=m, active=components[m].active, staged=components[m].staged)
+            if m in components else dict(model=m) for m in models]
 
 
 def firmware(device, request, progress):
@@ -37,16 +47,15 @@ def firmware(device, request, progress):
         if family.catalog != request['family']:
             return result('Changed')
         confirmed = update._show_components(components, build, family, case)
-        return result('Installed' if confirmed else 'Unconfirmed', build=build)
+        return result('Installed' if confirmed else 'Unconfirmed', build=build,
+                      versions=part_versions(components, family, case))
     components, family, asset = update.check(device, target, case_only=case)
     # Installation always makes a fresh discovery. Never silently substitute a
     # newer catalog entry, different part or replacement Bluetooth session.
     if action == 'install' and (request['connection'] != target.connection_id or
             request['family'] != family.catalog or request['build'] != asset.build):
         return result('Changed')
-    models = (family.case,) if case else family.buds
-    versions = [dict(model=m, active=components[m].active, staged=components[m].staged)
-                if m in components else dict(model=m) for m in models]
+    versions = part_versions(components, family, case)
     state = dict(build=asset.build, family=family.catalog, connection=target.connection_id, case=case,
                  signing=case and bool(family.signing), experimental=family != catalog.PRO3,
                  versions=versions)
@@ -74,6 +83,8 @@ def firmware(device, request, progress):
             return result('Unconfirmed', **state)
     if action == 'install' and (request.get('retry') is True) != retry:
         return result('Changed')
+    if not asset.has_archive_metadata:
+        return result('PackageFailed', **state)
     if action == 'check':
         return result('Available', **state)
     if action != 'install':
@@ -91,8 +102,14 @@ def dispatch(device, request, progress):
             or not any(status[12:18]) or status[12:18].hex() != request['peer'].lower()):
         return result('Changed')
     action = request['action']
-    if action in ('check', 'verify', 'install'):
+    if action in FIRMWARE_ACTIONS:
         return firmware(device, request, progress)
+    if action in ('buffer', 'restart', 'charge', 'mic'):
+        connected = STATUS_FLAGS['a2dp_connected'] | STATUS_FLAGS['aacp_ready']
+        if status[7] & connected != connected:
+            return result('Changed')
+        if not status[42] & CAPABILITIES['typed_features']:
+            return result('Unavailable')
     if action == 'buffer':
         return result('BufferSet', buffer=client.game_buffer(request.get('buffer')))
     if action == 'restart':
@@ -134,6 +151,8 @@ def execute(request, notify):
             return dispatch(device, request, progress)
     except airpods.Unconfirmed:
         return result('Unverified')
+    except airpods.OptimizedChargingRequired:
+        return result('ChargeRequired')
     except (OSError, RuntimeError, ValueError, KeyError) as error:
         if applying or phase in ('Reconnect', 'Readback', 'CloseCase'):
             return result('Unconfirmed', build=request['build'])
@@ -147,6 +166,8 @@ def execute(request, notify):
             return result('Busy')
         if isinstance(error, Unsupported) or isinstance(error, RequestRejected) and error.code in (1, 7):
             return result('Unavailable')
+        if request.get('action') not in FIRMWARE_ACTIONS:
+            return result('Failed')
         if isinstance(error, (TimeoutError, ConnectionError)) or isinstance(error.__cause__, OSError):
             return result('Network')
         if phase == 'Download':
@@ -164,7 +185,7 @@ def main():
         import airpods_case
         assert airpods_case._signing_context().check_hostname
         assert list_ports.comports and ssl.create_default_context() and airpods_mtic.validate_asset
-        assert set(airpods.GAME_BUFFER_MS.values()) == {15, 30, 60}
+        assert airpods.GAME_BUFFER_MS == {15, 30, 60}
         print('Packaged AirPods service ready')
         return
     stream = sys.stdout

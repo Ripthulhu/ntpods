@@ -34,7 +34,7 @@ public sealed class TrayMenuWindow : Window
         Content = _view;
         Title = "NTPods menu";
 
-        _view.OnCommand = command => _client.Send(command);
+        _view.OnCommand = (command, epoch) => _client.Send(command, epoch);
         _view.OnOpen = () => _onOpen();
         _view.OnBatteries = onBatteries;
         _view.OnQuit = () => _onQuit();

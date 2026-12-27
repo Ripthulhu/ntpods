@@ -41,8 +41,15 @@ static void CheckDongleService()
     Check(!(check with { Case = false }).CanInstall && !(check with { Case = null }).CanInstall,
         "An earbud operation reused an offer for a signed case");
     Check(DongleService.Parse("""{"progress":"Preflight"}""").Progress == "Preflight", "Lost signing service check");
-    var pending = check with { Status = "Unconfirmed" };
+    var pending = check.FirmwareResult(new("Unconfirmed", "9B47"));
     Check(!pending.CanInstall && pending.CanVerify, "Unconfirmed result offered a second write");
+    Check(pending.Versions == null, "Reused pre-install versions after losing the reply");
+    var readback = pending.FirmwareResult(DongleService.Parse(
+        """{"status":"Unconfirmed","build":"9B47","versions":[{"model":"A3122","active":"8B41","staged":"9B47"}]}"""));
+    Check(readback.CanVerify && !readback.CanInstall &&
+        readback.Versions is [{ Model: "A3122", Active: "8B41", Staged: "9B47" }], "Lost staged case version");
+    try { pending.FirmwareResult(new("Unconfirmed", "9B46")); throw new Exception("Accepted a different build"); }
+    catch (InvalidDataException) { }
     Check(DongleService.Parse("""{"progress":"CloseCase"}""").Progress == "CloseCase", "Lost case cue");
     foreach (var line in new[] { """{"status":"Available"}""", """{"status":"BufferSet","buffer":99}""",
         """{"progress":"Unknown"}""", """{"status":"Installed","build":"bad"}""", """{"status":"MicRead","counts":[5]}""" })
@@ -52,7 +59,35 @@ static void CheckDongleService()
     }
 }
 
+static void CheckDongleTools()
+{
+    var d = new DongleState { Connected = true, ControlsReady = true, Streaming = true, Codec = 2 };
+    Check(DongleService.ToolBlockReason(d, "mic") == "Unavailable", "Typed feature missing");
+    d.Capabilities = 16;
+    Check(DongleService.ToolBlockReason(d, "buffer") is null &&
+        DongleService.ToolBlockReason(d, "buffer", saveBuffer: true) == "Busy", "Streaming must allow reads only");
+    Check(DongleService.ToolBlockReason(d, "restart") == "RestartHelp", "AAC restart offered");
+    d.Codec = 3;
+    Check(DongleService.ToolBlockReason(d, "restart") is null, "AAC-ELD restart blocked");
+    d.Health.Audio = new() { MicrophoneActive = true };
+    Check(DongleService.ToolBlockReason(d, "restart") == "RestartHelp", "Restart during microphone use");
+    d.Streaming = false;
+    Check(DongleService.ToolBlockReason(d, "buffer", saveBuffer: true) == "Busy", "Buffer save during capture");
+    d.Health.Audio = new() { GameModeState = "pending", GameModeRequested = true };
+    Check(DongleService.ToolBlockReason(d, "buffer", saveBuffer: true) is null, "Paused Game Mode blocked a save");
+    d.Health.Audio = null;
+    Check(DongleService.ToolBlockReason(d, "charge") == "ChargeRequired", "Missing charging report accepted");
+    d.Health.DeviceControls[0x3B] = 2;
+    Check(DongleService.ToolBlockReason(d, "charge") == "ChargeRequired", "Charging opt-out ignored");
+    d.Health.DeviceControls[0x3B] = 1;
+    Check(DongleService.ToolBlockReason(d, "charge") is null, "Charging opt-in ignored");
+    Check(DongleService.Parse("""{"status":"ChargeRequired"}""").Status == "ChargeRequired", "Lost charging help");
+    d.ControlsReady = false;
+    Check(DongleService.ToolBlockReason(d, "buffer", saveBuffer: true) == "Changed", "Lost connection during save");
+}
+
 CheckDongleService();
+CheckDongleTools();
 
 if (args is ["--commands-only", var commandName])
 {
@@ -181,8 +216,17 @@ await using (var client = new DaemonClient(name + "-events", name + "-cmds", () 
         await Until(() => Volatile.Read(ref lastLid) is not null);
         Check(Volatile.Read(ref lastLid) is DaemonEvent.PairedLid("001122334455", false, 2),
             "A paired lid edge must reach the client with its exact owner and order.");
+        DaemonEvent.HeartRate? rate = null;
+        client.HeartRateReceived += reply => Volatile.Write(ref rate, reply);
+        await first.Event("""{"event":"heart_rate","session":1,"generation":2,"pair_token":3,"request_id":4,"active":true,"bpm":70,"age_ms":50,"as_of_ms":1000}""");
+        await Until(() => Volatile.Read(ref rate) != null);
+        Check(Volatile.Read(ref rate) is DaemonEvent.HeartRate(1, 2, 3, 4, true, 70, 50, 1000),
+            "A private heart-rate response must retain the target and age.");
+        var abandoned = new HeartRateCmd { Action = "start", Session = 1, Generation = 2, PairToken = 3, RequestId = 4 };
+        Check(client.Send(abandoned, firstEpoch, new CancellationToken(canceled: true)),
+            "The expired command must reach the queue for this check.");
         Check(client.Send(new SetVolumeCmd { Percent = 30 }), "A ready connection accepts commands.");
-        Check((await first.Read())!.Contains("\"percent\":30"), "The connected writer must deliver the requested command.");
+        Check((await first.Read())!.Contains("\"percent\":30"), "Discard an abandoned sensor request and deliver the next command.");
         int before = Volatile.Read(ref disconnected);
         first.Commands.Dispose();
         // No user command: the idle probe must notice a closed command direction.
@@ -207,7 +251,10 @@ await using (var client = new DaemonClient(name + "-events", name + "-cmds", () 
         await Until(() => Volatile.Read(ref lastPreferences) is { DeviceId: "aabbccddeeff" });
         Check(Volatile.Read(ref lastPreferences)?.Find("theme")?.GetString() == "dark",
             "The new session receives local settings.");
-        client.Send(new SetVolumeCmd { Percent = 55 });
+        await Until(() => Volatile.Read(ref last)?.SessionEpoch == secondEpoch);
+        Check(!client.Send(new SetVolumeCmd { Percent = 95 }, firstEpoch) &&
+            !client.Send(new ToggleMuteCmd(), firstEpoch), "Stale volume or mute actions must not reach a replacement session.");
+        Check(client.Send(new SetVolumeCmd { Percent = 55 }, secondEpoch), "Fresh volume changes must still work.");
         Check((await second.Read())!.Contains("\"percent\":55"), "Queued commands from the old session must not replay.");
         int before = Volatile.Read(ref disconnected);
         for (int i = 0; i < 64; i++) client.Send(new SetVolumeCmd { Percent = 40 });
@@ -229,6 +276,40 @@ await using (var client = new DaemonClient(name + "-events", name + "-cmds", () 
     }
 }
 
+static async Task CheckStalledSession(bool sendState)
+{
+    var name = "ntpods-stall-" + Guid.NewGuid().ToString("N");
+    await using var client = new DaemonClient(name + "-events", name + "-cmds", () => null);
+    int disconnected = 0;
+    client.ConnectionChanged += connected => { if (!connected) Interlocked.Increment(ref disconnected); };
+    using (var stalled = new Fixture(name))
+    {
+        client.Start();
+        await stalled.Connect();
+        await stalled.ReadHandshake();
+        int before = Volatile.Read(ref disconnected);
+        if (sendState)
+        {
+            await stalled.State();
+            await Until(() => client.IsReady);
+            // Fill the unread pipe without reaching the 256-message queue limit.
+            var large = new { cmd = "ping", padding = new string('x', 8192) };
+            for (int i = 0; i < 16; i++) Check(client.Send(large), "Could not queue the blocked write.");
+        }
+        await Until(() => Volatile.Read(ref disconnected) > before);
+        Check(!client.IsReady, "A missing first state or stalled write must retire both pipes.");
+    }
+    using var next = new Fixture(name);
+    await next.Connect();
+    await next.ReadHandshake();
+    await next.State();
+    await Until(() => client.IsReady);
+    Check(client.Send(new PingCmd()) && await next.Read() == "{\"cmd\":\"ping\"}",
+        "A stalled session must reconnect without replaying its backlog.");
+}
+
+await Task.WhenAll(CheckStalledSession(false), CheckStalledSession(true));
+
 for (int attempt = 0; attempt < 5; attempt++)
 {
     string mismatch = "ntpods-pid-test-" + Guid.NewGuid().ToString("N");
@@ -238,16 +319,15 @@ for (int attempt = 0; attempt < 5; attempt++)
     start.ArgumentList.Add(mismatch);
     using var process = Process.Start(start)!;
     Task<string> childError = process.StandardError.ReadToEndAsync();
-    // Arm the child server's accept before the client can connect and reject it.
-    // Otherwise Windows can report ERROR_NO_DATA from WaitForConnectionAsync:
-    // the correct PID rejection already closed the pipe before accept began.
+    // Accept on both pipes before starting the client. PID rejection can close either immediately.
     Check(await process.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)) == "commands-ready",
         "The command fixture must be accepting connections before the mismatch test starts.");
     await using var client = new DaemonClient(mismatch + "-events", mismatch + "-cmds", () => null);
     int ready = 0;
     client.ConnectionChanged += connected => { if (connected) Interlocked.Increment(ref ready); };
+    Task eventsConnected = events.WaitForConnectionAsync();
     client.Start();
-    await events.WaitForConnectionAsync().WaitAsync(TimeSpan.FromSeconds(10));
+    await eventsConnected.WaitAsync(TimeSpan.FromSeconds(10));
     await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
     Check(process.ExitCode == 0 && ready == 0 && !client.IsReady,
         $"Pipes from two backend processes must never form a ready session. Exit={process.ExitCode}, ready={ready}, IsReady={client.IsReady}. {await childError}");

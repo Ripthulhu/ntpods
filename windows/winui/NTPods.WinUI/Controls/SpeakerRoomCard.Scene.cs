@@ -20,8 +20,13 @@ public sealed partial class SpeakerRoomCard
 
     internal void SetWindowVisible(bool visible)
     {
+        if (_windowVisible == visible) return;
         _windowVisible = visible;
-        if (visible && _sceneVisible) LayoutAndDraw();
+        if (visible && _sceneVisible && IsLoaded)
+        {
+            OpenScene();
+            LayoutAndDraw();
+        }
     }
 
     internal void SetSceneVisible(bool visible)
@@ -34,7 +39,7 @@ public sealed partial class SpeakerRoomCard
 
     private async void OpenScene()
     {
-        if (_scene != null) return;
+        if (_scene != null || !_windowVisible) return;
         WebView2? view = null;
         try
         {
@@ -146,6 +151,7 @@ public sealed partial class SpeakerRoomCard
 
     private void UpdateScene()
     {
+        if (!_sceneVisible || !_windowVisible) return;
         var speakers = SpatialRoomLayout.Channels.Where(s => _room.Includes(s.Bit) && s.Bit != 3).Select(s => new
         {
             bit = s.Bit, label = s.Label, name = Localize.Get("Room_" + s.Label),

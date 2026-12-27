@@ -203,11 +203,12 @@ public sealed partial class SettingsPage : UserControl
     private static string FriendlyModel(string model) => string.IsNullOrWhiteSpace(model) ? "—" :
         DeviceModels.Find(model) is { Known: true } profile ? $"{profile.Name} ({model})" : model;
 
-    // The device info (incl. serial) is covered by a frosted blur; the eye toggles it.
+    // Covering the serial visually still leaves it available to screen readers.
     private void RevealInfo_Toggled(object sender, RoutedEventArgs e)
     {
-        if (InfoBlur is not null)
-            InfoBlur.Visibility = RevealInfo.IsChecked == true ? Visibility.Collapsed : Visibility.Visible;
+        bool show = RevealInfo.IsChecked == true;
+        SerialText.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        InfoBlur.Visibility = show ? Visibility.Collapsed : Visibility.Visible;
     }
 
 }

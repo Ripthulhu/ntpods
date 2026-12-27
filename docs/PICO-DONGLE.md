@@ -7,17 +7,17 @@ Windows needs no separate Bluetooth connection to the earbuds.
 
 [Connect and play](../README.md#connect-and-play) · [AirPods firmware](#airpods-firmware) ·
 [Game Mode and tools](#dongle-tools) · [Spatial audio](#spatial-audio) ·
-[Reports](#airpods-reports) · [Troubleshooting](#troubleshooting)
+[Hearing settings](WINDOWS-FEATURES.md#hearing-settings) · [Reports](#airpods-reports) ·
+[Troubleshooting](#troubleshooting)
 
 ## Connection lifecycle
 
 The dongle boots as control-only `CAFE:4005`. It exposes `CAFE:4015` with USB
-audio after the selected AirPods' audio-profile connection is established, unless
-Bluetooth phone input excludes USB audio. Both personalities retain the same
+audio after the selected AirPods' audio link opens. Both modes retain the same
 serial and vendor usage `FF31:0001`. NTPods discovers that collection and validates
 the 64-byte `APDG` status instead of relying on interface numbers.
 
-A personality change detaches USB briefly. The daemon reopens HID, starts a new
+Switching USB modes briefly disconnects the board. The daemon reopens HID, starts a new
 host session, retires old commands and reloads settings. A board remains attached
 when USB headphones are absent. The app distinguishes the board, AirPods link,
 control readiness and USB audio availability. None proves that Windows selected
@@ -37,7 +37,8 @@ AirPods is still accepted.
 
 ### Phone paired directly to the AirPods
 
-With two-host switching on a compatible pair, the dongle opens the Bluetooth
+Pair the phone with the AirPods in the phone’s Bluetooth settings.
+With automatic reconnect on a compatible pair, the dongle opens the Bluetooth
 audio connection in standby so Windows can offer it as an output. The phone
 can interrupt PC music. Once the AirPods report that phone audio has ended,
 the dongle can take back the route if Windows is still sending audible samples.
@@ -47,30 +48,19 @@ connects and may need a button press to return from an interruption.
 
 ### Phone paired to the dongle
 
-For a Bluetooth music relay, pause playback and microphone use. Choose
-**AirPods Dongle → Pair phone** and select **AirPods Dongle** in the phone’s
-Bluetooth settings within two minutes. The phone sends music to the Pico,
-which forwards it to the paired AirPods. The USB headphones may disappear
-while the phone uses this route. The standard firmware supports music relay.
-Bluetooth calls over the relay require experimental firmware.
+[Standard and diagnostic firmware](https://github.com/Ripthulhu/airpods-dongle#switch-between-pc-and-phone)
+leave old phone pairings inactive. Only legacy relay builds can accept
+**Pair Bluetooth audio source…**. On those builds, phone audio can temporarily
+remove the USB headphones.
 
 ## Settings and confirmation
 
-Settings read automatically. Transient initial reads retry with bounded backoff.
-Writes never replay after timeout or session loss. Live editors retain one
-in-flight write and the latest complete choice, preserving untouched fields.
-Changes to clinical hearing modes and profiles use the existing firmware workflow
-lease, confirmed baselines and restoration checks.
-
-Local command acceptance remains separate from fresh AirPods readback. Firmware
-controls model/value support. Unknown settings do not become confirmed defaults.
-Last-known battery values retain their independent observation ages. A retained
-case percentage never grants charging, presence or audio ownership.
-
-Output codec/profile and Game Mode use firmware typed features. Codec and bitrate
-changes require idle audio and renegotiate the output connection. Game Mode can
-change live, starts off at firmware boot and has separate pending, sent and
-confirmed states. Firmware performs timing adjustments.
+NTPods reads current settings when controls connect. It retries initial
+reads after temporary errors. It does not replay a write after a timeout
+or lost session. A successful send can still be waiting for confirmation
+from the AirPods. [Hearing profile changes](WINDOWS-FEATURES.md#hearing-settings)
+require a current fitting. Changing codec or bitrate requires idle audio
+and can briefly reconnect the AirPods.
 
 ## AirPods firmware
 
@@ -130,8 +120,8 @@ windows. Each category has its own switch.
 
 Early lid detection requires a paired AirPods Pro 3 case and dongle firmware
 that reports lid events. After restarting the dongle, connect the AirPods
-once so the dongle can recognize the pair. Game Mode playback and microphone
-use can pause scanning, so the island may appear only when audio connects.
+once so the dongle can recognize the pair. PC playback in either mode and
+microphone use can pause scanning, so the island may appear only when audio connects.
 Older firmware still supports connection notices and nearby battery readings.
 Use **Show batteries** in the tray to check the latest levels at any time.
 
@@ -144,29 +134,36 @@ symbol requires a fresh reading.
 
 ## Dongle tools
 
-Expand **AirPods Dongle** to find these actions. Toggle Game Mode during
-supported AAC-ELD playback using the playback controls or two short button
-presses. The switch starts off after a power cycle.
+Expand **AirPods Dongle** to find these actions. **Playback → Game Mode**
+requires Pro 3, AirPods firmware major 8 or later, AAC-ELD and Bluetooth
+delay reporting. Close the microphone before switching. Two short presses
+on the Pico button also toggle Game Mode. It starts off after a power cycle.
 
 * **Game Mode buffer** reads the saved target. Choose 60 ms (default),
   30 ms or 15 ms. Pause audio before saving. Lower targets can make
   interruptions more noticeable. The target is independent of the 20 ms USB
   reserve and does not measure end-to-end latency.
-* **Restart Audio** restarts active stereo playback on the same connection.
-  Stop microphone use first. The dongle keeps the selected Game Mode.
+* **Restart Audio** requires active AAC-ELD playback with the dongle owning
+  audio. Stop microphone use first. It restarts playback on the same
+  connection and keeps the selected Game Mode.
 * **Microphone timing** reads packet, decode, publication and role-change
   counters without recording audio.
-* On AirPods Pro 3 running 9B47, **Charge to Full** requests a four-hour
-  charge window when Optimized Battery Charging is on. **Save hearing
-  profile** creates a new, unencrypted LibrePods backup in a private folder
-  you choose. **Compare hearing profile** compares the file with the same
-  pair. Neither action writes settings to the earbuds.
+* On AirPods Pro 3 running 9B47, **Charge to Full** requires idle audio
+  and confirmation that **Optimized Charge Limit** is on. It clears the
+  current charging prediction and requests a four-hour exception. The
+  limit stays enabled. The case does not confirm the request.
+* On Pro 3 running 9B47, **Save hearing profile** creates an unencrypted
+  LibrePods `.bin` file. Choose a private folder. **Compare hearing profile**
+  checks it against the same pair.
+  For Windows-protected files, use [Hearing profile backup](WINDOWS-FEATURES.md#hearing-profile-backup).
 
 ## Spatial audio
 
 Open **Spatial audio** in the device settings for a selected AirPods Pro 3
 pair. Start, calibration and ear profile comparison all target the selected
-dongle. The room re-centers when media resumes. It requests up to 100 Hz
+dongle. The USB motion stream supplies head orientation for the room.
+Stop head tracking before requesting [heart rate](WINDOWS-FEATURES.md#heart-rate).
+The room re-centers when media resumes. It requests up to 100 Hz of
 motion. Current Game Mode firmware caps motion at 50 Hz for all three buffer
 targets. Legacy timing builds cap it at 30 Hz.
 
@@ -261,18 +258,19 @@ stream 2, codec 3 layout. Five zero bins cannot rule out a dropout.
 ## CLI coverage
 
 The daemon already handles pairing, reconnect, listening modes, stem controls,
-Game Mode, Custom Transparency, Hearing Aid and Headphone Accommodations.
+Game Mode, [Equalizer](WINDOWS-FEATURES.md), [Loud Sound Reduction](WINDOWS-FEATURES.md#hearing-settings),
+Custom Transparency, Hearing Aid and Headphone Accommodations.
 These controls use the existing HID session and device readback.
 
-EQ, loud-sound reduction, explicit disconnect
-and extended catalog inspection are available through the firmware CLI.
+The firmware CLI also supports Loud Sound Reduction, explicit disconnect
+and extended catalog inspection.
 [Firmware CLI guide](https://github.com/Ripthulhu/airpods-dongle/blob/main/docs/CLI.md)
 
 ## Troubleshooting
 
 | What you see | What to check |
 | --- | --- |
-| The board appears without headphones | Reconnect the saved AirPods. The Pico exposes USB audio once the Bluetooth audio link is up and the relay no longer needs it. |
+| The board appears without headphones | Reconnect the saved AirPods. The Pico exposes USB audio once the Bluetooth audio link opens. |
 | A player advances silently | Check its output, the phone’s audio route and the selected board. Press the dongle button once to request audio. |
 | Game Mode skips | Try the 60 ms target or switch Game Mode off to restore normal buffering. For persistent distortion with the microphone idle, use **Restart Audio** once. |
 | The room shows only yaw | Calibrate the bud currently supplying motion. After a firmware change the app may require a new calibration. |

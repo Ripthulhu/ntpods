@@ -1,27 +1,35 @@
 using NTPods.WinUI.Ipc;
+using NTPods.WinUI.Services;
 
 namespace NTPods.WinUI.Controls;
 
 internal sealed class TransparencyEditState
 {
-    private string _deviceId = "";
+    private (string DeviceId, ulong? Session, string? Serial, ulong Pair) _owner;
     private bool _pending;
     private string? _errorAtRequest;
     private TransparencySettings? _written;
-    private ulong? _session;
     public TransparencySettings? Draft { get; private set; }
     public TransparencySettings? Baseline { get; private set; }
     public bool Dirty { get; private set; }
     public bool Requesting { get; private set; }
     public bool Sending => Requesting || _written is not null;
 
+    public static bool CanEnable(Snapshot s) =>
+        DeviceModels.Find(s.Model) is { CustomTransparency: true } model && (!model.HearingAid ||
+            s.HearingAidEnabled == false && s.MediaAssistEnabled == false && DongleHealthPresentation.RequestedHearingMode(s) is null);
+
+    public bool CanTune(Snapshot s) => Draft?.Enabled == true && CanEnable(s);
+
     public void Update(Snapshot s, bool available)
     {
         var current = s.Transparency;
-        if (_deviceId != s.DeviceId || _session != s.HeadphoneAccommodations?.Session || !available || current is null)
+        bool dongle = s.DeviceId.StartsWith("dongle:", StringComparison.Ordinal);
+        var owner = (s.DeviceId, s.HeadphoneAccommodations?.Session,
+            dongle ? s.Dongle.Serial : null, dongle ? s.Dongle.PairToken : 0);
+        if (_owner != owner || !available || current is null)
         {
-            _deviceId = s.DeviceId;
-            _session = s.HeadphoneAccommodations?.Session;
+            _owner = owner;
             Draft = Baseline = available ? current : null;
             Dirty = Requesting = _pending = false;
             _written = null;
@@ -40,6 +48,8 @@ internal sealed class TransparencyEditState
                 _written = null;
                 return;
             }
+            // The same failure can recur after a clear, even without a pending snapshot.
+            if (s.TransparencyError is null) _errorAtRequest = null;
             if (s.TransparencyError != _errorAtRequest || _pending && !s.TransparencyPending ||
                 !current.SameValues(Baseline) && !current.SameValues(_written))
             {

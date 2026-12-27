@@ -1,6 +1,6 @@
 use audionimbus::{
     AudioBufferMut, AudioBufferRef, AudioSettings, BinauralEffect, BinauralEffectParams,
-    BinauralEffectSettings, Context, Direction, Hrtf, HrtfInterpolation,
+    BinauralEffectSettings, Context, ContextSettings, Direction, HrtfInterpolation,
 };
 use std::{
     error::Error,
@@ -87,9 +87,10 @@ fn speaker_angles(channels: u16, mask: u32) -> Result<&'static [Option<f32>]> {
 }
 
 struct Surround {
-    hrtf: Hrtf,
+    params: BinauralEffectParams,
     speakers: Vec<(usize, [f32; 3], BinauralEffect)>,
     channels: usize,
+    pending_samples: [usize; 8],
     gains: [f32; 8],
     target_gains: [f32; 8],
 }
@@ -114,7 +115,7 @@ impl Surround {
 
     fn with_profile(channels: u16, mask: u32, profile: Profile) -> Result<Self> {
         let angles = speaker_angles(channels, mask)?;
-        let context = Context::default();
+        let context = Context::try_new(&ContextSettings::default())?;
         let audio = AudioSettings {
             sampling_rate: RATE,
             frame_size: BLOCK as u32,
@@ -133,15 +134,23 @@ impl Surround {
             }
         }
         Ok(Self {
-            hrtf,
+            params: BinauralEffectParams {
+                direction: Direction::new(0., 0., -1.),
+                interpolation: HrtfInterpolation::Bilinear,
+                spatial_blend: 1.0,
+                hrtf,
+                peak_delays: None,
+            },
             speakers,
             channels: channels.into(),
+            pending_samples: [0; 8],
             gains: [1.; 8],
             target_gains: [1.; 8],
         })
     }
 
     fn reset(&mut self) {
+        self.pending_samples.fill(0);
         for (_, _, effect) in &mut self.speakers {
             effect.reset();
         }
@@ -175,30 +184,45 @@ impl Surround {
             *out = [input[3] * lfe * 0.5; 2];
         }
         for (index, direction, effect) in &mut self.speakers {
+            let mut active = false;
             for (sample, frame) in mono.iter_mut().zip(pcm.chunks_exact(self.channels)) {
                 *sample = frame[*index];
+                active |= *sample != 0.;
+            }
+            let pending = &mut self.pending_samples[*index];
+            if !active && *pending == 0 {
+                continue;
             }
             let [x, y, z] = orientation.listener_direction(*direction);
-            let params = BinauralEffectParams {
-                direction: Direction::new(x, y, z),
-                interpolation: HrtfInterpolation::Bilinear,
-                spatial_blend: 1.0,
-                hrtf: self.hrtf.clone(),
-                peak_delays: None,
+            self.params.direction = Direction::new(x, y, z);
+            let input = AudioBufferRef::try_new(&mono, 1)?;
+            effect.apply(&self.params, &input, &mut buffer)?;
+            // Steam Audio still windows the previous input block before its filter tail.
+            *pending = if active {
+                BLOCK + effect.tail_size()
+            } else {
+                pending.saturating_sub(BLOCK)
             };
-            effect.apply(&params, &AudioBufferRef::try_new(&mono, 1)?, &mut buffer)?;
+            let left = buffer.channel(0).unwrap();
+            let right = buffer.channel(1).unwrap();
             let mut gain = self.gains[*index];
             let gain_step = step(*index);
             for (i, out) in stereo.iter_mut().enumerate() {
                 gain += gain_step;
-                out[0] += buffer.channel(0).unwrap()[i] * gain;
-                out[1] += buffer.channel(1).unwrap()[i] * gain;
+                out[0] += left[i] * gain;
+                out[1] += right[i] * gain;
             }
         }
         self.gains = self.target_gains;
-        for out in stereo {
+        for out in stereo.iter_mut() {
             out[0] *= 0.5;
             out[1] *= 0.5;
+            // Even finite loopback samples can overflow the filter and contaminate its tail.
+            if !out[0].is_finite() || !out[1].is_finite() {
+                self.reset();
+                stereo.fill([0.; 2]);
+                break;
+            }
         }
         Ok(())
     }

@@ -318,6 +318,10 @@ fn pme_report(packet: &[u8]) -> Option<[u8; 140]> {
     if packet.len() == 140
         && packet[..9] == [4, 0, 4, 0, 0x53, 0, 0x84, 0, 2]
         && packet[9..12].iter().all(|value| *value <= 2)
+        // The dongle rejects non-finite curves. Check before changing the shared gate.
+        && packet[12..]
+            .chunks_exact(4)
+            .all(|value| f32::from_le_bytes(value.try_into().unwrap()).is_finite())
     {
         packet.try_into().ok()
     } else {
@@ -449,9 +453,16 @@ fn att_write_pdu(handle: u16, value: &[u8]) -> Vec<u8> {
     p
 }
 
-// LibrePods main efccc449 ATTManager.kt + AccessibilitySettingsScreen: handle
-// 0x1B holds one byte, 0 = off / 1 = on. It needs no hearing-aid enable command.
-const H_LOUD_SOUND_REDUCTION: u16 = 0x001B;
+// LibrePods ATTManager: A48FEC08-3921-43DB-82AA-AFBCE8EBB4FB in ATT byte order.
+const LOUD_SOUND_REDUCTION: [u8; 16] = [
+    0xfb, 0xb4, 0xeb, 0xe8, 0xbc, 0xaf, 0xaa, 0x82, 0xdb, 0x43, 0x21, 0x39, 0x08, 0xec, 0x8f, 0xa4,
+];
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct LoudSoundRead {
+    pub enabled: bool,
+    pub writable: bool,
+}
 
 fn loud_sound_value(response: &[u8]) -> Result<bool, String> {
     match response {
@@ -460,30 +471,45 @@ fn loud_sound_value(response: &[u8]) -> Result<bool, String> {
     }
 }
 
-fn loud_sound_transaction(
+pub(super) fn loud_sound_transaction(
     requested: Option<bool>,
     mut exchange: impl FnMut(&[u8]) -> Result<Vec<u8>, String>,
-) -> Result<bool, String> {
-    let read = att_read_req(H_LOUD_SOUND_REDUCTION);
+) -> Result<LoudSoundRead, String> {
+    let setting = att_settings::discover(&mut exchange, &LOUD_SOUND_REDUCTION, "Loud Sound Reduction")?
+        .ok_or("Loud Sound Reduction is not available on these AirPods.")?;
+    let read = att_read_req(setting.handle);
     let current = loud_sound_value(&exchange(&read)?)?;
-    let Some(requested) = requested.filter(|value| *value != current) else {
-        return Ok(current);
+    let mut result = LoudSoundRead { enabled: current, writable: setting.write_opcode.is_some() };
+    let (Some(requested), Some(opcode)) = (requested.filter(|value| *value != current), setting.write_opcode) else {
+        return Ok(result);
     };
-    let response = exchange(&att_write_pdu(
-        H_LOUD_SOUND_REDUCTION,
-        &[u8::from(requested)],
-    ))?;
-    if response != [0x13] {
+    result.enabled = loud_sound_value(&exchange(&read)?)?;
+    if result.enabled != current {
+        return Ok(result);
+    }
+    let mut write = att_write_pdu(setting.handle, &[u8::from(requested)]);
+    write[0] = opcode;
+    let response = exchange(&write)?;
+    if (opcode == 0x12 && response != [0x13]) || (opcode == 0x52 && !response.is_empty()) {
         return Err(
             "Loud Sound Reduction was not acknowledged. Reconnect the AirPods to retry.".into(),
         );
     }
-    // A write acknowledgment confirms receipt; only readback confirms the value.
-    loud_sound_value(&exchange(&read)?)
+    // Write Without Response can finish after the first read. Never retry the write.
+    for attempt in 0..5 {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(75));
+        }
+        result.enabled = loud_sound_value(&exchange(&read)?)?;
+        if result.enabled == requested {
+            break;
+        }
+    }
+    Ok(result)
 }
 
 pub(super) fn read_loud_sound(exchange: &mut dyn FnMut(&[u8]) -> Result<Vec<u8>, String>) -> Result<bool, String> {
-    loud_sound_transaction(None, exchange)
+    loud_sound_transaction(None, exchange).map(|value| value.enabled)
 }
 
 fn att_queue_drained(received: std::io::Result<usize>) -> Result<bool, String> {
@@ -553,7 +579,7 @@ pub fn loud_sound_reduction(
     att_transaction(
         drv,
         || token.is_current(),
-        |exchange| loud_sound_transaction(requested, exchange),
+        |exchange| loud_sound_transaction(requested, exchange).map(|value| value.enabled),
     )
     .map_err(|_| {
         "Could not read or change Loud Sound Reduction. Reconnect your headphones, then try again."
@@ -806,6 +832,32 @@ pub(super) fn read_settings(
     Ok((characteristic, value, settings))
 }
 
+/// Discover both records in one service walk during the bounded stem press.
+/// Keep the exact fitting bytes for the independent read after the mode change.
+pub(super) fn read_settings_for_enable(
+    exchange: &mut impl FnMut(&[u8]) -> Result<Vec<u8>, String>,
+    check_transparency: bool,
+) -> Result<Vec<u8>, String> {
+    if !check_transparency {
+        return read_settings(exchange).map(|(_, value, _)| value);
+    }
+    let found = att_settings::discover_many(
+        exchange,
+        &[CHARACTERISTIC, crate::transparency::CHARACTERISTIC],
+        "Hearing assistance",
+    )?;
+    let fitting = found[0].ok_or("Hearing assistance is not available on these AirPods.")?;
+    let (value, _) = read_value(exchange, fitting.handle)?;
+    if let Some(custom) = found[1] {
+        let response = exchange(&att_read_req(custom.handle))?;
+        let (_, settings) = crate::transparency::parse_read_response(&response)?;
+        if settings.enabled {
+            return Err("Turn off Custom Transparency before enabling hearing assistance.".into());
+        }
+    }
+    Ok(value)
+}
+
 pub(super) fn legacy_audiogram_curves(value: &[u8]) -> Result<[u8; 128], String> {
     if value.len() != 104 || !matches!(value[..4], [2, 2, 0x60 | 0x64, 0]) {
         return Err("A saved, enrolled hearing profile is required for Audiogram.".into());
@@ -922,9 +974,16 @@ pub(super) fn prepare_settings(
 }
 
 fn patch_settings(value: &mut [u8], requested: &HearingAidSettings) {
+    // The editor treats both signs of zero alike. Keep untouched fitting bytes exact.
+    let mut patch = |offset: usize, next: f32| {
+        let current = f32::from_le_bytes(value[offset..offset + 4].try_into().unwrap());
+        if current != next {
+            put_f32(value, offset, next);
+        }
+    };
     for i in 0..8 {
-        put_f32(value, OFF_LEFT_EQ + i * 4, requested.left_eq[i]);
-        put_f32(value, OFF_RIGHT_EQ + i * 4, requested.right_eq[i]);
+        patch(OFF_LEFT_EQ + i * 4, requested.left_eq[i]);
+        patch(OFF_RIGHT_EQ + i * 4, requested.right_eq[i]);
     }
     for (offset, v) in [
         (OFF_LEFT_AMP, requested.left_amplification),
@@ -935,26 +994,78 @@ fn patch_settings(value: &mut [u8], requested: &HearingAidSettings) {
         (OFF_RIGHT_ANR, requested.right_ambient_noise_reduction),
         (OFF_OWN_VOICE, requested.own_voice),
     ] {
-        put_f32(value, offset, v);
+        patch(offset, v);
     }
     for (offset, on) in [
         (OFF_LEFT_CONV, requested.left_conversation_boost),
         (OFF_RIGHT_CONV, requested.right_conversation_boost),
     ] {
-        let current = f32::from_le_bytes(value[offset..offset + 4].try_into().unwrap());
-        // Both signs of zero mean false; retain untouched device bytes.
-        if (current == 1.0) != on {
-            put_f32(value, offset, if on { 1.0 } else { 0.0 });
-        }
+        patch(offset, if on { 1.0 } else { 0.0 });
     }
 }
 
 pub(super) fn write_settings(
+    exchange: impl FnMut(&[u8]) -> Result<Vec<u8>, String>,
+    characteristic: Characteristic,
+    preserved: Vec<u8>,
+    requested: &HearingAidSettings,
+) -> Result<HearingAidSettings, String> {
+    write_fitting(exchange, characteristic, preserved, requested, None, thread::sleep)
+        .map(|confirmed| confirmed.settings)
+}
+
+pub(super) struct FittingReadback {
+    pub settings: HearingAidSettings,
+    pub value: Vec<u8>,
+    pub sent_boost: Option<bool>,
+}
+
+/// Keep the sent switch separate from the fitted record. A reverse tap must
+/// reach the device even if it already reports that value on both sides.
+pub(super) fn edit_dongle_fitting(
+    exchange: impl FnMut(&[u8]) -> Result<Vec<u8>, String>,
+    characteristic: Characteristic,
+    preserved: Vec<u8>,
+    expected: &HearingAidSettings,
+    requested: &HearingAidSettings,
+    sent_boost: Option<bool>,
+    wait: impl FnMut(Duration),
+) -> Result<FittingReadback, String> {
+    let fresh = parse_settings(&preserved)?;
+    let boost = requested.left_conversation_boost;
+    let with_boost = |settings: HearingAidSettings| HearingAidSettings {
+        left_conversation_boost: boost, right_conversation_boost: boost, ..settings
+    };
+    let symmetric = requested.right_conversation_boost == boost
+        && fresh.left_conversation_boost == fresh.right_conversation_boost;
+    let switch = symmetric && *requested == with_boost(*expected)
+        && (requested != expected || sent_boost.is_some_and(|sent| sent != boost));
+    let unchanged_thresholds = fresh.left_eq == expected.left_eq && fresh.right_eq == expected.right_eq;
+    if fresh != *expected && !(switch && sent_boost.is_none() && unchanged_thresholds) {
+        return Err("The hearing profile changed. Read the settings again.".into());
+    }
+    if !switch && sent_boost.is_some_and(|sent| !symmetric || sent != boost) {
+        return Err("Conversation Boost changed. Read the settings again.".into());
+    }
+    // A stem swipe can change gain between displaying the page and tapping
+    // Boost. Patch only the two flags into the fresh fitting in that case.
+    let target = if switch { with_boost(fresh) } else { *requested };
+    let quiet = (switch || (sent_boost == Some(boost) && symmetric
+        && fresh.left_eq == target.left_eq && fresh.right_eq == target.right_eq)).then_some(boost);
+    if target == fresh && sent_boost.is_none() {
+        return Ok(FittingReadback { settings: fresh, value: preserved, sent_boost: None });
+    }
+    write_fitting(exchange, characteristic, preserved, &target, quiet, wait)
+}
+
+fn write_fitting(
     mut exchange: impl FnMut(&[u8]) -> Result<Vec<u8>, String>,
     characteristic: Characteristic,
     mut preserved: Vec<u8>,
     requested: &HearingAidSettings,
-) -> Result<HearingAidSettings, String> {
+    quiet_boost: Option<bool>,
+    wait: impl FnMut(Duration),
+) -> Result<FittingReadback, String> {
     if !requested.is_valid() {
         return Err("Complete, valid audiograms and hearing settings are required.".into());
     }
@@ -972,7 +1083,7 @@ pub(super) fn write_settings(
     if write[0] == 0x12 {
         require_write_response(&response)?;
     }
-    confirm_settings(&mut exchange, characteristic.handle, &original, &preserved, thread::sleep)
+    confirm_settings(&mut exchange, characteristic.handle, &original, &preserved, quiet_boost, wait)
 }
 
 fn confirm_settings(
@@ -980,18 +1091,30 @@ fn confirm_settings(
     handle: u16,
     original: &[u8],
     written: &[u8],
+    quiet_boost: Option<bool>,
     mut wait: impl FnMut(Duration),
-) -> Result<HearingAidSettings, String> {
+) -> Result<FittingReadback, String> {
+    let quiet_body = quiet_boost.map(|_| {
+        let mut value = written.to_vec();
+        for offset in [OFF_LEFT_CONV, OFF_RIGHT_CONV] {
+            value[offset..offset + 4].copy_from_slice(&original[offset..offset + 4]);
+        }
+        value
+    });
     for attempt in 0..5 {
         let (value, settings) = read_value(exchange, handle)?;
         if !matches!(value[..4], [2, 2, 0x60 | 0x64, 0]) {
             return Err("AirPods returned a different hearing-settings format after the write.".into());
         }
         if value[4..] == written[4..] {
-            return Ok(settings);
+            return Ok(FittingReadback { settings, value, sent_boost: None });
         }
         // A Write Command may finish after the first read; never resend it or accept other changes.
-        if value[4..] != original[4..] || attempt == 4 {
+        let quiet = quiet_body.as_ref().is_some_and(|body| value[4..] == body[4..]);
+        if quiet && attempt == 4 {
+            return Ok(FittingReadback { settings, value, sent_boost: quiet_boost });
+        }
+        if (!quiet && value[4..] != original[4..]) || attempt == 4 {
             break;
         }
         wait(Duration::from_millis(75));
@@ -1057,6 +1180,7 @@ pub struct ModeVerification {
     pub session: u64,
 }
 
+#[derive(Clone)]
 pub(super) struct ModePlan {
     enrollment: u8,
     hearing: bool,
@@ -1067,6 +1191,34 @@ pub(super) struct ModePlan {
     pub(super) packets: Vec<Vec<u8>>,
 }
 
+impl ModePlan {
+    /// Reconstruct only the controls we actually sent and are still awaiting.
+    /// The caller can plan another toggle with this copy. The real report
+    /// cache, clinical profile and accommodation checks must never use it.
+    pub(super) fn toggle_basis(
+        &self, reported: &ModeCache, fences: [Option<u32>; 3],
+    ) -> Option<ModeCache> {
+        let sent = |id| self.packets.iter().any(|p| p.starts_with(&[4, 0, 4, 0, 9, 0, id]));
+        if self.enrollment != 1 || !sent(0x2c) || fences[2].is_some() {
+            return None;
+        }
+        let mut basis = reported.clone();
+        if basis.hearing.is_none() && fences[0].is_some() {
+            let mut template = basis.hearing_template?;
+            template[8] = if self.hearing { 1 } else { 2 };
+            basis.hearing = Some(template);
+        }
+        if basis.assist.is_none() && fences[1].is_some() && sent(0x33) {
+            basis.assist = Some(self.gate);
+        }
+        mode_confirmed(self, &basis).then_some(basis)
+    }
+
+    pub(super) fn hearing_requested(&self) -> bool {
+        self.hearing
+    }
+}
+
 pub(super) fn mode_plan(cache: &ModeCache, mode: Mode, on: bool) -> Result<ModePlan, String> {
     let state = cache.state();
     if on && state.hearing_enrolled != Some(true) {
@@ -1074,6 +1226,11 @@ pub(super) fn mode_plan(cache: &ModeCache, mode: Mode, on: bool) -> Result<ModeP
     }
     let unknown =
         || "Wait for the AirPods to report the other hearing mode before changing it.".to_owned();
+    let pme = cache.pme.or(cache.pme_template).ok_or_else(unknown)?;
+    let enrollment = cache
+        .hearing
+        .or(cache.hearing_template)
+        .ok_or_else(unknown)?[7];
     if on {
         let (Some(hearing), Some(voice), Some(media), Some(gate)) = (
             state.hearing_enabled,
@@ -1088,6 +1245,24 @@ pub(super) fn mode_plan(cache: &ModeCache, mode: Mode, on: bool) -> Result<ModeP
                 "Hearing modes disagree. Reconnect the AirPods before changing them.".into(),
             );
         }
+    } else if let ModeState {
+        hearing_enabled: Some(false),
+        assist_enabled: Some(false),
+        pme_voice_enrolled: Some(false) | None,
+        pme_voice_enabled: Some(voice),
+        pme_media_enabled: Some(media),
+        ..
+    } = state {
+        // Legacy Phone and Media can stay on with the clinical gate off.
+        return Ok(ModePlan {
+            enrollment,
+            hearing: false,
+            voice,
+            media,
+            gate: false,
+            original_pme: pme,
+            packets: Vec::new(),
+        });
     }
     let desired_hearing = if mode == Mode::HearingAid {
         on
@@ -1102,11 +1277,6 @@ pub(super) fn mode_plan(cache: &ModeCache, mode: Mode, on: bool) -> Result<ModeP
             state.pme_media_enabled.ok_or_else(unknown)?,
         )
     };
-    let pme = cache.pme.or(cache.pme_template).ok_or_else(unknown)?;
-    let enrollment = cache
-        .hearing
-        .or(cache.hearing_template)
-        .ok_or_else(unknown)?[7];
     let desired_gate = desired_hearing || desired_voice || desired_media;
     let mut packets = Vec::new();
     if state.assist_enabled != Some(desired_gate) {
@@ -1636,6 +1806,32 @@ mod tests {
     }
 
     #[test]
+    fn late_mode_off_preserves_active_legacy_accommodations() {
+        for enrollment in [0, 2] {
+            for (voice, media) in [(true, false), (false, true), (true, true)] {
+                let mut cache = mode_fixture(true, voice, media);
+                cache.pme.as_mut().unwrap()[9] = enrollment;
+                cache.pme_template = cache.pme;
+                // Both modes have already switched off before the queued Off runs.
+                assert!(cache.observe(&HA_OFF_2C));
+                assert!(cache.observe(&HA_OFF_33));
+                assert!(cache.accommodations_report(3, 7).is_ok());
+                for mode in [Mode::HearingAid, Mode::MediaAssist] {
+                    let plan = mode_plan(&cache, mode, false).unwrap();
+                    assert!(
+                        plan.packets.is_empty(),
+                        "{mode:?} Off changed another setting"
+                    );
+                    assert!(mode_confirmed(&plan, &cache));
+                }
+                cache.invalidate_report(4);
+                let recovery = mode_plan(&cache, Mode::MediaAssist, false).unwrap();
+                assert_eq!(recovery.packets[0][10..12], [2, 2]);
+            }
+        }
+    }
+
+    #[test]
     fn independent_mode_cache_uses_reports_without_touching_other_sessions() {
         let original = mode_fixture(false, false, false);
         let mut cache = ModeCache::default();
@@ -1676,6 +1872,26 @@ mod tests {
         for mode in [Mode::HearingAid, Mode::MediaAssist] {
             for on in [true, false] {
                 assert!(mode_plan(&cache, mode, on).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn nonfinite_pme_curves_cannot_authorize_a_shared_gate_change() {
+        let mut cache = mode_fixture(false, false, false);
+        let valid = cache.pme.unwrap();
+        let plan = mode_plan(&cache, Mode::MediaAssist, true).unwrap();
+        assert_eq!(plan.packets[0], HA_ON_33);
+        for offset in (12..valid.len()).step_by(4) {
+            for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut malformed = valid;
+                put_f32(&mut malformed, offset, value);
+                assert!(cache.observe(&malformed));
+                assert_eq!(cache.state().media_enabled, None);
+                for on in [false, true] {
+                    assert!(mode_plan(&cache, Mode::MediaAssist, on).is_err());
+                }
+                assert!(cache.observe(&valid));
             }
         }
     }
@@ -1856,6 +2072,11 @@ mod tests {
             assert!(observe_packet(&pme));
         }
         assert!(!authorized.is_current());
+        let mut malformed = pme;
+        put_f32(&mut malformed, 136, f32::NAN);
+        assert!(observe_packet(&malformed));
+        assert!(cached_pme_packet().is_none());
+        assert!(observe_packet(&pme));
         assert!(observe_packet(&pme[..139]));
         assert!(cached_pme_packet().is_none());
         observe_packet(&pme);
@@ -2164,6 +2385,73 @@ mod tests {
         assert_eq!(requests, [vec![0x0a, 0x35, 0]]);
     }
 
+    fn enable_discovery(custom_properties: u8) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut script = discovery(2, 0x35);
+        let mut custom = vec![9, 21, 0x39, 0, custom_properties, 0x3a, 0];
+        custom.extend_from_slice(&crate::transparency::CHARACTERISTIC);
+        script[2].0[1] = 0x3a;
+        script.insert(2, (vec![8, 0x35, 0, 0x40, 0, 3, 0x28], custom));
+        script
+    }
+
+    fn run_enable_read(
+        script: Vec<(Vec<u8>, Vec<u8>)>,
+        check_transparency: bool,
+    ) -> Result<Vec<u8>, String> {
+        let mut script = script.into_iter();
+        let result = read_settings_for_enable(
+            &mut |request| {
+                let (expected, reply) = script.next().expect("unexpected ATT request");
+                assert_eq!(request, expected);
+                Ok(reply)
+            },
+            check_transparency,
+        );
+        assert!(script.next().is_none());
+        result
+    }
+
+    #[test]
+    fn enable_checks_fitting_and_optional_transparency_in_one_discovery() {
+        let (original, _) = fixture();
+        let fitting = (vec![0x0a, 0x35, 0], [vec![0x0b], original.clone()].concat());
+        let mut script = enable_discovery(2);
+        script.push(fitting.clone());
+        script.push((vec![0x0a, 0x3a, 0], [vec![0x0b], vec![0; 104]].concat()));
+        assert_eq!(run_enable_read(script, true).unwrap(), original);
+
+        // A missing optional characteristic is allowed. A skipped check
+        // must not require read access to that characteristic either.
+        let mut missing = discovery(2, 0x35);
+        missing.push(fitting.clone());
+        assert_eq!(run_enable_read(missing, true).unwrap(), original);
+        let mut skipped = enable_discovery(8);
+        skipped.push(fitting);
+        assert_eq!(run_enable_read(skipped, false).unwrap(), original);
+    }
+
+    #[test]
+    fn enable_rejects_bad_fitting_and_active_or_unreadable_custom_transparency() {
+        let mut script = enable_discovery(2);
+        script.push((vec![0x0a, 0x35, 0], vec![0x0b, 2, 2]));
+        assert!(run_enable_read(script, true).is_err());
+        let mut unreadable = enable_discovery(8);
+        unreadable.pop(); // Discovery fails at the unreadable declaration.
+        assert!(run_enable_read(unreadable, true).is_err());
+
+        let (original, _) = fixture();
+        let mut active = [vec![0x0b], vec![0; 104]].concat();
+        active[1..5].copy_from_slice(&1.0f32.to_le_bytes());
+        let mut malformed = [vec![0x0b], vec![0; 104]].concat();
+        malformed[101..105].copy_from_slice(&f32::NAN.to_le_bytes());
+        for response in [active, malformed, vec![1, 0x0a, 0x3a, 0, 2]] {
+            let mut script = enable_discovery(2);
+            script.push((vec![0x0a, 0x35, 0], [vec![0x0b], original.clone()].concat()));
+            script.push((vec![0x0a, 0x3a, 0], response));
+            assert!(run_enable_read(script, true).is_err());
+        }
+    }
+
     #[test]
     fn first_profile_read_publishes_authorization_and_cancelled_queued_read_keeps_it() {
         let _lock = HEARING_STATE.lock().unwrap();
@@ -2407,6 +2695,67 @@ mod tests {
     }
 
     #[test]
+    fn dongle_boost_never_rebases_on_changed_thresholds_or_a_new_fitting_after_a_quiet_send() {
+        let (mut original, mut baseline) = fixture();
+        baseline.left_conversation_boost = false;
+        patch_settings(&mut original, &baseline);
+        for pending in [None, Some(true)] {
+            let mut fresh = original.clone();
+            put_f32(&mut fresh, if pending.is_some() { OFF_LEFT_AMP } else { OFF_LEFT_EQ }, 0.75);
+            let requested = HearingAidSettings {
+                left_conversation_boost: pending.is_none(),
+                right_conversation_boost: pending.is_none(),
+                ..baseline
+            };
+            assert!(edit_dongle_fitting(|_| panic!("stale fitting was written"), TEST_SETTING,
+                fresh, &baseline, &requested, pending, |_| unreachable!()).is_err());
+        }
+    }
+
+    #[test]
+    fn dongle_quiet_boost_requires_all_other_bytes_and_never_relaxes_audiogram_readback() {
+        let (mut original, mut baseline) = fixture();
+        baseline.left_conversation_boost = false;
+        patch_settings(&mut original, &baseline);
+        for (pending, eq, changed_byte) in [
+            (None, false, Some(OFF_RIGHT_CONV)),
+            (None, false, Some(OFF_OWN_VOICE)),
+            (None, false, Some(1)),
+            (Some(true), true, None),
+        ] {
+            let mut requested = HearingAidSettings {
+                left_conversation_boost: true,
+                right_conversation_boost: true,
+                ..baseline
+            };
+            let mut reply = original.clone();
+            if eq {
+                requested.left_eq[0] = 45.;
+                put_f32(&mut reply, OFF_LEFT_EQ, 45.);
+            }
+            if let Some(offset) = changed_byte {
+                if offset == OFF_RIGHT_CONV {
+                    put_f32(&mut reply, offset, 1.);
+                } else {
+                    reply[offset] ^= 1;
+                }
+            }
+            let mut writes = 0;
+            let outcome = edit_dongle_fitting(|packet| {
+                if packet[0] == 0x12 {
+                    writes += 1;
+                    Ok(vec![0x13])
+                } else {
+                    Ok([vec![0x0b], reply.clone()].concat())
+                }
+            }, TEST_SETTING, original.clone(), &baseline, &requested, pending,
+                |_| panic!("contradictory readback was retried"));
+            assert!(outcome.is_err());
+            assert_eq!(writes, 1);
+        }
+    }
+
+    #[test]
     fn command_readback_must_match_settings_and_header() {
         let (original, baseline) = fixture();
         let requested = HearingAidSettings {
@@ -2456,7 +2805,7 @@ mod tests {
                 assert_eq!(request, att_read_req(TEST_SETTING.handle));
                 reads += 1;
                 Ok([vec![0x0b], if reads <= stale_reads { original.clone() } else { written.clone() }].concat())
-            }, TEST_SETTING.handle, &original, &written, |delay| {
+            }, TEST_SETTING.handle, &original, &written, None, |delay| {
                 assert_eq!(delay, Duration::from_millis(75));
                 waits += 1;
             });
@@ -2467,9 +2816,9 @@ mod tests {
         let mut unexpected = original.clone();
         put_f32(&mut unexpected, OFF_RIGHT_EQ, 50.0);
         assert!(confirm_settings(&mut |_| Ok([vec![0x0b], unexpected.clone()].concat()),
-            TEST_SETTING.handle, &original, &written, |_| panic!("unrelated change retried")).is_err());
+            TEST_SETTING.handle, &original, &written, None, |_| panic!("unrelated change retried")).is_err());
         assert!(confirm_settings(&mut |_| Err("session changed".into()),
-            TEST_SETTING.handle, &original, &written, |_| panic!("failed read retried")).is_err());
+            TEST_SETTING.handle, &original, &written, None, |_| panic!("failed read retried")).is_err());
     }
 
     #[test]
@@ -2529,18 +2878,24 @@ mod tests {
     }
 
     #[test]
-    fn unrelated_edits_preserve_signed_zero_boost_flags() {
+    fn unrelated_edits_preserve_signed_zeroes_in_the_fresh_fitting() {
         let (mut value, baseline) = fixture();
-        put_f32(&mut value, OFF_LEFT_CONV, -0.0);
-        put_f32(&mut value, OFF_RIGHT_CONV, -0.0);
+        let untouched = [OFF_LEFT_CONV, OFF_RIGHT_CONV, OFF_LEFT_EQ, OFF_RIGHT_AMP];
+        for offset in untouched {
+            put_f32(&mut value, offset, -0.0);
+        }
+        let mut left_eq = baseline.left_eq;
+        left_eq[0] = 0.0;
         let requested = HearingAidSettings {
+            left_eq,
+            right_amplification: 0.0,
             left_tone: 0.75,
             left_conversation_boost: false,
             right_conversation_boost: false,
             ..baseline
         };
         patch_settings(&mut value, &requested);
-        for offset in [OFF_LEFT_CONV, OFF_RIGHT_CONV] {
+        for offset in untouched {
             assert_eq!(&value[offset..offset + 4], &(-0.0f32).to_le_bytes());
         }
         patch_settings(&mut value, &HearingAidSettings {
@@ -3134,20 +3489,40 @@ mod tests {
         }
     }
 
+    fn loud_sound_script(
+        properties: u8,
+        requested: Option<bool>,
+        exchanges: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<LoudSoundRead, String> {
+        let mut steps = discovery(properties, 0x37);
+        steps[1].1[7..].copy_from_slice(&LOUD_SOUND_REDUCTION);
+        let mut steps = steps.into_iter().chain(exchanges);
+        let result = loud_sound_transaction(requested, |request| {
+            let (expected, response) = steps.next().expect("unexpected request");
+            assert_eq!(request, expected);
+            Ok(response)
+        });
+        assert!(steps.next().is_none());
+        result
+    }
+
     #[test]
     fn loud_sound_reads_and_unchanged_values_never_write() {
+        let on = (vec![0x0a, 0x37, 0], vec![0x0b, 1]);
         for requested in [None, Some(true)] {
-            let mut calls = 0;
-            assert_eq!(
-                loud_sound_transaction(requested, |request| {
-                    calls += 1;
-                    assert_eq!(request, [0x0A, 0x1B, 0]);
-                    Ok(vec![0x0B, 1])
-                }),
-                Ok(true)
-            );
-            assert_eq!(calls, 1);
+            assert_eq!(loud_sound_script(6, requested, vec![on.clone()]),
+                Ok(LoudSoundRead { enabled: true, writable: true }));
         }
+        assert_eq!(loud_sound_script(2, Some(false), vec![on.clone()]),
+            Ok(LoudSoundRead { enabled: true, writable: false }));
+        assert_eq!(loud_sound_script(6, Some(false), vec![on, (vec![0x0a, 0x37, 0], vec![0x0b, 0])]),
+            Ok(LoudSoundRead { enabled: false, writable: true }));
+        let mut wrong_uuid = discovery(6, 0x37).into_iter();
+        assert!(loud_sound_transaction(Some(false), |request| {
+            let (expected, response) = wrong_uuid.next().expect("no fixed-handle fallback");
+            assert_eq!(request, expected);
+            Ok(response)
+        }).is_err());
     }
 
     #[test]
@@ -3235,23 +3610,26 @@ mod tests {
 
     #[test]
     fn loud_sound_writes_only_the_characteristic_and_confirms_readback() {
-        for (requested, readback) in [(false, false), (true, true), (true, false)] {
-            let mut exchanges = [
-                (vec![0x0A, 0x1B, 0], vec![0x0B, u8::from(!requested)]),
-                (vec![0x12, 0x1B, 0, u8::from(requested)], vec![0x13]),
-                (vec![0x0A, 0x1B, 0], vec![0x0B, u8::from(readback)]),
-            ]
-            .into_iter();
-            assert_eq!(
-                loud_sound_transaction(Some(requested), |request| {
-                    let (expected, response) = exchanges.next().expect("unexpected request");
-                    assert_eq!(request, expected);
-                    Ok(response)
-                }),
-                Ok(readback)
-            );
-            assert!(exchanges.next().is_none());
+        for (properties, opcode) in [(0x06, 0x52), (0x0a, 0x12), (0x0e, 0x12)] {
+            for requested in [false, true] {
+                let old = (vec![0x0a, 0x37, 0], vec![0x0b, u8::from(!requested)]);
+                let ack = if opcode == 0x12 { vec![0x13] } else { vec![] };
+                let mut exchanges = vec![
+                    old.clone(), old.clone(),
+                    (vec![opcode, 0x37, 0, u8::from(requested)], ack),
+                ];
+                if opcode == 0x52 {
+                    exchanges.push(old);
+                }
+                exchanges.push((vec![0x0a, 0x37, 0], vec![0x0b, u8::from(requested)]));
+                assert_eq!(loud_sound_script(properties, Some(requested), exchanges),
+                    Ok(LoudSoundRead { enabled: requested, writable: true }));
+            }
         }
+        let old = (vec![0x0a, 0x37, 0], vec![0x0b, 0]);
+        let mut unchanged = vec![old.clone(), old.clone(), (vec![0x52, 0x37, 0, 1], vec![])];
+        unchanged.extend(vec![old; 5]);
+        assert!(!loud_sound_script(6, Some(true), unchanged).unwrap().enabled);
     }
 
     #[test]
@@ -3263,25 +3641,13 @@ mod tests {
             vec![0x0B, 1, 0],
             vec![0x01, 0x0A, 0x1B, 0, 3],
         ] {
-            let mut calls = 0;
-            assert!(loud_sound_transaction(Some(true), |_| {
-                calls += 1;
-                Ok(response.clone())
-            })
-            .is_err());
-            assert_eq!(calls, 1, "invalid read must not send a write");
+            assert!(loud_sound_script(6, Some(true), vec![(vec![0x0a, 0x37, 0], response)]).is_err());
         }
-        let mut calls = 0;
-        assert!(loud_sound_transaction(Some(true), |_| {
-            calls += 1;
-            match calls {
-                1 => Ok(vec![0x0B, 0]),
-                2 => Ok(vec![0x13, 0]),
-                _ => panic!("invalid write acknowledgment must stop the transaction"),
-            }
-        })
-        .is_err());
-        assert_eq!(calls, 2);
+        for (properties, opcode, reply) in [(0x0a, 0x12, vec![0x13, 0]), (6, 0x52, vec![0x13])] {
+            let old = (vec![0x0a, 0x37, 0], vec![0x0b, 0]);
+            assert!(loud_sound_script(properties, Some(true),
+                vec![old.clone(), old, (vec![opcode, 0x37, 0, 1], reply)]).is_err());
+        }
         assert!(loud_sound_transaction(Some(true), |_| Err("timeout".into())).is_err());
     }
 }

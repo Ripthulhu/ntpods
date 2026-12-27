@@ -12,6 +12,8 @@ namespace NTPods.WinUI.Ipc;
 /// Both pipes and their command queue belong to one connection. Commands never survive reconnecting.
 public sealed class DaemonClient : IDisposable
 {
+    private static readonly TimeSpan PipeTimeout = TimeSpan.FromSeconds(5);
+
     public event Action<Snapshot>? SnapshotReceived;
     public event Action<string, string>? OverlayReceived;
     public event Action<string>? ConnectPromptReceived;
@@ -21,6 +23,7 @@ public sealed class DaemonClient : IDisposable
     public event Action<DaemonEvent.ReceiverReport>? ReportReceived;
     public event Action<CompanionPreferences>? CompanionPreferencesReceived;
     public event Action<DaemonEvent.HeadTracking>? HeadTrackingReceived;
+    public event Action<DaemonEvent.HeartRate>? HeartRateReceived;
     public event Action<bool>? ConnectionChanged;
 
     private sealed record Outgoing(byte[] Bytes, TaskCompletionSource<bool>? Delivered = null, CancellationToken Expires = default);
@@ -69,13 +72,17 @@ public sealed class DaemonClient : IDisposable
         if (_run is null) _run = RunAsync(_cts.Token);
     }
 
-    public bool Send(object command)
+    public bool Send(object command) => Send(command, null);
+
+    // Check the displayed snapshot and enqueue under the same lock as pipe replacement.
+    internal bool Send(object command, ulong? expectedEpoch, CancellationToken queued = default)
     {
         Session? stalled = null;
         lock (_gate)
         {
             if (_stopping || _session is not { Ready: true } session) return false;
-            if (session.Outgoing.Writer.TryWrite(new Outgoing(Encode(command)))) return true;
+            if (expectedEpoch is ulong epoch && epoch != _sessionEpoch) return false;
+            if (session.Outgoing.Writer.TryWrite(new Outgoing(Encode(command), Expires: queued))) return true;
             stalled = session;
         }
         // A blocked command pipe must not build an ever-growing backlog behind a healthy events pipe.
@@ -98,12 +105,10 @@ public sealed class DaemonClient : IDisposable
     public void SetFeature(byte feature, bool on) => Send(new SetFeatureCmd { Feature = feature, On = on });
     public void SetControl(byte id, byte value) => Send(new SetControlCmd { Id = id, Value = value });
     public void SetDeviceControl(byte id, uint value, string? deviceId = null) => Send(new SetDeviceControlCmd { Id = id, Value = value, DeviceId = deviceId });
-    public void SetEq(Equalizer eq) => Send(new SetEqCmd { Mode = eq.Mode, Low = eq.Low, Mid = eq.Mid, High = eq.High });
     public void SetAutoPause(bool on) => Send(new SetAutoPauseCmd { On = on });
     public void RefreshDeviceSettings() => Send(new RefreshDeviceSettingsCmd());
     public void StepVolume(int delta) => Send(new StepVolumeCmd { Delta = delta });
     public void ToggleMute() => Send(new ToggleMuteCmd());
-    public void SetHeartRate(bool on) => Send(new SetHeartRateCmd { On = on });
     public void Connect(string? deviceId = null) => Send(new ConnectCmd { DeviceId = deviceId });
     public bool PairingCompleted(string address) => Send(new PairingCompletedCmd { Address = address });
     public void Disconnect() => Send(new DisconnectCmd());
@@ -122,11 +127,11 @@ public sealed class DaemonClient : IDisposable
         ConnectionChanged?.Invoke(false);
         try
         {
-            var session = await ready.WaitAsync(TimeSpan.FromSeconds(5), _cts.Token).ConfigureAwait(false);
+            var session = await ready.WaitAsync(PipeTimeout, _cts.Token).ConfigureAwait(false);
             using var process = Process.GetProcessById(session.ProcessId);
             var delivered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             using var deliveryTimeout = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
-            deliveryTimeout.CancelAfter(TimeSpan.FromSeconds(5));
+            deliveryTimeout.CancelAfter(PipeTimeout);
             await session.Outgoing.Writer.WriteAsync(new Outgoing(Encode(new ShutdownCmd()), delivered, deliveryTimeout.Token), deliveryTimeout.Token).ConfigureAwait(false);
             await delivered.Task.WaitAsync(deliveryTimeout.Token).ConfigureAwait(false);
             // The backend can spend up to 60 seconds draining capture and restoring stereo.
@@ -178,6 +183,8 @@ public sealed class DaemonClient : IDisposable
                     _session = session;
                     _sessionEpoch++;
                 }
+                // Both pipes can connect even when the daemon never sends a usable snapshot.
+                connection.CancelAfter(PipeTimeout);
                 reader = ReadSessionAsync(session);
                 writer = WriteSessionAsync(session);
                 await await Task.WhenAny(reader, writer).ConfigureAwait(false);
@@ -205,6 +212,8 @@ public sealed class DaemonClient : IDisposable
                 connection.Cancel();
                 events.Dispose();
                 commands.Dispose();
+                try { if (reader is not null && writer is not null) await Task.WhenAll(reader, writer).ConfigureAwait(false); }
+                catch (Exception) { }
                 if (session is not null)
                 {
                     session.Outgoing.Writer.TryComplete();
@@ -214,8 +223,6 @@ public sealed class DaemonClient : IDisposable
                     CompanionPreferencesReceived?.Invoke(new CompanionPreferences());
                     ConnectionChanged?.Invoke(false);
                 }
-                try { if (reader is not null && writer is not null) await Task.WhenAll(reader, writer).ConfigureAwait(false); }
-                catch (Exception) { }
             }
             try { await Task.Delay(500, ct).ConfigureAwait(false); }
             catch (OperationCanceledException) { break; }
@@ -234,7 +241,9 @@ public sealed class DaemonClient : IDisposable
                 case DaemonEvent.State state:
                     lock (_gate)
                     {
-                        if (!ReferenceEquals(_session, session)) return;
+                        if (!ReferenceEquals(_session, session) || session.Cancellation.IsCancellationRequested) return;
+                        if (!session.Ready) session.Cancellation.CancelAfter(Timeout.InfiniteTimeSpan);
+                        state.Snapshot.SessionEpoch = _sessionEpoch;
                         session.Ready = true;
                         _nextReady.TrySetResult(session);
                     }
@@ -261,6 +270,9 @@ public sealed class DaemonClient : IDisposable
                     break;
                 case DaemonEvent.HeadTracking movement:
                     HeadTrackingReceived?.Invoke(movement);
+                    break;
+                case DaemonEvent.HeartRate rate:
+                    HeartRateReceived?.Invoke(rate);
                     break;
                 case DaemonEvent.Preferences preferences:
                     lock (_gate) { if (!ReferenceEquals(_session, session)) return; }
@@ -297,7 +309,9 @@ public sealed class DaemonClient : IDisposable
             }
             try
             {
-                using var write = CancellationTokenSource.CreateLinkedTokenSource(ct, message.Expires);
+                // Discard canceled sensor requests in the queue, but finish any line already in flight.
+                using var write = CancellationTokenSource.CreateLinkedTokenSource(ct, message.Delivered is null ? default : message.Expires);
+                write.CancelAfter(PipeTimeout);
                 await session.Commands.WriteAsync(message.Bytes, write.Token).ConfigureAwait(false);
                 await session.Commands.FlushAsync(write.Token).ConfigureAwait(false);
                 message.Delivered?.TrySetResult(true);

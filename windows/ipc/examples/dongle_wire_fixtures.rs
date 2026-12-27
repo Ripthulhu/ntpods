@@ -1,7 +1,15 @@
 use ntpods_ipc::{
-    from_line, to_line, Battery, Command, DongleAudioState, DongleDevice, DongleHealthState,
+    from_line, to_line, Battery, Command, DongleAudioState, DongleDevice, DongleHealthState, Equalizer,
     DonglePerformanceState, DongleState, Event, HardwareCheckState, HardwareDiagnosticEar,
-    HardwareDiagnostics, HearingAidSettings, HearingMetadata, NearbyFinderState, Snapshot,
+    HardwareDiagnostics, HearingAidSettings, HearingMetadata, HeartRateAction, HeartRateEvent,
+    HeartRateTarget, NearbyFinderState, Snapshot,
+};
+
+const VIEW: HeartRateTarget = HeartRateTarget {
+    session: u64::MAX,
+    generation: u32::MAX,
+    pair_token: u64::MAX - 2,
+    request_id: u64::MAX - 1,
 };
 
 fn state() -> DongleState {
@@ -33,6 +41,7 @@ fn state() -> DongleState {
             ..Default::default()
         },
         battery_age_ms: [Some(1234), Some(u32::MAX - 1), None],
+        battery_age_as_of_ms: Some(1_750_000_000_200),
         battery_present: 1,
         battery_case_source: 2,
         codec: 3,
@@ -41,10 +50,13 @@ fn state() -> DongleState {
         error: Some("timeout".into()),
         health: DongleHealthState {
             available: true,
+            stem_shortcuts_available: true,
+            heart_rate_supported: true,
             model: "A3063".into(),
             firmware: "9A348".into(),
             earbuds_in_case: Some(true),
             hearing_aid_enabled: Some(true),
+            hearing_boost_requested: Some(false),
             hearing_aid_revision: u64::MAX,
             hearing_aid_enrolled: Some(true),
             media_assist_enabled: Some(false),
@@ -87,6 +99,11 @@ fn state() -> DongleState {
             }),
             hardware_diagnostics_pending: true,
             hardware_diagnostics_error: Some("diagnostics".into()),
+            loud_sound_reduction_available: true,
+            loud_sound_reduction: Some(false),
+            loud_sound_reduction_writable: true,
+            loud_sound_reduction_pending: true,
+            loud_sound_reduction_error: Some("readback".into()),
             hearing_metadata: Some(HearingMetadata {
                 read_at_unix_seconds: 1_700_000_002,
                 test_mode_raw: Some(0),
@@ -104,6 +121,8 @@ fn state() -> DongleState {
             }),
             device_controls: [(0x16, 0x0501), (0x28, 2)].into(),
             device_controls_requested: [(0x23, 1)].into(),
+            eq: Some(Equalizer { mode: 2, low: 40, mid: 50, high: 60 }),
+            eq_pending: Some(Equalizer { mode: 1, low: 50, mid: 50, high: 50 }),
             device_controls_pending: [(0x0d, 3)].into(),
             device_settings_pending: true,
             device_settings_error: Some("setting".into()),
@@ -161,6 +180,19 @@ fn state() -> DongleState {
                 last_heard_age_ms: Some(u64::MAX),
                 revision: u64::MAX,
             },
+            case_finder: NearbyFinderState {
+                active: true,
+                paused: false,
+                available_identity: true,
+                rssi: Some(-56),
+                trend: "stronger".into(),
+                last_heard_age_ms: Some(123),
+                revision: 42,
+            },
+            case_keep_awake_supported: true,
+            case_keep_awake_enabled: true,
+            case_keep_awake_active: true,
+            case_keep_awake_remaining_ms: Some(12_345_678),
             ..Default::default()
         },
         ..Default::default()
@@ -184,13 +216,15 @@ fn main() {
                     report: ntpods_ipc::DongleReport { skipped: 0, completion_unconfirmed: true, rows: vec![ntpods_ipc::DongleReportRow {
                         event: 0x230000, fields: [("force_peak".into(), -34)].into(),
                     }] },
+                }), to_line(&HeartRateEvent {
+                    target: VIEW, active: true, bpm: Some(72), age_ms: 2499, as_of_ms: 1_750_000_000_200,
                 })]).collect::<String>(),
         )
         .unwrap(),
         "check" => {
             let text = std::fs::read_to_string(&args[2]).unwrap();
             let lines: Vec<_> = text.lines().collect();
-            assert_eq!(lines.len(), 13);
+            assert_eq!(lines.len(), 20);
             for (line, expected) in lines[..2].iter().zip([state(), DongleState::default()]) {
                 let Some(Event::State(snapshot)) = from_line::<Event>(line) else {
                     panic!("wrong event")
@@ -207,7 +241,7 @@ fn main() {
                 })
             ));
             let target = format!("dongle:{}:{}", u64::MAX, u32::MAX);
-            for (line, kind) in lines[3..10].iter().zip(0..7) {
+            for (kind, line) in lines[3..13].iter().enumerate() {
                 let Some(Command::DongleHealth {
                     session: u64::MAX,
                     generation: u32::MAX,
@@ -244,16 +278,34 @@ fn main() {
                     (4, Command::GetDonglePerformance) => {}
                     (5, Command::SetDongleReconnectPolicy { automatic: false }) => {}
                     (6, Command::ReadDongleReport { request_id: 91 }) => {}
+                    (7, Command::SetDeviceControl { id: 0x2E, value: 50, device_id: Some(id) })
+                        if id == target => {}
+                    (8, Command::SetAnc { mode: 4, device_id: Some(id) }) if id == target => {}
+                    (9, Command::SetDongleEq {
+                        expected: Equalizer { mode: 2, low: 40, mid: 50, high: 60 },
+                        requested: Equalizer { mode: 1, low: 50, mid: 50, high: 50 },
+                        device_id, pair_token,
+                    }) if device_id == target && pair_token == u64::MAX - 2 => {}
                     _ => panic!("health command changed"),
                 }
             }
-            assert!(matches!(from_line::<Command>(lines[10]),
+            assert!(matches!(from_line::<Command>(lines[13]),
                 Some(Command::SelectDongle { serial }) if serial == "BOARD-B"));
-            for (line, expected) in lines[11..].iter().zip([(Some(59), None), (None, Some(false))]) {
+            for (line, expected) in lines[14..16].iter().zip([(Some(59), None), (None, Some(false))]) {
                 let Some(Command::SetDongleVolume { session: u64::MAX, generation: u32::MAX, pair_token,
                     percent, muted }) = from_line(line) else { panic!("volume command lost its target") };
                 assert_eq!(pair_token, u64::MAX - 2);
                 assert_eq!((percent, muted), expected);
+            }
+            let Some(Command::DongleHealth { command, session: u64::MAX, generation: u32::MAX }) =
+                from_line(lines[16]) else { panic!("fitting lost its session") };
+            assert!(matches!(*command, Command::EditDongleFitting {
+                request_id: 93, expected_boost_request: Some(false), expected, settings,
+            } if expected == settings));
+            let actions = [HeartRateAction::Start, HeartRateAction::Renew, HeartRateAction::Stop];
+            for (line, expected) in lines[lines.len() - actions.len()..].iter().zip(actions) {
+                assert!(matches!(from_line::<Command>(line),
+                    Some(Command::HeartRate { target: VIEW, action, sent_at_ms }) if action == expected && sent_at_ms > 0));
             }
             println!(
                 "Rust/C#: USB dongle state and commands roundtrip without narrowing identifiers"

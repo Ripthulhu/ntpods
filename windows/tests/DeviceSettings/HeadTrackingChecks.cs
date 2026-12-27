@@ -57,17 +57,36 @@ internal static class HeadTrackingChecks
         room.ReadPlayback("CAL_STATUS_LEFT_READY");
         check(room.PlaybackKey == "Spatial_Playing", "A calibrated left ear resumes ordinary tracking status.");
 
+        check(!room.CanCancelSetup, "Leaving the room keeps playback running.");
+        room = new(SpatialActivity.Calibration);
+        check(room.CanCancelSetup, "Leaving an unfinished guide cancels calibration.");
         room.ReadSaved("CAL_SAVED_LEFT_EXTRA");
         check(room.SavedKey == null, "A malformed completion cannot count as a saved calibration.");
         room.ReadSaved("CAL_SAVED");
         check(room.SavedKey == "Spatial_Calibrated", "Older renderers keep their generic save confirmation.");
         foreach (var (line, key) in new[] { ("CAL_SAVED_LEFT", "Spatial_CalibratedLeft"), ("CAL_SAVED_RIGHT", "Spatial_CalibratedRight") })
         {
-            var calibration = new SpatialTrackingStatus();
+            var calibration = new SpatialTrackingStatus(SpatialActivity.Calibration);
             check(calibration.PlaybackKey == null && calibration.SavedKey == null, "A new renderer session starts without previous status.");
             calibration.ReadSaved(line);
             calibration.ReadSaved("CAL_SAVED");
-            check(calibration.SavedKey == key, "The generic confirmation preserves the saved ear.");
+            check(calibration.SavedKey == key && !calibration.CanCancelSetup, "The generic confirmation preserves the saved ear.");
         }
+
+        var comparison = new SpatialTrackingStatus(SpatialActivity.Comparison);
+        check(comparison.ReadProfile("PROFILE_READY") == "Spatial_ProfileReady" && comparison.CanCancelSetup &&
+            comparison.ChooseProfile(0, save: true) is null && comparison.ChooseProfile(2, save: false) == "c",
+            "A new comparison allows a preview but cannot save an unheard profile.");
+        check(comparison.ReadProfile("PROFILE_PLAYING") == "Spatial_ProfilePlaying" && !comparison.CanSave(2) &&
+            comparison.ChooseProfile(1, save: false) is null && comparison.CanCancelSetup,
+            "A sample can be cancelled but cannot be interrupted by another choice.");
+        comparison.ReadProfile("PROFILE_READY");
+        check(!comparison.CanSave(1) && comparison.CanSave(2) && comparison.ChooseProfile(2, save: true) == "save c" &&
+            !comparison.CanCancelSetup && comparison.SavedKey is null, "Leaving the room does not interrupt an explicit save.");
+        comparison.ReadProfile("PROFILE_SAVED");
+        check(comparison.SavedKey == "Spatial_ProfileSaved", "A profile save requires renderer confirmation.");
+        comparison = new(SpatialActivity.Comparison);
+        comparison.ReadProfile("PROFILE_READY");
+        check(!comparison.CanSave(2), "A shuffled comparison forgets which letters played last time.");
     }
 }

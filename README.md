@@ -7,7 +7,7 @@ drivers. Stereo playback works even when NTPods is closed.
 **[Download the Windows preview](https://github.com/Ripthulhu/ntpods/releases/download/dongle-nightly/NTPods-Dongle-Windows-x64.zip)** ·
 [Checksums and source](https://github.com/Ripthulhu/ntpods/releases/tag/dongle-nightly) ·
 [Get the dongle firmware](https://github.com/Ripthulhu/airpods-dongle#airpods-dongle) ·
-[Check your AirPods model](docs/WINDOWS-MODEL-SUPPORT.md)
+[Check your AirPods model](docs/WINDOWS-MODEL-SUPPORT.md) · [Guides](docs/README.md)
 
 ## Connect and play
 
@@ -25,12 +25,15 @@ drivers. Stereo playback works even when NTPods is closed.
 
 | Feature | Availability in the dongle preview |
 | --- | --- |
-| [AirPods firmware updates](docs/PICO-DONGLE.md#airpods-firmware) | Check Apple’s catalog, download and verify an update for the earbuds or case, request case signing when required and check the active build after reconnect. Seven model variants have catalog entries. The Windows installation flow still needs a live update test. |
-| [Head-tracked surround](docs/PICO-DONGLE.md#spatial-audio) | On AirPods Pro 3, render 5.1 or 7.1 audio through Steam Audio, compare ear profiles and place virtual speakers in a 3D room. Requires the Steam Streaming Speakers device. |
-| [Game Mode](docs/PICO-DONGLE.md#dongle-tools) | Switch during playback. Set a 60 ms (default), 30 ms or 15 ms receiver target while paused. Use **Restart Audio** to restart stereo on the current connection. |
-| [Listening controls](docs/WINDOWS-FEATURES.md) | Check individual batteries, switch listening modes, change stem actions and adjust supported hearing settings. Available controls depend on the pair and its firmware. |
+| [Listening controls](docs/WINDOWS-FEATURES.md) | Check batteries, change listening modes and customize supported stem actions. |
+| [Game Mode](docs/PICO-DONGLE.md#dongle-tools) | Toggle during supported Pro 3 AAC-ELD playback. While idle, choose a 60 ms (default), 30 ms or 15 ms receiver buffer. |
+| [Head-tracked surround](docs/PICO-DONGLE.md#spatial-audio) | Use AirPods Pro 3 with Steam Streaming Speakers to place virtual speakers in a 5.1 or 7.1 room. |
+| [Heart rate](docs/WINDOWS-FEATURES.md#heart-rate) | Request a live reading on eligible Pro 3 pairs while the page is open. Experimental. USB delivery still needs a hardware test. |
+| [Hearing settings](docs/WINDOWS-FEATURES.md#hearing-settings) | Enable experimental features for Headphone Accommodations, Custom Transparency and controls for an existing Hearing Aid fitting. |
+| [Find nearby](docs/WINDOWS-FEATURES.md#find-nearby) | Check the earbud signal. Pro 3 on 9B47 can also show the matching case. |
 | [Dynamic Island](docs/PICO-DONGLE.md#dynamic-island) | See battery levels when you open a supported case, where audio moved and which listening mode is active. Choose which notices appear in Settings. |
-| [PC and phone audio](docs/PICO-DONGLE.md#connection-lifecycle) | Let PC playback return after a phone interruption on compatible pairs, or pair a phone to the dongle as a Bluetooth music source. |
+| [PC and phone audio](docs/PICO-DONGLE.md#phone-paired-directly-to-the-airpods) | Pair the phone directly with the AirPods. PC playback can return after a phone interruption on compatible pairs. |
+| [AirPods firmware updates](docs/PICO-DONGLE.md#airpods-firmware) | Check and verify updates for the earbuds or case on seven model variants. Live Windows installation remains unverified. |
 | [Diagnostics](docs/PICO-DONGLE.md#airpods-reports) | Enable experimental features to read timing counters and inspect supported AirPods reports. |
 
 The updater and newer tools need compatible [dongle firmware](docs/PICO-DONGLE.md#airpods-firmware).

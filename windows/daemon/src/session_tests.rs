@@ -34,7 +34,7 @@ impl Ctx {
             nearby_finder: Arc::new(Mutex::new(nearby_finder::Finder::new(String::new(), false))),
             nearby_last_heard_tick: Arc::default(),
             auto_pause: Arc::new(Mutex::new(media::AutoPausePolicy::new(true))),
-            hr_db: hrdb::HrDb::for_test(),
+            hr_db: hrdb::HrDb::default(),
             clients: Arc::default(),
             driver_cell: Arc::default(),
             shared_driver: Arc::default(),

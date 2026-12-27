@@ -236,6 +236,9 @@ pub mod feature {
     pub const MIC_TIMING: u8 = 32;
     pub const CHARGE_TO_FULL: u8 = 33;
     pub const PRIMARY_STATUS: u8 = 34;
+    pub const STEM_SHORTCUTS: u8 = 35;
+    pub const CASE_FINDER: u8 = 36;
+    pub const HEART_RATE: u8 = 37;
 }
 
 pub mod settings_lease_action {
@@ -833,6 +836,137 @@ pub mod primary_status {
     pub const GENERATION_SIZE: usize = 4;
     pub const CONTROL_SESSION_OFFSET: usize = 8;
     pub const CONTROL_SESSION_SIZE: usize = 4;
+}
+
+pub mod case_finder {
+    pub const REQUEST_SIZE: usize = 2;
+    pub const FEATURE_OFFSET: usize = 0;
+    pub const FEATURE_SIZE: usize = 1;
+    pub const ACTION_OFFSET: usize = 1;
+    pub const ACTION_SIZE: usize = 1;
+    pub const LEASE_FLAG: u8 = 64;
+    pub const LEASE_MILLISECONDS: u32 = 5000;
+    pub const OLD_READING_AFTER_MILLISECONDS: u32 = 15000;
+    pub mod action {
+        pub const PROBE: u8 = 0;
+        pub const RENEW: u8 = 1;
+        pub const STOP: u8 = 2;
+    }
+
+}
+
+pub mod stem_shortcuts {
+    pub const REQUEST_SIZE: usize = 14;
+    pub const FEATURE_OFFSET: usize = 0;
+    pub const FEATURE_SIZE: usize = 1;
+    pub const ACTION_OFFSET: usize = 1;
+    pub const ACTION_SIZE: usize = 1;
+    pub const CONTROL_SESSION_OFFSET: usize = 2;
+    pub const CONTROL_SESSION_SIZE: usize = 4;
+    pub const OWNER_OFFSET: usize = 6;
+    pub const OWNER_SIZE: usize = 4;
+    pub const ACK_OFFSET: usize = 10;
+    pub const ACK_SIZE: usize = 4;
+    pub mod action {
+        pub const PROBE: u8 = 0;
+        pub const RENEW: u8 = 1;
+        pub const STOP: u8 = 2;
+        pub const PREVIOUS: u8 = 3;
+    }
+
+}
+
+pub mod stem_shortcuts_status {
+    pub const VERSION: u8 = 1;
+    pub const SIZE: usize = 18;
+    pub const VERSION_OFFSET: usize = 0;
+    pub const VERSION_SIZE: usize = 1;
+    pub const FLAGS_OFFSET: usize = 1;
+    pub const FLAGS_SIZE: usize = 1;
+    pub const EVENT_OFFSET: usize = 2;
+    pub const EVENT_SIZE: usize = 1;
+    pub const BUD_OFFSET: usize = 3;
+    pub const BUD_SIZE: usize = 1;
+    pub const CONTROL_SESSION_OFFSET: usize = 4;
+    pub const CONTROL_SESSION_SIZE: usize = 4;
+    pub const OWNER_OFFSET: usize = 8;
+    pub const OWNER_SIZE: usize = 4;
+    pub const SEQUENCE_OFFSET: usize = 12;
+    pub const SEQUENCE_SIZE: usize = 4;
+    pub const AGE_MS_OFFSET: usize = 16;
+    pub const AGE_MS_SIZE: usize = 2;
+    pub const LEASE_MS: u32 = 3000;
+    pub const MAX_AGE_MS: u32 = 1500;
+    pub mod flag {
+        pub const SUPPORTED: u8 = 1;
+        pub const ELIGIBLE: u8 = 2;
+        pub const LEASED: u8 = 4;
+        pub const MASK_SENT: u8 = 8;
+        pub const UNDEFINED_BITS: u8 = 240;
+    }
+
+    pub mod event {
+        pub const NONE: u8 = 0;
+        pub const TRIPLE_PRESS: u8 = 7;
+    }
+
+    pub mod bud {
+        pub const NONE: u8 = 0;
+        pub const LEFT: u8 = 1;
+        pub const RIGHT: u8 = 2;
+    }
+
+}
+
+pub mod heart_rate {
+    pub const REQUEST_SIZE: usize = 10;
+    pub const FEATURE_OFFSET: usize = 0;
+    pub const FEATURE_SIZE: usize = 1;
+    pub const ACTION_OFFSET: usize = 1;
+    pub const ACTION_SIZE: usize = 1;
+    pub const CONTROL_SESSION_OFFSET: usize = 2;
+    pub const CONTROL_SESSION_SIZE: usize = 4;
+    pub const OWNER_OFFSET: usize = 6;
+    pub const OWNER_SIZE: usize = 4;
+    pub mod action {
+        pub const PROBE: u8 = 0;
+        pub const START: u8 = 1;
+        pub const RENEW: u8 = 2;
+        pub const STOP: u8 = 3;
+    }
+
+}
+
+pub mod heart_rate_status {
+    pub const VERSION: u8 = 1;
+    pub const SIZE: usize = 20;
+    pub const VERSION_OFFSET: usize = 0;
+    pub const VERSION_SIZE: usize = 1;
+    pub const LENGTH_OFFSET: usize = 1;
+    pub const LENGTH_SIZE: usize = 1;
+    pub const FLAGS_OFFSET: usize = 2;
+    pub const FLAGS_SIZE: usize = 1;
+    pub const BPM_OFFSET: usize = 3;
+    pub const BPM_SIZE: usize = 1;
+    pub const CONTROL_SESSION_OFFSET: usize = 4;
+    pub const CONTROL_SESSION_SIZE: usize = 4;
+    pub const OWNER_OFFSET: usize = 8;
+    pub const OWNER_SIZE: usize = 4;
+    pub const SEQUENCE_OFFSET: usize = 12;
+    pub const SEQUENCE_SIZE: usize = 4;
+    pub const AGE_MILLISECONDS_OFFSET: usize = 16;
+    pub const AGE_MILLISECONDS_SIZE: usize = 4;
+    pub const LEASE_MS: u32 = 2500;
+    pub const MAX_AGE_MS: u32 = 2500;
+    pub const MIN_BPM: u8 = 30;
+    pub const MAX_BPM: u8 = 220;
+    pub mod flag {
+        pub const SUPPORTED: u8 = 1;
+        pub const ACTIVE: u8 = 2;
+        pub const VALID: u8 = 4;
+        pub const UNDEFINED_BITS: u8 = 248;
+    }
+
 }
 
 pub mod motion_status {

@@ -293,7 +293,7 @@ impl Playout {
                 self.queue.drain(..used);
                 self.phase = position - used as f64;
             }
-            if written < out.len() {
+            if written < out.len() || (self.ending && self.depth() == 0) {
                 self.stats.underruns += u64::from(!self.ending);
                 self.reset();
             }
@@ -464,6 +464,22 @@ mod tests {
         q.pull(&mut out);
         assert_eq!(out, [[0.0; 2]; 64]);
         assert_eq!(q.stats.startup_silence, 0);
+    }
+
+    #[test]
+    fn exact_drain_reprimes_the_next_stream() {
+        let mut play = Playout::new(1216, 4096);
+        let mut packet = [[0.; 2]; 480];
+        play.push(&[[0.1; 2]; 960]);
+        play.finish_input();
+        play.pull(&mut packet);
+        play.pull(&mut packet);
+        assert_eq!(play.depth(), 0);
+
+        play.push(&[[0.2; 2]; 256]);
+        play.pull(&mut packet);
+        assert_eq!((play.depth(), play.stats.underruns), (256, 0));
+        assert_eq!(packet, [[0.; 2]; 480]);
     }
 
     #[test]

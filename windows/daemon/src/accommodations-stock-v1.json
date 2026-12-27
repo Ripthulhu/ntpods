@@ -9,6 +9,6 @@
   "bands_hz": [250, 500, 1000, 2000, 3000, 4000, 6000, 10000],
   "shapes": {"1": "Balanced Tone", "2": "Vocal Range", "3": "Brightness"},
   "levels": {"1": "Slight", "2": "Moderate", "3": "Strong"},
-  "evidence": "docs/MACOS-ACCOMMODATIONS-CAPTURE-2026-10-24.md",
+  "evidence": "docs/research/MACOS-ACCOMMODATIONS-CAPTURE-2026-10-24.md",
   "contents": "Anonymous stock PME curves only; no packet headers, personal audiograms or native resource files."
 }

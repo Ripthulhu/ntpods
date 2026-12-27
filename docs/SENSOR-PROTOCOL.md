@@ -1,9 +1,9 @@
-# Sensor protocol contract v1
+# AirPods motion reports over AACP
 
-This is the native AACP reference used by the shared parser fixtures.
-It describes the inputs to the Bluetooth implementation. For the USB
-renderer’s rate request, reporting ear and calibration, see
-[dongle motion](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#sensors).
+For live USB tracking, start with the [renderer and motion lease](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#sensors).
+This page describes the Bluetooth messages behind the
+[version 1 parser fixtures](../windows/daemon/tests/fixtures/sensor-wire-v1.json).
+The USB app receives processed HID input from the Pico.
 The [original shared contract](https://github.com/Ripthulhu/ntpods/blob/93419b876d5cb438c8b589fdeff7f51cce948c96/docs/SENSOR-PROTOCOL.md)
 records the host implementations tested against fixture v1.
 
@@ -12,15 +12,14 @@ records the host implementations tested against fixture v1.
 | Transport | RTBuddy descriptor | Required motion declaration | Default wire interval |
 | --- | --- | --- | --- |
 | AirPods 3 RemoteHID | `0x00000800` | A2564/A2565, `devmotion6`, Apple vendor 1452, MaxReportSize 182, exact 96-byte HID descriptor | 40,000 us (25 Hz) |
-| Native SensorDataWX | `0x00100000` | Existing IOCFSerialize dictionary: `devmotion6`, vendor 1452, MaxReportSize 191, same exact HID descriptor | 20,000 us (50 Hz); existing FIFO sequence |
-| Recognized legacy WX | `0x00100000` | Existing public-firmware fallback, before native discovery | 40,000 us (25 Hz) |
+| Native SensorDataWX | `0x00100000` | IOCFSerialize dictionary with `devmotion6`, vendor 1452, MaxReportSize 191, same exact HID descriptor | 20,000 µs (50 Hz) with FIFO setup |
+| Recognized legacy WX | `0x00100000` | Known public firmware before native discovery | 40,000 µs (25 Hz) |
 
 Ordinary AirPods 3 is PID `0x2013`; Pro 3 is `0x2027`. RemoteHID is gated to
 A2564/A2565, then to the exact descriptor; a firmware name alone never selects it.
-Other models retain their existing capability gates. A service ID is local to a
-connection, never hardcoded. The public AP3 capture happens to advertise motion
-ID 7, gyro ID 5 and accelerometer ID 4. Only motion is subscribed by this change;
-raw gyro/accelerometer services are research leads, not automatic extra streams.
+An advertised service ID belongs to one connection. The public AP3 capture lists motion
+ID 7, gyro ID 5 and accelerometer ID 4. The motion subscription does not open
+the separate gyro or accelerometer services.
 
 Motion HID descriptor SHA-256:
 `732e13269fbb399ff87ce3f183411b3fc03b9e7d6196dd9a99e3e77d51eb081c`.
@@ -86,12 +85,10 @@ cross-model conversion is applied.
 An unknown inner time can use a valid positive RemoteHID transport time. Never
 replace a known inner time. Missing counter/time does not imply a fresh sample.
 
-Windows horizontal/vertical events and Android's historical
-`HeadTracking.acceleration` flow stay compatible: these are gyro channels 1 and 2,
-not physical linear acceleration. Android adds an accurately named
-`angularVelocity` alias and full `motion` flow; Windows adds optional `motion` to
-its existing event. Events without it remain valid. Existing gesture thresholds
-are unchanged.
+Windows horizontal and vertical events and Android's historical
+`HeadTracking.acceleration` flow carry gyro channels 1 and 2. Android also
+exposes the pair as `angularVelocity`. Both native paths can supply a full
+`motion` record. Two-channel events remain valid without it.
 
 AP3-only helpers reconstruct the positive-w quaternion from the Q15 vector;
 identity is valid, squared norm above 1.01 is rejected, and small overshoot is
@@ -122,32 +119,29 @@ Helpers are not activated automatically and do not alter gesture calibration.
 7. Five seconds without live samples times out. Failed writes cannot create an
    unbounded Start loop. Disabled streams remain disabled after discovery.
 
-Android's debug interval now updates the active owned stream, persisting only
+Android's debug interval updates the active owned stream, persisting only
 after success. Requests are whole milliseconds from 20..1000 ms; legacy WX is
 clamped to at least 40 ms. Opening the screen does not send the initial slider
-value. Old preferences were never applied, so an explicit-choice marker preserves
-current defaults. Windows keeps the fixed intervals above. No 200 Hz default is
-introduced.
+value. Windows Bluetooth uses the fixed intervals above.
 
 ## MTU and dongle boundary
 
 The public AP3 MTU-672 capture contains three announcements up to 649 bytes; the
 MTU-2582 capture contains eight up to 892 bytes (motion frame 833). This does not
-establish 2582 as a minimum. Windows receive MTU 1691 already fits every supplied
-frame. The dongle declares AACP 4096, but its HCI buffers cap actual receive MTU at
-1691, also enough for these frames. Android's negotiated MTU and first-success
-Apple identity requirements have not been measured by this change. MTU, audio
-buffers and identity policy are unchanged.
+establish 2582 as a minimum. The native Windows driver requests 1691 bytes,
+enough for the captured declarations.
 
-The dongle exposes processed motion through a separate HID contract.
-Native parser coverage alone cannot establish compatibility with that path.
+Pico firmware with head tracking can deliver processed Pro 3 poses over
+USB HID. The renderer tracks its own sample times and reporting ear.
+[Heart rate](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#heart-rate) uses a separate
+USB request. Bluetooth fixture tests cannot validate either USB path.
 
 ## Fixtures, attribution and limits
 
-Fixture v1 SHA-256:
+The fixture at `windows/daemon/tests/fixtures/sensor-wire-v1.json` matches
+LibrePods `android/core/src/test/resources/sensor-wire-v1.json` at SHA-256
 `6955f5f7a39b8db636e1a31b15441b2b617c6532b766a12172a74941c4cc461c`.
-Locations: NTPods `windows/daemon/tests/fixtures/sensor-wire-v1.json`; LibrePods
-`android/core/src/test/resources/sensor-wire-v1.json`.
+Update both fixtures together. Each test suite uses its own local copy.
 
 Public announcement evidence comes from [MousePods](https://github.com/starman-tech/mousepods/tree/79736c79ae5f86d62a137e5747b658431b8c3d9e),
 by Matteo Gaudioso (starman-tech), pinned commit
@@ -155,11 +149,10 @@ by Matteo Gaudioso (starman-tech), pinned commit
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Modifications: selected
 eight announcement frames and added synthetic motion/command vectors. Synthetic
 vectors are not hardware observations. Parsers are our implementations of the
-documented format, not copied MousePods code. Existing Pro 3 WX evidence remains
-in the macOS capture documentation.
+documented format, not copied MousePods code. See the [Pro 3 WX capture](research/MACOS-CASE-CAPTURE-2026-10-12.md#sensor-descriptions)
+for the separate Pro 3 declarations.
 
-Tests cover raw fields, exact commands, read boundaries, malformed/truncated
-batches and XML, identity quaternion, invalid axes, model gates, dynamic IDs,
-stop/rearm, suspension, failed-stop recovery and stale sockets. No hardware
-streaming, new gesture calibration, acoustic quality, latency or simultaneous
-microphone benchmark is claimed here.
+The [motion tests](../windows/daemon/src/head_tracking.rs) and
+[RemoteHID tests](../windows/daemon/src/remote_hid.rs) cover framing,
+invalid declarations and session changes. Fixture results cannot measure
+latency, acoustic quality or performance during microphone use.

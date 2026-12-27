@@ -384,11 +384,13 @@ pub fn build_rename(name: &str) -> Vec<u8> {
     f
 }
 
-/// Conversational Awareness event (opcode 0x4B): the AirPods signal that you
-/// started/stopped speaking; the status byte drives the host-side volume duck.
-/// 1 = start, 2 = reduce, 3 = partial, 4/6/7/8/9 = end.
+/// Conversation Awareness activity. Stage 10 cancels attenuation without resuming playback.
 pub fn parse_conversational_awareness(data: &[u8]) -> Option<u8> {
-    if data.len() >= 10 && data[..4] == HEADER && data[4..6] == [0x4B, 0] {
+    if data.len() == 10
+        && data[..4] == HEADER
+        && data[4..9] == [0x4B, 0, 2, 0, 1]
+        && matches!(data[9], 1..=4 | 6..=10)
+    {
         Some(data[9])
     } else {
         None
@@ -663,7 +665,8 @@ pub fn parse_metadata(data: &[u8]) -> Option<(String, String, String)> {
 }
 
 fn packed_release_firmware(value: &str) -> Option<String> {
-    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+    // A noncanonical decimal must not qualify for an exact-build feature.
+    if value.starts_with('0') || !value.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let packed: u32 = value.parse().ok()?;
@@ -691,6 +694,32 @@ pub fn parse_anc_mode(data: &[u8]) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conversation_activity_requires_an_exact_known_report() {
+        let report = [4, 0, 4, 0, 0x4b, 0, 2, 0, 1, 10];
+        for stage in [1, 2, 3, 4, 6, 7, 8, 9, 10] {
+            let mut valid = report;
+            valid[9] = stage;
+            assert_eq!(parse_conversational_awareness(&valid), Some(stage));
+        }
+        for stage in [0, 5, 11, 255] {
+            let mut unknown = report;
+            unknown[9] = stage;
+            assert_eq!(parse_conversational_awareness(&unknown), None);
+        }
+        for i in 0..9 {
+            let mut invalid = report;
+            invalid[i] ^= 1;
+            assert_eq!(parse_conversational_awareness(&invalid), None);
+        }
+        for len in 0..report.len() {
+            assert_eq!(parse_conversational_awareness(&report[..len]), None);
+        }
+        let mut extra = report.to_vec();
+        extra.push(0);
+        assert_eq!(parse_conversational_awareness(&extra), None);
+    }
 
     #[test]
     fn connected_hosts_require_a_complete_unique_list_before_replacing_state() {
@@ -931,6 +960,10 @@ mod tests {
             ("A2084", "90.3431.6807", "6619472", "6F21"),
             ("A2084", "6F21", "6619472", "6F21"),
             ("A3063", "90.3431.6807", "9442752", "9A348"),
+            ("A3063", "90.3431.6807", "9503472", "9B47"),
+            ("A3063", "9A348", "9503472", "9A348"),
+            ("A3063", "90.3431.6807", "09503472", ""),
+            ("A3063", "90.3431.6807", "9503473", ""),
             ("A2084", "", "6357536", "6B34"),
             ("A3063", "9A348", "", "9A348"),
             ("A3063", "9A348", "9A5347a", "9A5347a"),

@@ -256,9 +256,11 @@ impl Pose {
             }
             if !self.needs_center {
                 let dt = timestamp - r.timestamp;
+                // Pico omits the counter on short reports within the same stream.
                 let counter_ok = r
                     .counter
-                    .is_none_or(|old| counter.is_some_and(|new| counter_follows(old, new, dt)));
+                    .zip(counter)
+                    .is_none_or(|(old, new)| counter_follows(old, new, dt));
                 if dt < 250_000_000 && counter_ok {
                     let angle = q.distance(r.previous);
                     if angle <= 32.0 * dt as f64 / 1e9 {
@@ -548,6 +550,26 @@ mod tests {
             assert!(pose.update(&replacement, next));
             assert_eq!(pose.yaw(next), 0.0);
         }
+    }
+
+    #[test]
+    fn short_reports_keep_the_listener_center_and_calibration() {
+        let mut pose = Pose::default();
+        let now = Instant::now();
+        assert!(pose.update(&packet(z(10.), 1_000_000_000), now));
+        let mut short = packet(z(5.), 1_010_000_000);
+        short[2] = 0;
+        short[23..27].fill(0);
+        let next = now + Duration::from_millis(10);
+        assert!(pose.update(&short, next));
+        assert!((pose.yaw(next) - 5.).abs() < 0.01);
+        assert!(!pose.update(&short, next));
+
+        let (_, neutral, mut up, returned) = fixture(z(25.));
+        up[0].counter = None;
+        assert!(Calibration::from_holds(&neutral, &up, &returned).is_ok());
+        up[2].counter = up[1].counter;
+        assert!(Calibration::from_holds(&neutral, &up, &returned).is_err());
     }
 
     #[test]

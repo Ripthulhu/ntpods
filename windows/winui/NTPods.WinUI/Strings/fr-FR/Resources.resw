@@ -115,27 +115,37 @@
   <data name="MediaAssist.TurnOff" xml:space="preserve"><value>Désactiver l’assistance multimédia</value></data>
   <data name="MediaAssist.EnableUnconfirmed" xml:space="preserve"><value>L’assistance multimédia est peut-être encore activée. Essayez de la désactiver.</value></data>
   <data name="HearingAid.InvalidAudiogram" xml:space="preserve"><value>Saisissez une valeur de 0 à 90 dB HL pour chaque fréquence dans les deux oreilles.</value></data>
-  <data name="HearingAidTitle.Text" xml:space="preserve"><value>Appareil auditif</value></data>
+  <data name="HearingAid.LeftOnly" xml:space="preserve"><value>À gauche</value></data>
+  <data name="HearingAid.RightOnly" xml:space="preserve"><value>À droite</value></data>
+  <data name="HearingBackup.UsbScope" xml:space="preserve"><value>Enregistrez les seuils et réglages indiqués par ces AirPods. Ouvrez la sauvegarde avec les mêmes AirPods, le même adaptateur et le même compte Windows sur ce PC. La comparaison ne modifie aucun réglage.</value></data>
+  <data name="HearingAid.AutoSave" xml:space="preserve"><value>Les modifications des seuils valides sont automatiquement enregistrées sur ces AirPods.</value></data>
+  <data name="HearingBackup.Title" xml:space="preserve"><value>Sauvegarde du profil auditif</value></data>
+  <data name="HearingBackup.Save" xml:space="preserve"><value>Sauvegarder</value></data>
+  <data name="HearingBackup.Compare" xml:space="preserve"><value>Ouvrir et comparer</value></data>
+  <data name="HearingBackup.Unavailable" xml:space="preserve"><value>Attendez que ces AirPods confirment le profil auditif et les modifications récentes.</value></data>
+  <data name="HearingBackup.Saved" xml:space="preserve"><value>Sauvegarde enregistrée dans le dossier sélectionné.</value></data>
+  <data name="HearingBackup.SaveFailed" xml:space="preserve"><value>Impossible de créer la sauvegarde. Choisissez un autre dossier et réessayez.</value></data>
+  <data name="HearingBackup.Invalid" xml:space="preserve"><value>Choisissez une sauvegarde NTPods valide pour ces AirPods et ce compte Windows.</value></data>
+  <data name="HearingBackup.Match" xml:space="preserve"><value>Tous les seuils et réglages correspondent à la sauvegarde.</value></data>
+  <data name="HearingBackup.Changed" xml:space="preserve"><value>Ces réglages diffèrent de la sauvegarde.</value></data>
+  <data name="HearingBackup.Left" xml:space="preserve"><value>Seuils de l’oreille gauche</value></data>
+  <data name="HearingBackup.Right" xml:space="preserve"><value>Seuils de l’oreille droite</value></data>
+  <data name="Hearing_Adjustments" xml:space="preserve"><value>Réglages</value></data>
   <data name="HearingAidSubtitle.Text" xml:space="preserve"><value>Utilisez le profil auditif enregistré sur vos AirPods.</value></data>
-  <data name="HearingAidSwitch.Header" xml:space="preserve"><value>Aide auditive</value></data>
+  <data name="HearingAidGainSwipe.Header" xml:space="preserve"><value>Balayer pour régler l’amplification</value></data>
+  <data name="HearingAidGainSwipe.Description" xml:space="preserve"><value>En mode Transparence, quand la lecture est arrêtée, balayez la tige vers le haut ou le bas pour régler l’amplification. Pendant la lecture, ce geste règle le volume du contenu multimédia.</value></data>
+  <data name="HearingAidGainSwipe.RequiresMode" xml:space="preserve"><value>Activez l’aide auditive pour utiliser ce geste.</value></data>
   <data name="HearingAidAmp.Header" xml:space="preserve"><value>Amplification</value></data>
   <data name="HearingAidBalance.Header" xml:space="preserve"><value>Balance (gauche / droite)</value></data>
-  <data name="HearingAidConvBoost.Header" xml:space="preserve"><value>Renfort de conversation</value></data>
   <data name="HearingAidAudiogram.Header" xml:space="preserve"><value>Audiogramme — perte auditive (dB HL) par fréquence</value></data>
   <data name="HearingAidTone.Header" xml:space="preserve"><value>Tonalité</value></data>
   <!-- HeartRateCard -->
   <data name="HeartRateTitle.Text" xml:space="preserve"><value>Fréquence cardiaque</value></data>
-  <data name="HeartRateSubtitle.Text" xml:space="preserve"><value>AirPods Pro 3. Consomme plus de batterie quand c'est activé.</value></data>
+  <data name="HeartRateSubtitle.Text" xml:space="preserve"><value>Le suivi consomme plus de batterie et s’arrête quand vous quittez cette page ou changez d’application. Les mesures ne sont pas enregistrées.</value></data>
+  <data name="HeartRateBusy" xml:space="preserve"><value>Portez vos AirPods et terminez les appels en cours. Vérifiez que ce PC utilise vos AirPods.</value></data>
+  <data name="HeartRateFailed" xml:space="preserve"><value>Fréquence cardiaque indisponible. Si le suivi des mouvements de la tête est activé, désactivez-le et réessayez.</value></data>
   <data name="HeartRateSwitch.Header" xml:space="preserve"><value>Surveiller la fréquence cardiaque</value></data>
   <data name="HeartRateBpmLabel.Text" xml:space="preserve"><value>bpm</value></data>
-  <data name="HeartRateGraphStats" xml:space="preserve"><value>{0} dernières lectures · min {1} · moy {2} · max {3} bpm</value></data>
-  <data name="HeartRateGraphEmpty" xml:space="preserve"><value>Pas encore de lectures</value></data>
-  <data name="HeartRateGraphPoint" xml:space="preserve"><value>{0} bpm · il y a {1} s</value></data>
-  <data name="HeartRateHistory.Header" xml:space="preserve"><value>Lectures</value></data>
-  <data name="HeartRateHistoryLive" xml:space="preserve"><value>En direct — dernière minute</value></data>
-  <data name="HeartRateHistorySession" xml:space="preserve"><value>{0:g} · {1} min · moy {2} bpm</value></data>
-  <data name="HeartRateSessionStats" xml:space="preserve"><value>{0} lectures · min {1} · moy {2} · max {3} bpm</value></data>
-  <data name="HeartRateGraphPointAt" xml:space="preserve"><value>{0} bpm · {1:HH:mm:ss}</value></data>
 
   <!-- SettingsPage -->
   <data name="SettingsTitle.Text" xml:space="preserve"><value>Paramètres</value></data>
@@ -377,6 +387,7 @@
   <data name="DeviceControls.CaseSounds" xml:space="preserve"><value>Sons du boîtier de charge</value></data>
   <data name="DeviceControls.CaseVolume" xml:space="preserve"><value>Volume du boîtier de charge</value></data>
   <data name="DeviceControls.OptimizedCharging" xml:space="preserve"><value>Limite de charge optimisée</value></data>
+  <data name="DeviceControls.En352Protection" xml:space="preserve"><value>Protection EN 352</value></data>
   <data name="DeviceControls.Waiting" xml:space="preserve"><value>En attente de l’appareil</value></data>
   <data name="DeviceControls.Apply" xml:space="preserve"><value>Appliquer</value></data>
   <data name="AdaptiveNoise.Apply" xml:space="preserve"><value>Appliquer le bruit adaptatif</value></data>
@@ -398,9 +409,6 @@
   <data name="NoiseControl.StrengthPreview" xml:space="preserve"><value>Relâchez pour appliquer une intensité adaptative de {0} %.</value></data>
   <data name="NoiseControl.RequestTimeout" xml:space="preserve"><value>Les AirPods n’ont pas confirmé ce changement. Réessayez lorsqu’ils sont connectés.</value></data>
   <data name="NoiseControl.OffUnavailable" xml:space="preserve"><value>Désactivé n’est pas disponible avec les réglages actuels des AirPods.</value></data>
-  <data name="ConversationVolume_Title" xml:space="preserve"><value>Volume pendant la parole</value></data>
-  <data name="ConversationVolume_Help" xml:space="preserve"><value>Comportement de la lecture sur ce PC lorsque vous parlez.</value></data>
-  <data name="ConversationVolume_Error" xml:space="preserve"><value>Impossible d’enregistrer les réglages de conversation. Réessayez.</value></data>
   <data name="Action_Close" xml:space="preserve"><value>Fermer</value></data>
   <data name="Shutdown.Closing" xml:space="preserve"><value>NTPods — Rétablissement du son avant fermeture…</value></data>
   <data name="Shutdown.FailedTitle" xml:space="preserve"><value>Arrêt non confirmé</value></data>
@@ -460,8 +468,6 @@
   <data name="Mic.WaitingConnectionShort" xml:space="preserve"><value>En attente des AirPods</value></data>
   <data name="Mic.DisabledShort" xml:space="preserve"><value>Microphone désactivé</value></data>
   <data name="Mic.UnavailableShort" xml:space="preserve"><value>Indisponible</value></data>
-  <data name="HeartRateGraph_AccessibleName" xml:space="preserve"><value>Relevés de fréquence cardiaque</value></data>
-  <data name="HeartRateGraph_KeyboardHelp" xml:space="preserve"><value>Utilisez les flèches gauche et droite pour choisir un relevé ; Début et Fin affichent le premier et le dernier.</value></data>
   <data name="HeadTracking.Values" xml:space="preserve"><value>Horizontal {0} · Vertical {1}</value></data>
   <data name="HeadTracking.ValuesHelp" xml:space="preserve"><value>Valeurs de mouvement relatif, pas des degrés.</value></data>
   <data name="Pairing.Title" xml:space="preserve"><value>Jumeler des AirPods</value></data>
@@ -496,7 +502,7 @@
   <data name="Overlay_DriverRestartRequired" xml:space="preserve"><value>Redémarrez Windows pour terminer le rétablissement du pilote des AirPods.</value></data>
   <data name="Overlay_DriverRecoveryFailed" xml:space="preserve"><value>Impossible de rétablir le pilote des AirPods. Essayez Réparer dans NTPods.</value></data>
   <data name="HardwareChecks.Title" xml:space="preserve"><value>Vérifications du matériel</value></data>
-  <data name="HardwareChecks.Description" xml:space="preserve"><value>Actualiser lit les résultats enregistrés sans lancer de vérification.</value></data>
+  <data name="HardwareChecks.Description" xml:space="preserve"><value>Les résultats enregistrés s’affichent automatiquement. Leur consultation ne lance aucune vérification.</value></data>
   <data name="HardwareChecks.Refresh" xml:space="preserve"><value>Actualiser</value></data>
   <data name="HardwareChecks.NotRead" xml:space="preserve"><value>Aucune vérification enregistrée disponible.</value></data>
   <data name="HardwareChecks.Left" xml:space="preserve"><value>Gauche</value></data>
@@ -525,9 +531,9 @@
   <data name="HardwareChecks.Reported" xml:space="preserve"><value>Signalement : {0}</value></data>
   <data name="HardwareChecks.ResultHelp" xml:space="preserve"><value>Les vérifications enregistrées ne sont pas un diagnostic actuel. L’heure de l’appareil peut différer de celle de ce PC.</value></data>
   <data name="HardwareChecks.TimedOut" xml:space="preserve"><value>Le délai de lecture est écoulé. Réessayez avec Actualiser.</value></data>
-  <data name="HardwareChecks.PauseMic" xml:space="preserve"><value>Arrêtez la capture du microphone avant d’actualiser.</value></data>
+  <data name="HardwareChecks.PauseMic" xml:space="preserve"><value>Arrêtez d’utiliser le microphone pour charger les résultats enregistrés.</value></data>
   <data name="NearbyFinder.Title" xml:space="preserve"><value>Rechercher à proximité</value></data>
-  <data name="NearbyFinder.Description" xml:space="preserve"><value>Déplacez-vous lentement et observez la puissance du signal. Les mises à jour peuvent être rares lorsque le boîtier est fermé.</value></data>
+  <data name="NearbyFinder.Description" xml:space="preserve"><value>Déplacez lentement l’adaptateur et observez la puissance du signal.</value></data>
   <data name="NearbyFinder.Signal" xml:space="preserve"><value>Signal Bluetooth</value></data>
   <data name="NearbyFinder.Start" xml:space="preserve"><value>Démarrer</value></data>
   <data name="NearbyFinder.Stop" xml:space="preserve"><value>Arrêter</value></data>
@@ -535,7 +541,7 @@
   <data name="NearbyFinder.Starting" xml:space="preserve"><value>Démarrage…</value></data>
   <data name="NearbyFinder.Waiting" xml:space="preserve"><value>En attente d’un signal</value></data>
   <data name="NearbyFinder.NoRecentSignal" xml:space="preserve"><value>En attente d’un nouveau signal</value></data>
-  <data name="NearbyFinder.Paused" xml:space="preserve"><value>En pause pendant l’utilisation du microphone</value></data>
+  <data name="NearbyFinder.Paused" xml:space="preserve"><value>Recherche Bluetooth en pause</value></data>
   <data name="NearbyFinder.NoIdentity" xml:space="preserve"><value>La recherche à proximité n’est pas encore disponible pour ces AirPods.</value></data>
   <data name="NearbyFinder.Unavailable" xml:space="preserve"><value>La recherche à proximité est indisponible.</value></data>
   <data name="NearbyFinder.Busy" xml:space="preserve"><value>Une recherche à proximité est déjà en cours.</value></data>
@@ -611,11 +617,6 @@
   <data name="Playback_LinkCustomHelp" xml:space="preserve"><value>Limite chaque trame compressée, pas le débit moyen. Une limite plus basse laisse moins de place aux détails audio. Les modifications redémarrent brièvement la lecture.</value></data>
   <data name="Playback_GameMode" xml:space="preserve"><value>Mode Jeu</value></data>
   <data name="Playback_GameModeHelp" xml:space="preserve"><value>Réduit la mémoire tampon audio sur les AirPods compatibles. Les modifications peuvent interrompre brièvement le son.</value></data>
-  <data name="ConversationPolicy.Mode" xml:space="preserve"><value>Comportement du volume en conversation</value></data>
-  <data name="ConversationPolicy.Absolute" xml:space="preserve"><value>Limiter le volume</value></data>
-  <data name="ConversationPolicy.Relative" xml:space="preserve"><value>Réduire le volume d’origine</value></data>
-  <data name="ConversationPolicy.Second" xml:space="preserve"><value>Volume de la deuxième phase</value></data>
-  <data name="ConversationPolicy.Pause" xml:space="preserve"><value>Mettre la lecture en pause en parlant</value></data>
   <data name="Dongle_Title" xml:space="preserve"><value>AirPods Dongle</value></data>
   <data name="Dongle_OutputHelp" xml:space="preserve"><value>Choisissez « AirPods Dongle » comme sortie audio Windows.</value></data>
   <data name="Dongle_AutoConnect" xml:space="preserve"><value>Connexion automatique</value></data>
@@ -659,6 +660,16 @@
   <data name="Apple.HearingAid" xml:space="preserve"><value>Appareil auditif</value></data>
   <data name="Apple.Recorder" xml:space="preserve"><value>Enregistreur</value></data>
   <data name="Apple.PressHold" xml:space="preserve"><value>Maintenir les AirPods appuyés</value></data>
+  <data name="Stem.TriplePress" xml:space="preserve"><value>Triple pression</value></data>
+  <data name="Stem.Shortcuts" xml:space="preserve"><value>Raccourcis sur la tige</value></data>
+  <data name="Stem.Help" xml:space="preserve"><value>Choisissez la fonction à activer ou désactiver pour chaque tige, ou sélectionnez Morceau précédent.</value></data>
+  <data name="Stem.Previous" xml:space="preserve"><value>Morceau précédent</value></data>
+  <data name="Stem.Left" xml:space="preserve"><value>Triple pression à gauche</value></data>
+  <data name="Stem.Right" xml:space="preserve"><value>Triple pression à droite</value></data>
+  <data name="Stem.PreferencesUnavailable" xml:space="preserve"><value>Les préférences de l’appareil sont indisponibles.</value></data>
+  <data name="Stem.Unsupported" xml:space="preserve"><value>Cette action n’est pas disponible sur cet appareil.</value></data>
+  <data name="Stem.Experimental" xml:space="preserve"><value>Activez les fonctions expérimentales dans les réglages de l’app pour modifier les raccourcis.</value></data>
+  <data name="Stem.SaveFailed" xml:space="preserve"><value>Impossible d’enregistrer les raccourcis. Réessayez.</value></data>
   <data name="Apple.CallControls" xml:space="preserve"><value>Commandes d’appel</value></data>
   <data name="Apple.Equalizer" xml:space="preserve"><value>Égaliseur</value></data>
   <data name="Apple.MicrophoneMode" xml:space="preserve"><value>Mode du microphone</value></data>
@@ -859,11 +870,13 @@
   <data name="Service_Buffer" xml:space="preserve"><value>Tampon du mode Jeu</value></data>
   <data name="Service_BufferHelp" xml:space="preserve"><value>Avec 60 ms, la lecture dispose de plus de marge pour se rétablir. Une valeur plus faible peut réduire la latence et augmenter les coupures. Mettez la lecture en pause avant d’enregistrer.</value></data>
   <data name="Service_Save" xml:space="preserve"><value>Enregistrer</value></data>
-  <data name="Service_BufferSet" xml:space="preserve"><value>L’adaptateur a confirmé un tampon de {0} ms pour le mode Jeu.</value></data>
+  <data name="Service_BufferSet" xml:space="preserve"><value>La cible enregistrée pour le mode Jeu est de {0} ms.</value></data>
   <data name="Service_Restart" xml:space="preserve"><value>Redémarrer l’audio</value></data>
   <data name="Service_Restarted" xml:space="preserve"><value>L’adaptateur a redémarré l’audio stéréo sans changer de connexion.</value></data>
+  <data name="Service_RestartHelp" xml:space="preserve"><value>Laissez la lecture AAC-ELD en cours et cessez d’utiliser le micro avant de redémarrer l’audio.</value></data>
   <data name="Service_Charge" xml:space="preserve"><value>Charger à 100 %</value></data>
-  <data name="Service_ChargeHelp" xml:space="preserve"><value>Autoriser la charge complète pendant quatre heures sans désactiver la recharge optimisée de la batterie ? La prévision de charge actuelle sera aussi effacée.</value></data>
+  <data name="Service_ChargeHelp" xml:space="preserve"><value>Autoriser la charge complète pendant quatre heures sans désactiver la limite de charge optimisée ? La prévision de charge actuelle sera aussi effacée.</value></data>
+  <data name="Service_ChargeRequired" xml:space="preserve"><value>La charge complète sera disponible lorsque les AirPods auront confirmé que la limite de charge optimisée est activée.</value></data>
   <data name="Service_ChargeSent" xml:space="preserve"><value>L’adaptateur a envoyé la demande de charge complète pour quatre heures. La charge n’a pas été confirmée.</value></data>
   <data name="Service_Wait" xml:space="preserve"><value>En attente de l’adaptateur…</value></data>
   <data name="Service_Backup" xml:space="preserve"><value>Enregistrer le profil auditif</value></data>
@@ -882,4 +895,13 @@
   <data name="Service_Testing" xml:space="preserve"><value>La procédure de mise à jour de ce modèle a uniquement été testée par simulation logicielle.</value></data>
   <data name="Service_Retry" xml:space="preserve"><value>Réessayer {0}…</value></data>
   <data name="Service_RetryHelp" xml:space="preserve"><value>Le boîtier indique encore l’ancienne version après la reconnexion. Une nouvelle demande d’installation sera envoyée.</value></data>
+  <data name="NearbyFinder.CaseUnknown" xml:space="preserve"><value>Connectez vos AirPods et ouvrez le boîtier à proximité pour l’identifier.</value></data>
+  <data name="NearbyFinder.Foreground" xml:space="preserve"><value>Sans lecture audio, la recherche tente de garder le boîtier actif.</value></data>
+  <data name="NearbyFinder.Awake" xml:space="preserve"><value>Garder le boîtier actif pendant 24 h</value></data>
+  <data name="NearbyFinder.AwakeHint" xml:space="preserve"><value>Le boîtier reste détectable après la recherche. Une fois les 24 h écoulées, rouvrez-le pour relancer le délai.</value></data>
+  <data name="NearbyFinder.AwakeCost" xml:space="preserve"><value>Consomme davantage de batterie du boîtier. Gardez le PC éveillé et l’adaptateur branché.</value></data>
+  <data name="NearbyFinder.AwaitCase" xml:space="preserve"><value>En attente du signal de votre boîtier</value></data>
+  <data name="NearbyFinder.NextOpening" xml:space="preserve"><value>Fermez puis rouvrez le boîtier pour le garder actif 24 h de plus.</value></data>
+  <data name="NearbyFinder.TimeLeft" xml:space="preserve"><value>Il reste {0} h {1} min</value></data>
+  <data name="NearbyFinder.SaveFailed" xml:space="preserve"><value>Impossible d’enregistrer le réglage du boîtier. Réessayez.</value></data>
 </root>

@@ -46,6 +46,10 @@ internal static class ModelCompatibilityChecks
             check(DeviceModels.Listening(s) == listening && DeviceModels.Adaptive(s) == adaptive &&
                 DeviceModels.Headphone(s) == headphone && DeviceModels.HighQualityMic(s) == mic &&
                 DeviceModels.Find(model).HeartRate == hr, $"Model capabilities for {model}.");
+            s.DeviceControls[0x1B] = 1;
+            bool oneBud = listening && !headphone && model != "A3157";
+            check(DeviceModels.SupportsControl(s, 0x1B) == oneBud && DeviceSettingStatus.CanEdit(s, 0x1B) == oneBud,
+                $"A one-bud ANC report requires a supported earbud model ({model}).");
             check(!DeviceSettingStatus.CanChange(s, 0x1F), "Supported settings still need actual reports.");
             s.DeviceControls[0x1F] = 0x5032;
             check(DeviceSettingStatus.CanChange(s, 0x1F) == (model != "A3157"),

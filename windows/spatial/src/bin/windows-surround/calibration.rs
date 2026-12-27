@@ -165,10 +165,8 @@ impl Calibration {
             }
             if let Some(last) = previous
                 && (s.timestamp <= last.timestamp
-                    || last.counter.is_some_and(|old| {
-                        s.counter.is_none_or(|new| {
-                            !counter_follows(old, new, s.timestamp - last.timestamp)
-                        })
+                    || last.counter.zip(s.counter).is_some_and(|(old, new)| {
+                        !counter_follows(old, new, s.timestamp - last.timestamp)
                     }))
             {
                 return Err("The motion clock or counter restarted during calibration");

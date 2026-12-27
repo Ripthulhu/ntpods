@@ -279,6 +279,14 @@ class UpdateUsbTest(unittest.TestCase):
             self.transport.open()
         self.assertEqual(len(self.actions()), 1)
 
+    def test_invalid_limits_release_the_granted_token_once(self):
+        self.rpc.side_effect = [struct.pack('<BIHHB', 1, TOKEN, 12, 100, 1), b'']
+        with self.assertRaisesRegex(RuntimeError, 'limits'):
+            self.transport.open()
+        self.transport.close()
+        self.assertEqual([1, 6], [data[1] for data in self.actions()])
+        self.assertEqual(struct.pack('<BBI', 26, 6, TOKEN), self.actions()[-1])
+
     def test_rejects_unexpected_rx_tx_and_page_bounds(self):
         for invalid in (status(head=2, length=30, count=1), status(head=1, length=1, count=5),
                         status(head=1, length=2049, count=1), status(head=1), status(size=1),
@@ -316,6 +324,14 @@ class UpdateUsbTest(unittest.TestCase):
         self.device.get.return_value = report(generation=100)
         self.probe.return_value = 73
         with self.assertRaises(TimeoutError):
+            usb.wait_reconnect(self.target, .2)
+        self.device.close.assert_called_once()
+
+    def test_zero_connection_id_cannot_prove_reconnect(self):
+        self.enter_patch(usb, 'Hid', return_value=self.device)
+        self.probe.side_effect = real_probe
+        self.rpc.return_value = struct.pack('<BI', 1, 0)
+        with self.assertRaisesRegex(RuntimeError, 'connection identifier'):
             usb.wait_reconnect(self.target, .2)
         self.device.close.assert_called_once()
 

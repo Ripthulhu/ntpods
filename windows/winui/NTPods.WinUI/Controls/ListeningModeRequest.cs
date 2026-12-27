@@ -7,8 +7,9 @@ internal sealed class ListeningModeRequest
     private const byte ModeId = 0x0D;
     private const byte StrengthId = ControlId.AdaptiveNoiseStrength;
     private bool _pendingSeen;
+    private uint? _lastMode;
     private (string DeviceId, string? Serial, ulong Pair, ulong Epoch) _owner;
-    private (uint Mode, uint Strength, bool SelectMode)? _target;
+    private (uint Mode, uint? Strength, bool SelectMode)? _target;
 
     public byte? Id { get; private set; }
     public uint Value { get; private set; }
@@ -21,6 +22,7 @@ internal sealed class ListeningModeRequest
         var owner = (state.DeviceId, state.Dongle.Serial, state.Dongle.PairToken, clientEpoch);
         if (_owner == owner) return false;
         Cancel();
+        _lastMode = null;
         _owner = owner;
         return true;
     }
@@ -34,10 +36,10 @@ internal sealed class ListeningModeRequest
     }
 
     public uint DisplayMode(uint confirmed) => _target?.Mode ?? (Id == ModeId ? Value : confirmed);
-    public uint DisplayStrength(uint confirmed) => _target is { Mode: 4 } target ? target.Strength :
+    public uint DisplayStrength(uint confirmed) => _target is { Mode: 4, Strength: uint strength } ? strength :
         Id == StrengthId ? Value : confirmed;
 
-    public void QueueGesture(uint mode, uint strength, bool selectMode = false)
+    public void QueueGesture(uint mode, uint? strength, bool selectMode = false)
     {
         if (mode is < 1 or > 4 || strength > 100) return;
         // Continued movement within Adaptive may follow a crossing that has
@@ -52,8 +54,7 @@ internal sealed class ListeningModeRequest
     public (byte Id, uint Value)? TakeNext(Snapshot state)
     {
         if (IsPending || _target is not { } target) return null;
-        if (LeftAdaptive(state) || !ListeningModePolicy.CanContinueGesture(state) || !ListeningModePolicy.ModeSupported(state, target.Mode) ||
-            target.Mode == 1 && !DeviceSettingStatus.AllowOffEnabled(state))
+        if (LeftAdaptive(state) || !ListeningModePolicy.CanContinueGesture(state) || !ListeningModePolicy.CanTarget(state, target.Mode))
         {
             Cancel();
             return null;
@@ -64,7 +65,7 @@ internal sealed class ListeningModeRequest
             if (Begin(state, ModeId, target.Mode)) return (ModeId, Value);
             return null;
         }
-        if (target.Mode == 4 && Begin(state, StrengthId, target.Strength))
+        if (target.Mode == 4 && target.Strength is uint strength && Begin(state, StrengthId, strength))
         {
             _target = (4, target.Strength, false);
             return (StrengthId, Value);
@@ -79,6 +80,7 @@ internal sealed class ListeningModeRequest
         uint? current = id == StrengthId && state.AdaptiveStrengthRequested is uint sent ? sent :
             state.DeviceControls.TryGetValue(id, out var confirmed) ? confirmed : null;
         if (current == value && !(id == ModeId && state.AncUnconfirmed)) return false;
+        _lastMode = state.DeviceControls[ModeId];
         Id = id;
         Value = value;
         _pendingSeen = false;
@@ -87,7 +89,15 @@ internal sealed class ListeningModeRequest
 
     public void Update(Snapshot state, bool newError)
     {
-        if (!ListeningModePolicy.CanContinueGesture(state) || newError || LeftAdaptive(state))
+        // A physical mode report can arrive before the first pending snapshot reaches WinUI.
+        uint mode = state.DeviceControls.GetValueOrDefault(ModeId);
+        // The daemon leaves both markers set only for a recognized earlier echo.
+        bool olderEcho = state.AncUnconfirmed && state.DeviceControlsPending.GetValueOrDefault(ModeId) == Value;
+        bool superseded = _lastMode.HasValue && mode != _lastMode && !(Id == ModeId && (Value == mode || olderEcho));
+        _lastMode = mode;
+        if (!ListeningModePolicy.CanContinueGesture(state) || newError || LeftAdaptive(state) || superseded ||
+            Id == ModeId && !ListeningModePolicy.CanTarget(state, Value) ||
+            _target is { } queued && !ListeningModePolicy.CanTarget(state, queued.Mode))
         {
             Cancel();
             return;

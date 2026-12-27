@@ -52,6 +52,7 @@ mod hearing_metadata;
 mod transparency;
 
 fn log(_: &str) {}
+fn unix_millis() -> u64 { 1_750_000_000_200 }
 
 #[derive(Clone)]
 struct Ctx {
@@ -90,9 +91,35 @@ impl Ctx {
 }
 
 mod companion_prefs {
+    pub fn lock_for_dongle_update<'a>(
+        ctx: &'a super::Ctx,
+        _: &ntpods_ipc::DongleState,
+    ) -> (super::MutexGuard<'a, super::Snapshot>, bool) {
+        (ctx.state.lock().unwrap(), false)
+    }
+    pub fn publish(_: &super::Ctx) {}
+
     #[derive(Default)]
-    pub struct Store { selected: Option<String> }
+    pub struct Store {
+        selected: Option<String>,
+        pub stems: Option<(u64, ntpods_ipc::CompanionPreference)>,
+        pub case_search: Option<(u64, ntpods_ipc::CompanionPreference)>,
+        pub case_deadline: Option<[u64; 2]>,
+    }
     impl Store {
+        pub fn get(&self, address: u64, key: &str) -> Option<&ntpods_ipc::CompanionPreference> {
+            let record = if key == "case_keep_awake" { &self.case_search } else { &self.stems };
+            record.as_ref().filter(|(peer, pref)| *peer == address && pref.key == key)
+                .map(|(_, pref)| pref)
+        }
+        pub fn case_deadline(&self, _: u64) -> Option<[u64; 2]> { self.case_deadline }
+        pub fn save_case_deadline(&mut self, address: u64, revision: &str, deadline: [u64; 2]) -> bool {
+            if !self.get(address, "case_keep_awake").is_some_and(|p| p.rev == revision && p.value == true) {
+                return false;
+            }
+            self.case_deadline = Some(deadline);
+            true
+        }
         pub fn selected_dongle(&self) -> Option<&str> { self.selected.as_deref() }
         pub fn set_selected_dongle(&mut self, serial: &str) -> std::io::Result<()> {
             self.selected = Some(serial.into()); Ok(())
@@ -141,7 +168,8 @@ mod media {
         cancelled: Arc<AtomicBool>,
     }
     impl SelectedPause {
-        pub fn start_dongle() -> Self {
+        pub fn start_dongle(serial: String) -> Self {
+            assert_eq!(serial, "test-board");
             PLAYER.lock().unwrap().pauses += 1;
             Self {
                 cancelled: Arc::default(),
@@ -187,6 +215,7 @@ struct Hardware {
     basic_writes: Vec<(u32, u8)>,
     usb_audio_available: bool,
     connected: bool,
+    microphone_active: bool,
     generation: u32,
     capabilities: u16,
     stream: bool,
@@ -207,17 +236,25 @@ struct Hardware {
     reconnect_automatically: bool,
     finder: bool,
     finder_session: u32,
+    heart_rate: Option<u32>,
+    case: Option<CaseHardware>,
     reply: [u8; 64],
     legacy_replies: std::collections::VecDeque<[u8; 64]>,
     request: Vec<u8>,
     response: Vec<u8>,
     metadata: Option<Vec<u8>>,
+    loud_sound: Option<bool>,
     transparency: Option<Vec<u8>>,
     clinical: Option<Vec<u8>>,
+    fitting_write: Option<fn(&mut [u8])>,
+    primary_revision: u32,
+    after_request: Option<(u8, Vec<u8>, fn(&mut Hardware))>,
+    stems: Option<StemHardware>,
     cached: std::collections::BTreeMap<u8, Vec<u8>>,
     op: u8,
     commit_block: Option<Arc<CommitBlock>>,
     stage_block: Option<Arc<CommitBlock>>,
+    att_write_block: Option<Arc<CommitBlock>>,
     block_feature: Option<u8>,
     sequences: Vec<u32>,
     commits: Vec<(u8, Vec<u8>)>,
@@ -230,6 +267,42 @@ struct Hardware {
     failure: u8,
     cancel_delay: u8,
     cancel_pending: bool,
+}
+
+#[derive(Default)]
+struct CaseHardware {
+    missing_bud_identity: bool,
+    session: u32,
+    held: bool,
+    matched: bool,
+    age: Option<u32>,
+    queries: usize,
+    renewals: usize,
+    stops: usize,
+}
+
+#[derive(Default)]
+struct StemHardware {
+    owner: u32,
+    local_call: bool,
+    press: Option<(u32, u8)>,
+    age_ms: u16,
+    acknowledged: u32,
+    discovery_block: Option<Arc<CommitBlock>>,
+    gate_stage_block: Option<Arc<CommitBlock>>,
+    lose_gate_reply: bool,
+    lose_hearing_reply: bool,
+    ignore_ack: bool,
+    ca_writes: Vec<u8>,
+    gain_swipe: Option<(u32, u32)>,
+    legacy_snapshot: bool,
+    previous: Vec<u32>,
+    lose_previous_reply: bool,
+    no_ca_report: bool,
+    silent_hearing: bool,
+    invalidate_modes_on_send: bool,
+    fail_transparency: bool,
+    handoff_after_hearing: bool,
 }
 
 #[derive(Default)]
@@ -252,6 +325,7 @@ impl Hardware {
             basic_writes: Vec::new(),
             usb_audio_available: true,
             connected: true,
+            microphone_active: false,
             generation: 1,
             capabilities: 56,
             stream: false,
@@ -272,17 +346,25 @@ impl Hardware {
             reconnect_automatically: false,
             finder: false,
             finder_session: 1,
+            heart_rate: None,
+            case: None,
             reply,
             legacy_replies: Default::default(),
             request: Vec::new(),
             response: Vec::new(),
             metadata: None,
+            loud_sound: None,
             transparency: None,
             clinical: None,
+            fitting_write: None,
+            primary_revision: 0,
+            after_request: None,
+            stems: None,
             cached: Default::default(),
             op: 0,
             commit_block: None,
             stage_block: None,
+            att_write_block: None,
             block_feature: None,
             sequences: Vec::new(),
             commits: Vec::new(),
@@ -304,12 +386,79 @@ impl Hardware {
                 "Raw requests require the settings lease"
             );
             self.raw_requests.push((self.op, self.request.clone()));
+            if self.stems.is_some() && self.op == 2 && self.request[4] == 9 {
+                match self.request[6] {
+                    // A client losing the commit receipt can still see the old
+                    // cached gate revision. It cannot infer whether it applied.
+                    0x33 if self.stems.as_ref().unwrap().lose_gate_reply => return Vec::new(),
+                    id @ (0x2c | 0x33) if self.stems.as_ref().unwrap().invalidate_modes_on_send => {
+                        self.cached.remove(&if id == 0x2c { 2 } else { 3 });
+                        return Vec::new();
+                    }
+                    0x2c => {
+                        let stems = self.stems.as_ref().unwrap();
+                        if stems.handoff_after_hearing {
+                            self.ownership_flags = 0x61;
+                        }
+                        if stems.silent_hearing {
+                            return Vec::new();
+                        }
+                        self.cached.insert(2, self.request.clone());
+                    }
+                    0x33 => { self.cached.insert(3, self.request.clone()); }
+                    0x0d => {
+                        assert_eq!(self.request[7], 3);
+                        if std::mem::take(&mut self.stems.as_mut().unwrap().fail_transparency) {
+                            self.failure = 6;
+                            return Vec::new();
+                        }
+                    }
+                    _ => panic!("Unexpected control during a Hearing Aid toggle"),
+                }
+                self.revision += 1;
+            }
             if self.raw_error {
                 self.raw_error = false;
                 self.failure = 6;
                 return Vec::new();
             }
+            if self.op == 2 && aap::parse_eq(&self.request).is_some() {
+                self.cached.insert(7, self.request.clone());
+                self.revision += 1;
+            }
             if self.op == 1 {
+                if let Some(case) = self.case.as_mut() {
+                    match self.request.as_slice() {
+                        [6, 1, 0, 0xff, 0xff, 0, 0x28, 0x44, 0xfd] => return vec![7, 0x10, 0, 0x1a, 0],
+                        [8, 0x10, 0, 0x1a, 0, 3, 0x28] => {
+                            let mut page = vec![9, 21];
+                            for id in 1..=5 {
+                                let value = 0x10 + 2 * id;
+                                page.extend([value - 1, 0, 0x28, value, 0, 0x7a, 0x42, 4, 3, 0x73,
+                                    0x2f, 0xd4, 0xbe, 0xef, 0x49, 0x3b, 0x94, id, 0, 0x86, 0x4f]);
+                            }
+                            return page;
+                        }
+                        [0x12, 0x12, 0, 1, 0x0b, 1] => {
+                            assert!(case.held);
+                            case.queries += 1;
+                            return vec![0x13];
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(value) = self.loud_sound {
+                    return match self.request.as_slice() {
+                        [6, 1, 0, 0xff, 0xff, 0, 0x28, ..] => vec![7, 0x30, 0, 0x40, 0],
+                        [8, 0x30, 0, 0x40, 0, 3, 0x28] => vec![9, 21, 0x34, 0, 6, 0x35, 0,
+                            0xfb, 0xb4, 0xeb, 0xe8, 0xbc, 0xaf, 0xaa, 0x82,
+                            0xdb, 0x43, 0x21, 0x39, 8, 0xec, 0x8f, 0xa4],
+                        [8, 0x35, 0, 0x40, 0, 3, 0x28] => vec![1, 8, 0x35, 0, 0x0a],
+                        [0x0a, 0x35, 0] => vec![0x0b, u8::from(value)],
+                        [0x52, 0x35, 0, 1] => { self.loud_sound = Some(true); Vec::new() }
+                        _ => panic!("Unexpected Loud Sound Reduction request"),
+                    };
+                }
                 if self.transparency.is_some() {
                     return match self.request[0] {
                         0x06 => vec![0x07, 0x30, 0, 0x40, 0],
@@ -327,6 +476,12 @@ impl Hardware {
                         0x08 => vec![1, 8, self.request[1], self.request[2], 0x0a],
                         0x0a => [vec![0x0b], if self.request[1] == 0x35 {
                             self.transparency.clone().unwrap() } else { self.clinical.clone().unwrap() }].concat(),
+                        0x12 if self.request[1] == 0x39 => {
+                            let mut value = self.request[3..].to_vec();
+                            self.fitting_write.expect("Unexpected clinical profile write")(&mut value);
+                            self.clinical = Some(value);
+                            vec![0x13]
+                        }
                         0x12 => {
                             assert_eq!(self.request[1], 0x35, "Clinical profile writes are forbidden");
                             self.transparency = Some(self.request[3..].to_vec()); vec![0x13]
@@ -343,7 +498,13 @@ impl Hardware {
         }
         if self.op == 3 {
             if let Some(packet) = self.cached.get(&self.request[0]) {
-                return [0u32.to_le_bytes().as_slice(), self.revision.to_le_bytes().as_slice(), packet].concat();
+                // A gate report must not advance the separate Hearing Aid revision.
+                let revision = if self.request == [2] && self.stems.as_ref().is_some_and(|s| s.silent_hearing) {
+                    1
+                } else {
+                    self.revision
+                };
+                return [0u32.to_le_bytes().as_slice(), revision.to_le_bytes().as_slice(), packet].concat();
             }
             if self.request == [1] {
                 if let Some(packet) = self.metadata.as_ref() {
@@ -364,6 +525,156 @@ impl Hardware {
         let feature = self.request[0];
         self.features.push(feature);
         match feature {
+            37 => {
+                let Some(live) = self.heart_rate.as_mut() else { self.failure = 7; return vec![] };
+                assert_eq!(self.request.len(), 10);
+                let word = |i| u32::from_le_bytes(self.request[i..i+4].try_into().unwrap());
+                let (action, session, owner) = (self.request[1], word(2), word(6));
+                let mut reply = vec![0; 20];
+                reply[..5].copy_from_slice(&[1, 20, 1, 0, self.ownership_session]);
+                if action == 0 {
+                    assert_eq!((session, owner), (0, 0));
+                    return reply;
+                }
+                assert_ne!(owner, 0);
+                if session != u32::from(self.ownership_session)
+                    || (action == 1 && *live != 0) || (action != 1 && *live != owner)
+                {
+                    self.failure = 3;
+                    return vec![];
+                }
+                match action {
+                    1 => { *live = owner; reply[2] = 3; }
+                    2 => { reply[2] = 7; reply[3] = 72; reply[12] = 9; reply[16] = 5; }
+                    3 => { *live = 0; }
+                    _ => panic!("Unexpected heart-rate action"),
+                }
+                reply[8..12].copy_from_slice(&live.to_le_bytes());
+                reply
+            }
+            34 => {
+                if self.primary_revision == 0 {
+                    self.failure = 7;
+                    return vec![];
+                }
+                [vec![1, 1, 0, 0], self.primary_revision.to_le_bytes().to_vec(), 42u32.to_le_bytes().to_vec()].concat()
+            }
+            36 => {
+                let Some(case) = self.case.as_mut() else { self.failure = 7; return vec![] };
+                match self.request.as_slice() {
+                    [36, 0] => {}
+                    [36, 1] => {
+                        if !case.held { case.session += 1; }
+                        case.held = true;
+                        case.renewals += 1;
+                    }
+                    [36, 2] => {
+                        // Check at Stop. A later background settings read can
+                        // already own a new lease by the time the test wakes.
+                        assert!(self.lease.is_none(), "Case identification left a settings lease open");
+                        case.held = false;
+                        case.age = None;
+                        case.stops += 1;
+                    }
+                    _ => panic!("Unexpected case request"),
+                }
+                let mut bytes = vec![0; 24];
+                bytes[0] = 1;
+                let active = case.held && case.matched;
+                let age = case.age.filter(|_| active);
+                bytes[1] = if !case.matched { 0 } else if !active { 128 } else if age.is_some() { 194 } else { 193 };
+                bytes[2] = if age.is_some() { (-53i8) as u8 } else { 127 };
+                bytes[4..8].copy_from_slice(&age.unwrap_or(u32::MAX).to_le_bytes());
+                bytes[8] = u8::from(age.is_some());
+                bytes[16..20].copy_from_slice(&case.session.to_le_bytes());
+                bytes[20..24].copy_from_slice(&i32::MIN.to_le_bytes());
+                bytes
+            }
+            35 => {
+                let Some(stems) = self.stems.as_mut() else { self.failure = 7; return vec![] };
+                assert_eq!(self.request.len(), 14);
+                let word = |i| u32::from_le_bytes(self.request[i..i+4].try_into().unwrap());
+                let (session, owner, ack) = (word(2), word(6), word(10));
+                let mut reply = vec![0; 18];
+                reply[0] = 1;
+                let eligible = self.ownership_flags == 0x63 && self.input != 2 && !stems.local_call;
+                reply[1] = if eligible { 3 } else { 1 };
+                reply[4] = self.ownership_session;
+                if self.request[1] == 0 {
+                    assert_eq!((session, owner, ack), (0, 0, 0));
+                    return reply;
+                }
+                assert_ne!(owner, 0);
+                if session != u32::from(self.ownership_session) || (stems.owner != 0 && stems.owner != owner) {
+                    self.failure = 3;
+                    return vec![];
+                }
+                if self.request[1] == 2 {
+                    stems.owner = 0;
+                    stems.press = None;
+                    return reply;
+                }
+                if !eligible {
+                    self.failure = 2;
+                    return vec![];
+                }
+                if self.request[1] == 3 {
+                    assert_eq!(owner, stems.owner);
+                    assert_eq!(stems.press.map(|(seq, _)| seq), Some(ack));
+                    stems.previous.push(ack);
+                    stems.press = None;
+                    return reply;
+                }
+                assert_eq!(self.request[1], 1);
+                // Firmware never grants a replacement lease on an old acknowledgement.
+                if stems.owner == 0 && ack != 0 {
+                    self.failure = 2;
+                    return vec![];
+                }
+                stems.owner = owner;
+                reply[1] = 15;
+                reply[8..12].copy_from_slice(&owner.to_le_bytes());
+                if let Some((seq, bud)) = stems.press {
+                    if seq == ack && !stems.ignore_ack {
+                        stems.acknowledged = ack;
+                        stems.press = None;
+                        stems.age_ms = 0;
+                    } else {
+                        reply[2] = 7;
+                        reply[3] = bud;
+                        reply[12..16].copy_from_slice(&seq.to_le_bytes());
+                        reply[16..18].copy_from_slice(&stems.age_ms.to_le_bytes());
+                    }
+                }
+                reply
+            }
+            1 if self.request.get(1) == Some(&0x2f) => {
+                assert!(matches!(self.request.as_slice(), [1, 0x2f, 1 | 2, 0, 0, 0]));
+                assert!(self.stems.as_ref().unwrap().gain_swipe.is_some());
+                Vec::new()
+            }
+            1 if self.stems.is_some() => {
+                assert!(matches!(self.request.as_slice(), [1, 0x28, 1 | 2, 0, 0, 0]));
+                self.stems.as_mut().unwrap().ca_writes.push(self.request[2]);
+                Vec::new()
+            }
+            2 if self.stems.as_ref().is_some_and(|s| !s.no_ca_report) => {
+                let extended = self.request == [2, 1];
+                assert!(extended || self.request == [2]);
+                if extended && self.stems.as_ref().unwrap().legacy_snapshot {
+                    self.failure = 1;
+                    return Vec::new();
+                }
+                // CA applies silently. Its device report revision stays unchanged.
+                let mut snapshot = vec![1, 1, 0x28, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0];
+                if let Some((revision, value)) = self.stems.as_ref().unwrap().gain_swipe.filter(|_| extended) {
+                    snapshot[1] += 1;
+                    snapshot.extend([0x2f, 0, 0, 0, 0]);
+                    snapshot.extend(revision.to_le_bytes());
+                    snapshot.extend(value.to_le_bytes());
+                }
+                snapshot
+            }
             20 => {
                 let mut reply = vec![0; 32];
                 reply[..5].copy_from_slice(&[1, 32, self.ownership_flags, 0, 1]);
@@ -425,13 +736,15 @@ impl Hardware {
             }
             2 => vec![1, 0],
             6 | 7 => {
+                let missing = self.case.as_ref().is_some_and(|c| c.missing_bud_identity);
                 if feature == 6 {
+                    assert!(!missing, "case-only search must wait for bud identity");
                     self.finder = true;
                     self.finder_session += 1;
                 }
                 let mut bytes = vec![0; 24];
                 bytes[0] = 1;
-                bytes[1] = 0x80 | u8::from(self.finder);
+                bytes[1] = if missing { 0 } else { 0x80 | u8::from(self.finder) };
                 bytes[16..20].copy_from_slice(&self.finder_session.to_le_bytes());
                 bytes[2] = 127;
                 bytes[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -517,6 +830,7 @@ mod dongle_hid {
                 state: ntpods_ipc::DongleState {
                     present: true,
                     connected: h.connected,
+                    microphone_active: h.microphone_active,
                     controls_ready: h.connected,
                     selected: true,
                     streaming: h.stream,
@@ -559,6 +873,21 @@ mod dongle_hid {
                 h.lose_game_reply = false;
                 return Err(std::io::Error::other("Simulated lost Game Mode receipt"));
             }
+            if h.op == 2 && h.request.starts_with(&[4, 0, 4, 0, 9, 0, 0x33]) && h.reply[21] == 3
+                && h.stems.as_ref().is_some_and(|s| s.lose_gate_reply) {
+                h.stems.as_mut().unwrap().lose_gate_reply = false;
+                return Err(std::io::Error::other("Simulated lost hearing gate receipt"));
+            }
+            if h.op == 2 && h.request.starts_with(&[4, 0, 4, 0, 9, 0, 0x2c]) && h.reply[21] == 3
+                && h.stems.as_ref().is_some_and(|s| s.lose_hearing_reply) {
+                h.stems.as_mut().unwrap().lose_hearing_reply = false;
+                return Err(std::io::Error::other("Simulated lost Hearing Aid receipt"));
+            }
+            if h.op == 7 && h.request.starts_with(&[35, 3]) && h.reply[21] == 3
+                && h.stems.as_ref().is_some_and(|s| s.lose_previous_reply) {
+                h.stems.as_mut().unwrap().lose_previous_reply = false;
+                return Err(std::io::Error::other("Simulated lost Previous receipt"));
+            }
             if h.audio_error && h.op == 7 && h.request == [9] && h.reply[21] == 3 {
                 return Err(std::io::Error::other("Simulated USB error"));
             }
@@ -600,6 +929,12 @@ mod dongle_hid {
                     let request = (h.op, h.request.clone());
                     h.commits.push(request);
                     let response = h.response();
+                    if h.after_request.as_ref().is_some_and(|(op, prefix, _)| {
+                        *op == h.op && h.request.starts_with(prefix)
+                    }) {
+                        let (_, _, action) = h.after_request.take().unwrap();
+                        action(&mut h);
+                    }
                     h.response = response.clone();
                     h.reply[16..18].copy_from_slice(&(response.len() as u16).to_le_bytes());
                     h.reply[18..20].fill(0);
@@ -632,9 +967,16 @@ mod dongle_hid {
                 }
                 _ => panic!("Unexpected RPC operation {op}"),
             }
-            let block = if op == 6 && h.block_feature.is_none_or(|id| h.op == 7 && h.request[0] == id) {
+            let block = if op == 1 && matches!(h.request.first(), Some(0x12 | 0x52)) {
+                h.att_write_block.take()
+            } else if op == 1 && h.request.first() == Some(&6) {
+                // Background reads must not consume the block before this gesture.
+                h.stems.as_mut().filter(|s| s.acknowledged != 0).and_then(|s| s.discovery_block.take())
+            } else if op == 2 && h.request.starts_with(&[4, 0, 4, 0, 9, 0, 0x33]) {
+                h.stems.as_mut().and_then(|s| s.gate_stage_block.take())
+            } else if op == 6 && h.block_feature.is_none_or(|id| h.op == 7 && h.request[0] == id) {
                 h.commit_block.take()
-            } else if op == 7 {
+            } else if op == 7 && h.block_feature.is_none_or(|id| id == h.request[0]) {
                 h.stage_block.take()
             } else {
                 None
@@ -1225,6 +1567,31 @@ fn control_only_boot_and_audio_reenumeration_retire_old_sessions_without_reconne
 }
 
 #[test]
+fn usb_loud_sound_reduction_checks_metadata_and_confirms_a_single_leased_command() {
+    let fixture = Fixture::start_config(false, |h| {
+        let mut metadata = vec![4, 0, 4, 0, 0x1d, 0, 2, 0, 0, 4, 0];
+        for field in ["", "A3047", "", "", "9A348", "", "", "", "", "", ""] {
+            metadata.extend_from_slice(field.as_bytes());
+            metadata.push(0);
+        }
+        h.metadata = Some(metadata);
+        h.loud_sound = Some(false);
+    });
+    let run = |model, on| settings_session(&fixture)
+        .loud_sound_reduction(Arc::new(|| true), model, "9A348", on);
+    assert!(run("A3063", Some(true)).is_err());
+    assert!(fixture.hardware.lock().unwrap().raw_requests.is_empty());
+    let before = run("A3047", None).unwrap();
+    assert!(before.writable && !before.enabled);
+    assert!(run("A3047", Some(true)).unwrap().enabled);
+    let h = fixture.hardware.lock().unwrap();
+    let opcodes: Vec<_> = h.raw_requests.iter().map(|(_, p)| p[0]).collect();
+    assert_eq!(opcodes, [6, 8, 8, 10, 6, 8, 8, 10, 10, 0x52, 10]);
+    assert!(h.lease.is_none());
+    assert_eq!(h.lease_calls.iter().filter(|(action, _)| *action == 0).count(), 3);
+}
+
+#[test]
 fn custom_transparency_loads_automatically_and_live_writes_preserve_the_complete_record() {
     let fixture = Fixture::start_config(false, |h| {
         let mut metadata = vec![4, 0, 4, 0, 0x1d, 0, 2, 0, 0, 4, 0];
@@ -1265,8 +1632,59 @@ fn custom_transparency_loads_automatically_and_live_writes_preserve_the_complete
 }
 
 #[test]
-fn dongle_audiogram_uses_the_saved_profile_and_rejects_a_stale_live_edit_version() {
-    let fixture = Fixture::start_config(false, |h| {
+fn heart_rate_is_passive_until_started_and_never_renews_a_replacement_session() {
+    use dongle_health::{heart_rate_live, renew_heart_rate, start_heart_rate, stop_heart_rate};
+    use ntpods_ipc::HeartRateTarget;
+    let f = Fixture::start_config(true, |h| {
+        configure_hearing(h);
+        h.heart_rate = Some(0);
+    });
+    let state = || f.ctx.state.lock().unwrap().dongle.clone();
+    until(|| state().health.heart_rate_supported);
+    let d = state();
+    let view = HeartRateTarget { session: d.session, generation: d.generation, pair_token: d.pair_token, request_id: 1 };
+    for wrong in [
+        HeartRateTarget { session: 0, ..view },
+        HeartRateTarget { generation: d.generation + 1, ..view },
+        HeartRateTarget { pair_token: d.pair_token + 1, ..view },
+    ] {
+        assert!(start_heart_rate(&f.ctx, &wrong).is_none());
+    }
+    let actions = || f.hardware.lock().unwrap().commits.iter()
+        .filter(|(op, p)| *op == 7 && p[0] == 37).map(|(_, p)| p[1]).collect::<Vec<_>>();
+    assert_eq!(actions(), [0]);
+    let owner = start_heart_rate(&f.ctx, &view).unwrap();
+    assert!(heart_rate_live(&f.ctx.dongle_health, &view, owner));
+    let other = HeartRateTarget { request_id: 2, ..view };
+    assert!(start_heart_rate(&f.ctx, &other).is_none());
+    assert!(renew_heart_rate(&f.ctx, &other, owner).is_none());
+    assert!(!stop_heart_rate(&f.ctx, &view, 0));
+    assert!(matches!(renew_heart_rate(&f.ctx, &view, owner), Some((Some(72), 5..=2499))));
+    assert!(stop_heart_rate(&f.ctx, &view, owner));
+    assert!(!heart_rate_live(&f.ctx.dongle_health, &view, owner));
+    assert!(renew_heart_rate(&f.ctx, &view, owner).is_none());
+    assert_eq!(actions(), [0, 1, 2, 3]);
+    let owner = start_heart_rate(&f.ctx, &other).unwrap();
+    {
+        let mut h = f.hardware.lock().unwrap();
+        h.ownership_session += 1;
+        h.heart_rate = Some(123);
+    }
+    assert!(renew_heart_rate(&f.ctx, &other, owner).is_none());
+    assert!(renew_heart_rate(&f.ctx, &other, owner).is_none());
+    assert_eq!(f.hardware.lock().unwrap().heart_rate, Some(123));
+    assert_eq!(actions().iter().filter(|&&a| a == 1).count(), 2);
+    until_within(Duration::from_secs(4), || actions().iter().filter(|&&a| a == 0).count() >= 2);
+    // Another view is busy. Keep the capability and never take over its reading.
+    assert!(start_heart_rate(&f.ctx, &other).is_none());
+    let mut next = state();
+    dongle_health::observe_route(&f.ctx, &d, &mut next);
+    assert!(next.health.heart_rate_supported);
+    assert_eq!(f.hardware.lock().unwrap().heart_rate, Some(123));
+}
+
+fn configure_hearing(h: &mut Hardware) {
+        h.primary_revision = 1;
         let mut metadata = vec![4, 0, 4, 0, 0x1d, 0, 2, 0, 0, 4, 0];
         for field in ["", "A3063", "", "", "9A348", "", "", "", "", "", ""] {
             metadata.extend_from_slice(field.as_bytes()); metadata.push(0);
@@ -1285,7 +1703,908 @@ fn dongle_audiogram_uses_the_saved_profile_and_rejects_a_stale_live_edit_version
         pme[..12].copy_from_slice(&[4, 0, 4, 0, 0x53, 0, 0x84, 0, 2, 2, 2, 2]);
         pme[12..].copy_from_slice(accommodations::Preset::ALL[0].curves());
         h.cached.insert(4, pme);
+}
+
+impl Fixture {
+    fn hearing_settings(&self) -> ntpods_ipc::DongleHealthState {
+        self.ctx.state.lock().unwrap().dongle.health.clone()
+    }
+
+    fn hearing_command(&self, command: ntpods_ipc::Command) {
+        let d = self.ctx.state.lock().unwrap().dongle.clone();
+        assert!(dongle_health::apply(&self.ctx, &ntpods_ipc::Command::DongleHealth {
+            session: d.session, generation: d.generation, command: Box::new(command),
+        }));
+        until(|| {
+            let health = self.hearing_settings();
+            !dongle_health::busy(&self.ctx) && !health.hearing_aid_pending
+                && !health.transparency_pending
+                && health.headphone_accommodations.is_none_or(|view| !view.pending)
+        });
+    }
+
+    fn change_fitting(&self, change: impl FnOnce(&mut ntpods_ipc::HearingAidSettings)) {
+        let health = self.hearing_settings();
+        let expected = health.hearing_aid_settings.unwrap();
+        let mut settings = expected;
+        if let Some(sent) = health.hearing_boost_requested {
+            settings.left_conversation_boost = sent;
+            settings.right_conversation_boost = sent;
+        }
+        change(&mut settings);
+        self.hearing_command(ntpods_ipc::Command::EditDongleFitting {
+            request_id: 1, expected, settings, expected_boost_request: health.hearing_boost_requested,
+        });
+    }
+
+    fn with_stems() -> Self {
+        Self::with_assignments("hearing_aid_left", |_| {})
+    }
+
+    fn with_assignments(name: &str, configure: impl FnOnce(&mut Hardware)) -> Self {
+        let fixture = Self::start_config(false, |h| {
+            configure_hearing(h);
+            h.capabilities |= 512;
+            h.stems = Some(StemHardware::default());
+            configure(h);
+        });
+        dongle_health::start(fixture.ctx.clone());
+        let assignments = dongle_health::StemAssignments::parse(name).unwrap();
+        until(|| assignments.can_enable(&fixture.ctx.state.lock().unwrap().dongle));
+        fixture
+    }
+
+    fn stem_preference(&self, value: &str, rev: u64) {
+        self.ctx.companion_preferences.lock().unwrap().stems = Some((0x010203040506,
+            ntpods_ipc::CompanionPreference { key: "stem_shortcuts".into(), rev: format!("{rev:016x}"),
+                origin: "pc".into(), value: serde_json::json!(value) }));
+    }
+
+    fn stem_owner(&self) -> u32 {
+        self.hardware.lock().unwrap().stems.as_ref().unwrap().owner
+    }
+
+    fn press(&self, seq: u32, bud: u8) {
+        self.hardware.lock().unwrap().stems.as_mut().unwrap().press = Some((seq, bud));
+    }
+
+    fn hearing_controls(&self) -> Vec<[u8; 5]> {
+        self.hardware.lock().unwrap().raw_requests.iter()
+            .filter(|(op, packet)| *op == 2 && packet[4] == 9)
+            .map(|(_, packet)| packet[6..].try_into().unwrap())
+            .collect()
+    }
+
+    fn block_hearing_discovery(&self, age_ms: u16) -> Arc<CommitBlock> {
+        let block = Arc::new(CommitBlock::default());
+        {
+            let mut h = self.hardware.lock().unwrap();
+            let stems = h.stems.as_mut().unwrap();
+            stems.age_ms = age_ms;
+            stems.discovery_block = Some(block.clone());
+        }
+        self.press(1, 1);
+        until(|| block.entered.load(Ordering::Acquire));
+        block
+    }
+
+    fn wait_ack(&self) {
+        // Hearing Aid consumes the gesture before checking the fitting.
+        until_within(Duration::from_secs(4), || {
+            if self.hardware.lock().unwrap().stems.as_ref().unwrap().press.is_some()
+                || dongle_health::busy(&self.ctx)
+            {
+                return false;
+            }
+            let state = self.ctx.state.lock().unwrap();
+            !state.dongle.health.hearing_aid_pending && !state.dongle.health.device_settings_pending
+        });
+    }
+}
+
+#[test]
+fn stem_shortcuts_claim_hearing_before_slow_discovery_and_preserve_the_next_press() {
+    let f = Fixture::with_stems();
+    f.stem_preference("hearing_aid_left", 1);
+    until(|| f.stem_owner() != 0);
+    let owner = f.stem_owner();
+    let block = f.block_hearing_discovery(1200);
+    // The press had 300 ms left. A queued right triple must survive all
+    // subsequent owner checks while the original fitting is being read.
+    std::thread::sleep(Duration::from_millis(410));
+    f.press(2, 2);
+    block.release.store(true, Ordering::Release);
+    f.wait_ack();
+    let health = f.ctx.state.lock().unwrap().dongle.health.clone();
+    assert_eq!(health.hearing_aid_enabled, Some(true), "{:?}", health.hearing_aid_error);
+    assert!(health.hearing_aid_error.is_none());
+    let h = f.hardware.lock().unwrap();
+    let stems = h.stems.as_ref().unwrap();
+    assert_eq!(stems.owner, owner);
+    assert_eq!(stems.acknowledged, 2);
+    assert_eq!(stems.ca_writes, [1]);
+    let mut renew = None;
+    let mut writes = Vec::new();
+    for (op, packet) in &h.commits {
+        if *op == 7 && packet.starts_with(&[35, 1]) {
+            renew = Some((u32::from_le_bytes(packet[6..10].try_into().unwrap()),
+                          u32::from_le_bytes(packet[10..14].try_into().unwrap())));
+        } else if *op == 2 {
+            assert_eq!(renew.take(), Some((owner, 1)), "Each hearing write needs a fresh owner check");
+            writes.push((packet[4], packet[6]));
+        }
+    }
+    assert_eq!(writes, [(9, 0x33), (9, 0x2c), (9, 0x0d)]);
+}
+
+#[test]
+fn stem_shortcuts_lost_owner_during_discovery_cannot_reacquire_with_the_old_press() {
+    let f = Fixture::with_stems();
+    f.stem_preference("hearing_aid_left", 1);
+    until(|| f.stem_owner() != 0);
+    let owner = f.stem_owner();
+    let block = f.block_hearing_discovery(0);
+    // The firmware lost its lease, but Windows saw no intervening routing edge.
+    f.hardware.lock().unwrap().stems.as_mut().unwrap().owner = 0;
+    block.release.store(true, Ordering::Release);
+    f.wait_ack();
+    let health = f.ctx.state.lock().unwrap().dongle.health.clone();
+    assert_eq!(health.hearing_aid_enabled, Some(false));
+    assert_eq!(health.media_assist_enabled, Some(false));
+    assert!(!f.hardware.lock().unwrap().raw_requests.iter().any(|(op, _)| *op == 2));
+    until_within(Duration::from_secs(5), || {
+        let next = f.stem_owner();
+        next != 0 && next != owner
     });
+    f.press(2, 1);
+    f.wait_ack();
+    assert_eq!(f.ctx.state.lock().unwrap().dongle.health.hearing_aid_enabled, Some(true));
+}
+
+#[test]
+fn stem_shortcuts_remapping_a_staged_hearing_gate_preserves_the_unwritten_baseline() {
+    let block = Arc::new(CommitBlock::default());
+    let f = Fixture::with_assignments("hearing_aid_left", |h| {
+        h.stems.as_mut().unwrap().gate_stage_block = Some(block.clone());
+    });
+    f.stem_preference("hearing_aid_left", 1);
+    until(|| f.stem_owner() != 0);
+    f.press(1, 1);
+    until(|| block.entered.load(Ordering::Acquire));
+    f.stem_preference("native", 2);
+    block.release.store(true, Ordering::Release);
+    f.wait_ack();
+    until(|| f.stem_owner() == 0);
+    let health = f.ctx.state.lock().unwrap().dongle.health.clone();
+    assert_eq!(health.hearing_aid_enabled, Some(false));
+    assert_eq!(health.media_assist_enabled, Some(false));
+    assert!(!f.hardware.lock().unwrap().raw_requests.iter().any(|(op, _)| *op == 2));
+    f.stem_preference("hearing_aid_left", 3);
+    until(|| f.stem_owner() != 0);
+    f.press(2, 1);
+    f.wait_ack();
+    assert_eq!(f.ctx.state.lock().unwrap().dongle.health.hearing_aid_enabled, Some(true));
+}
+
+#[test]
+fn stem_shortcuts_lost_gate_commit_receipt_fences_only_the_gate_and_never_replays() {
+    let f = Fixture::with_assignments("hearing_aid_left", |h| {
+        h.stems.as_mut().unwrap().lose_gate_reply = true;
+    });
+    f.stem_preference("hearing_aid_left", 1);
+    until(|| f.stem_owner() != 0);
+    f.press(1, 1);
+    f.wait_ack();
+    f.press(2, 2); // CA refreshes the same stale gate revision and remains usable.
+    f.wait_ack();
+    f.press(3, 1); // No second enable without a newly reported gate.
+    f.wait_ack();
+    let health = f.ctx.state.lock().unwrap().dongle.health.clone();
+    assert_eq!(health.hearing_aid_enabled, Some(false));
+    assert_eq!(health.hearing_aid_requested, None);
+    assert_eq!(health.media_assist_enabled, None);
+    let h = f.hardware.lock().unwrap();
+    assert_eq!(h.stems.as_ref().unwrap().ca_writes, [1]);
+    let controls: Vec<_> = h.raw_requests.iter()
+        .filter(|(op, packet)| *op == 2 && packet[4] == 9)
+        .map(|(_, packet)| packet[6]).collect();
+    assert_eq!(controls, [0x33]);
+}
+
+#[test]
+fn legacy_setting_selector_rejection_still_loads_regular_controls() {
+    let f = Fixture::with_assignments("hearing_aid_left", |h| {
+        h.stems.as_mut().unwrap().legacy_snapshot = true;
+    });
+    until(|| f.ctx.state.lock().unwrap().dongle.health.device_controls.get(&0x28) == Some(&2));
+    let h = f.hardware.lock().unwrap();
+    assert!(h.commits.iter().any(|(op, p)| *op == 7 && *p == [2, 1]));
+    assert!(h.commits.iter().any(|(op, p)| *op == 7 && *p == [2]));
+}
+
+#[test]
+fn gain_swipe_uses_the_current_hearing_switch_without_writing_the_fitting_or_media_volume() {
+    use ntpods_ipc::Command;
+    let f = Fixture::with_assignments("hearing_aid_left", |h| {
+        let stems = h.stems.as_mut().unwrap();
+        stems.gain_swipe = Some((1, 2));
+        stems.invalidate_modes_on_send = true;
+    });
+    let health = || f.ctx.state.lock().unwrap().dongle.health.clone();
+    let d = f.ctx.state.lock().unwrap().dongle.clone();
+    let change = |value| {
+        let command = Command::DongleHealth {
+            session: d.session, generation: d.generation,
+            command: Box::new(Command::SetDeviceControl {
+                id: 0x2f, value, device_id: Some(format!("dongle:{}:{}", d.session, d.generation)),
+            }),
+        };
+        assert!(dongle_health::apply(&f.ctx, &command));
+        until(|| !dongle_health::busy(&f.ctx) && !health().device_settings_pending);
+    };
+    let writes = || f.hardware.lock().unwrap().commits.iter()
+        .filter(|(op, p)| *op == 7 && p.first() == Some(&1))
+        .map(|(_, p)| p.clone()).collect::<Vec<_>>();
+    until(|| health().device_controls.get(&0x2f) == Some(&2));
+    change(1);
+    assert!(writes().is_empty());
+    assert!(!health().device_controls_requested.contains_key(&0x2f));
+    f.stem_preference("hearing_aid_left", 1);
+    until(|| f.stem_owner() != 0);
+    f.press(1, 1);
+    f.wait_ack();
+    assert_eq!(health().hearing_aid_requested, Some(true));
+    let previous = f.hearing_controls();
+    for value in [1, 2, 1] {
+        change(value);
+        let state = health();
+        assert_eq!(state.device_controls_requested.get(&0x2f), Some(&value), "{:?}", state.device_settings_error);
+        assert_eq!(state.device_controls.get(&0x2f), Some(&2));
+        assert!(!state.device_controls_pending.contains_key(&0x2f));
+        assert!(state.hearing_aid_editable);
+    }
+    f.hardware.lock().unwrap().stems.as_mut().unwrap().gain_swipe = Some((2, 2));
+    until_within(Duration::from_secs(4), || !health().device_controls_requested.contains_key(&0x2f));
+    assert_eq!(health().device_controls.get(&0x2f), Some(&2));
+    assert_eq!(writes(), [vec![1, 0x2f, 1, 0, 0, 0], vec![1, 0x2f, 2, 0, 0, 0], vec![1, 0x2f, 1, 0, 0, 0]]);
+    assert_eq!(f.hearing_controls(), previous);
+    let h = f.hardware.lock().unwrap();
+    assert!(h.raw_requests.iter().all(|(op, p)| *op != 1 || !matches!(p[0], 0x12 | 0x52)));
+}
+
+#[test]
+fn stem_shortcuts_use_the_confirmed_hearing_transaction_and_silent_ca_request_once() {
+    let f = Fixture::with_stems();
+    assert_eq!(f.stem_owner(), 0, "A probe must not replace Previous Track");
+    let original = f.hardware.lock().unwrap().clinical.clone();
+    f.stem_preference("hearing_aid_left", 1);
+    until(|| f.stem_owner() != 0);
+    let owner = f.stem_owner();
+    let health = || f.ctx.state.lock().unwrap().dongle.health.clone();
+    f.press(1, 1);
+    f.wait_ack();
+    let h = health();
+    assert_eq!(h.hearing_aid_enabled, Some(true), "{:?}", h.hearing_aid_error);
+    assert_eq!(h.hearing_aid_requested, None);
+    assert!(!h.hearing_aid_pending);
+    assert!(h.hearing_aid_error.is_none());
+    assert_eq!(owner, f.stem_owner());
+    f.hardware.lock().unwrap().stems.as_mut().unwrap().ignore_ack = true;
+    f.press(2, 2);
+    until(|| health().device_controls_requested.get(&0x28) == Some(&1));
+    until(|| f.hardware.lock().unwrap().commits.iter().any(|(op, p)|
+        *op == 7 && p[0] == 35 && p[10] == 2));
+    f.hardware.lock().unwrap().stems.as_mut().unwrap().ignore_ack = false;
+    f.wait_ack();
+    assert_eq!(health().device_controls.get(&0x28), Some(&2));
+    f.press(3, 2);
+    f.wait_ack();
+    assert_eq!(health().device_controls_requested.get(&0x28), Some(&2));
+    f.stem_preference("hearing_aid_right", 2);
+    until(|| f.stem_owner() != 0 && f.stem_owner() != owner);
+    f.press(1, 2);
+    f.wait_ack();
+    assert_eq!(health().hearing_aid_enabled, Some(false));
+    f.stem_preference("native", 3);
+    until(|| f.stem_owner() == 0);
+    let h = f.hardware.lock().unwrap();
+    assert_eq!(h.stems.as_ref().unwrap().ca_writes, [1, 2]);
+    assert_eq!(h.clinical, original);
+    assert!(h.raw_requests.iter().all(|(op, p)| *op != 1 || !matches!(p[0], 0x12 | 0x52)));
+    assert_eq!(h.raw_requests.iter().filter(|(op, p)| *op == 2 && p[4] == 9 && p[6] == 0x2c).count(), 2);
+    assert!(h.lease.is_none());
+}
+
+#[test]
+fn stem_shortcuts_keep_ca_and_ownership_checks_after_a_silent_hearing_off() {
+    let f = Fixture::with_assignments("hearing_aid_left", |h| {
+        h.cached.get_mut(&2).unwrap()[8] = 1;
+        h.cached.get_mut(&3).unwrap()[7] = 1;
+        h.stems.as_mut().unwrap().silent_hearing = true;
+    });
+    let health = || f.ctx.state.lock().unwrap().dongle.health.clone();
+    f.stem_preference("hearing_aid_left", 1);
+    until(|| f.stem_owner() != 0);
+    let owner = f.stem_owner();
+    f.press(1, 2);
+    f.wait_ack();
+    assert_eq!(health().device_controls_requested.get(&0x28), Some(&1));
+    f.press(2, 1);
+    f.wait_ack();
+    assert_eq!(f.stem_owner(), owner);
+    assert_eq!(health().hearing_aid_enrolled, Some(true));
+    assert_eq!(health().hearing_aid_enabled, None);
+    assert_eq!(health().hearing_aid_requested, Some(false));
+    assert!(!health().hearing_aid_pending);
+    assert!(health().hearing_aid_error.is_none());
+    // Repeating the same event cannot reverse a successfully sent Off.
+    f.press(2, 1);
+    f.wait_ack();
+    f.hardware.lock().unwrap().ownership_flags = 0x61;
+    until(|| health().audio_owned == Some(false) && f.stem_owner() == 0);
+    f.hardware.lock().unwrap().ownership_flags = 0x63;
+    until_within(Duration::from_secs(4), || health().audio_owned == Some(true) && f.stem_owner() != 0);
+    f.press(4, 2);
+    f.wait_ack();
+    assert_eq!(health().hearing_aid_enabled, None);
+    assert!(health().hearing_aid_error.is_none());
+    {
+        let mut h = f.hardware.lock().unwrap();
+        let stems = h.stems.as_ref().unwrap();
+        assert!(stems.previous.is_empty());
+        assert_eq!(stems.ca_writes, [1, 2]);
+        assert_eq!(h.raw_requests.iter().filter(|(op, p)| *op == 2 && p[4] == 9 && p[6] == 0x2c).count(), 1);
+        assert!(!h.raw_requests.iter().any(|(op, p)| *op == 2 && p[4] == 0x0f));
+        h.cached.get_mut(&2).unwrap()[8] = 2;
+        h.stems.as_mut().unwrap().silent_hearing = false;
+        h.revision += 1;
+    }
+    until_within(Duration::from_secs(4), || health().hearing_aid_enabled == Some(false));
+    assert_eq!(health().hearing_aid_requested, None);
+    f.press(5, 1);
+    f.wait_ack();
+    assert_eq!(health().hearing_aid_enabled, Some(true));
+}
+
+#[test]
+fn stem_shortcuts_wait_for_each_invalidated_mode_slot_without_blocking_ca() {
+    let f = Fixture::with_assignments("hearing_aid_left", |h| {
+        h.cached.get_mut(&2).unwrap()[8] = 1;
+        h.cached.get_mut(&3).unwrap()[7] = 1;
+        h.stems.as_mut().unwrap().invalidate_modes_on_send = true;
+    });
+    let health = || f.ctx.state.lock().unwrap().dongle.health.clone();
+    f.stem_preference("hearing_aid_left", 1);
+    until(|| f.stem_owner() != 0);
+    let owner = f.stem_owner();
+    f.press(1, 1);
+    f.wait_ack();
+    assert_eq!(f.stem_owner(), owner);
+    assert_eq!(health().hearing_aid_enabled, None);
+    assert_eq!(health().media_assist_enabled, None);
+    assert_eq!(health().hearing_aid_requested, Some(false));
+    f.press(2, 2);
+    f.wait_ack();
+    {
+        let mut h = f.hardware.lock().unwrap();
+        assert!(h.cached.get(&2).is_none() && h.cached.get(&3).is_none());
+        assert_eq!(h.stems.as_ref().unwrap().ca_writes, [1]);
+        h.cached.insert(2, vec![4, 0, 4, 0, 9, 0, 0x2c, 1, 2, 0, 0]);
+        h.revision += 1;
+    }
+    until_within(Duration::from_secs(4), || health().hearing_aid_enabled == Some(false));
+    assert_eq!(health().media_assist_enabled, None);
+    // The matching 2C alone cannot confirm the outstanding shared gate.
+    assert_eq!(health().hearing_aid_requested, Some(false));
+    f.press(3, 2);
+    f.wait_ack();
+    {
+        let mut h = f.hardware.lock().unwrap();
+        assert_eq!(h.stems.as_ref().unwrap().ca_writes, [1, 2]);
+        assert_eq!(h.raw_requests.iter().filter(|(op, p)| *op == 2 && p[4] == 9).count(), 2);
+        assert!(h.basic_writes.is_empty());
+        h.cached.insert(3, vec![4, 0, 4, 0, 9, 0, 0x33, 2, 0, 0, 0]);
+        h.stems.as_mut().unwrap().invalidate_modes_on_send = false;
+        h.revision += 1;
+    }
+    until_within(Duration::from_secs(4), || health().media_assist_enabled == Some(false));
+    assert_eq!(health().hearing_aid_requested, None);
+    assert_eq!(f.stem_owner(), owner);
+    f.press(4, 1);
+    f.wait_ack();
+    assert_eq!(health().hearing_aid_enabled, Some(true));
+}
+
+#[test]
+fn stem_shortcuts_repeat_silent_hearing_requests_until_device_reports_supersede_them() {
+    let f = Fixture::with_assignments("hearing_aid_left", |h| {
+        h.stems.as_mut().unwrap().invalidate_modes_on_send = true;
+    });
+    let health = || f.ctx.state.lock().unwrap().dongle.health.clone();
+    f.stem_preference("hearing_aid_left", 1);
+    until(|| f.stem_owner() != 0);
+    let owner = f.stem_owner();
+    let mut expected = Vec::new();
+    for sequence in 1..=7 {
+        let on = sequence % 2 == 1;
+        f.press(sequence, 1);
+        f.wait_ack();
+        let value = if on { 1 } else { 2 };
+        expected.extend([[0x33, value, 0, 0, 0], [0x2c, 1, value, 0, 0]]);
+        if on {
+            expected.push([0x0d, 3, 0, 0, 0]);
+        }
+        let state = health();
+        assert_eq!(state.hearing_aid_requested, Some(on), "{:?}", state.hearing_aid_error);
+        assert_eq!(state.hearing_aid_enabled, None);
+        assert!(state.hearing_aid_editable);
+        assert_eq!(state.media_assist_enabled, None);
+        assert!(!state.hearing_aid_pending && state.hearing_aid_error.is_none());
+        assert_eq!(f.stem_owner(), owner);
+        assert_eq!(f.hearing_controls(), expected);
+        let h = f.hardware.lock().unwrap();
+        assert!(!h.cached.contains_key(&2) && !h.cached.contains_key(&3));
+        assert_eq!(h.stems.as_ref().unwrap().acknowledged, sequence);
+    }
+
+    // Both reports contradict the last On. The next physical press must
+    // enable again, never replay a request as a side effect of readback.
+    {
+        let mut h = f.hardware.lock().unwrap();
+        h.cached.insert(2, vec![4, 0, 4, 0, 9, 0, 0x2c, 1, 2, 0, 0]);
+        h.cached.insert(3, vec![4, 0, 4, 0, 9, 0, 0x33, 2, 0, 0, 0]);
+        h.stems.as_mut().unwrap().invalidate_modes_on_send = false;
+        h.revision += 1;
+    }
+    until_within(Duration::from_secs(4), || health().hearing_aid_enabled == Some(false));
+    assert_eq!(health().hearing_aid_requested, None);
+    assert_eq!(health().media_assist_enabled, Some(false));
+    assert_eq!(f.hearing_controls(), expected);
+    f.press(8, 1);
+    f.wait_ack();
+    expected.extend([[0x33, 1, 0, 0, 0], [0x2c, 1, 1, 0, 0], [0x0d, 3, 0, 0, 0]]);
+    assert_eq!(f.hearing_controls(), expected);
+    assert_eq!(health().hearing_aid_enabled, Some(true));
+    assert_eq!(health().hearing_aid_requested, None);
+}
+
+#[test]
+fn stem_shortcuts_new_control_session_needs_fresh_hearing_reports_for_the_same_pair() {
+    let f = Fixture::with_assignments("hearing_aid_left", |h| {
+        h.stems.as_mut().unwrap().invalidate_modes_on_send = true;
+    });
+    let health = || f.ctx.state.lock().unwrap().dongle.health.clone();
+    f.stem_preference("hearing_aid_left", 1);
+    until(|| f.stem_owner() != 0);
+    f.press(1, 1);
+    f.wait_ack();
+    assert_eq!(health().hearing_aid_requested, Some(true));
+    let writes = f.hearing_controls();
+    let generation = {
+        let mut h = f.hardware.lock().unwrap();
+        h.generation += 1;
+        h.ownership_session += 1;
+        h.stems = Some(StemHardware::default());
+        let generation = h.generation;
+        h.reply[8..12].copy_from_slice(&generation.to_le_bytes());
+        generation
+    };
+    // The right shortcut can arm the lease even while the left one is unavailable.
+    until_within(Duration::from_secs(5), || {
+        f.stem_owner() != 0 && f.ctx.state.lock().unwrap().dongle.generation == generation
+    });
+    assert_eq!(health().hearing_aid_requested, None);
+    assert_eq!(health().hearing_aid_enabled, None);
+    f.press(1, 1);
+    f.wait_ack();
+    assert_eq!(f.hearing_controls(), writes);
+    {
+        let mut h = f.hardware.lock().unwrap();
+        h.cached.insert(2, vec![4, 0, 4, 0, 9, 0, 0x2c, 1, 1, 0, 0]);
+        h.cached.insert(3, vec![4, 0, 4, 0, 9, 0, 0x33, 1, 0, 0, 0]);
+        h.revision += 1;
+    }
+    until_within(Duration::from_secs(4), || health().hearing_aid_enabled == Some(true));
+    f.press(2, 1);
+    f.wait_ack();
+    assert_eq!(health().hearing_aid_enabled, Some(false));
+    assert_eq!(health().hearing_aid_requested, None);
+    assert_eq!(&f.hearing_controls()[writes.len()..], &[[0x33, 2, 0, 0, 0], [0x2c, 1, 2, 0, 0]]);
+}
+
+#[test]
+fn stem_shortcuts_lost_hearing_receipt_never_invents_a_reverse_basis() {
+    let f = Fixture::with_assignments("hearing_aid_left", |h| {
+        let stems = h.stems.as_mut().unwrap();
+        stems.invalidate_modes_on_send = true;
+        stems.lose_hearing_reply = true;
+    });
+    f.stem_preference("hearing_aid_left", 1);
+    until(|| f.stem_owner() != 0);
+    for sequence in 1..=2 {
+        f.press(sequence, 1);
+        f.wait_ack();
+        let health = f.ctx.state.lock().unwrap().dongle.health.clone();
+        assert_eq!(health.hearing_aid_requested, None);
+        assert_eq!(health.hearing_aid_enabled, None);
+        assert!(!health.hearing_aid_editable);
+    }
+    assert_eq!(f.hearing_controls(), [[0x33, 1, 0, 0, 0], [0x2c, 1, 1, 0, 0]]);
+}
+
+#[test]
+fn stem_shortcuts_failed_transparency_after_both_mode_receipts_keeps_off_available() {
+    let f = Fixture::with_assignments("hearing_aid_left", |h| {
+        let stems = h.stems.as_mut().unwrap();
+        stems.invalidate_modes_on_send = true;
+        stems.fail_transparency = true;
+    });
+    f.stem_preference("hearing_aid_left", 1);
+    until(|| f.stem_owner() != 0);
+    f.press(1, 1);
+    f.wait_ack();
+    let health = f.ctx.state.lock().unwrap().dongle.health.clone();
+    assert_eq!(health.hearing_aid_requested, Some(true));
+    assert_eq!(health.hearing_aid_enabled, None);
+    assert!(!health.hearing_aid_editable);
+    assert!(health.hearing_aid_error.is_some());
+    // The hearing switch was sent. Never repeat the failed Transparency
+    // request, or turn the next physical press into a second enable.
+    f.press(2, 1);
+    f.wait_ack();
+    assert_eq!(f.hearing_controls(), [
+        [0x33, 1, 0, 0, 0], [0x2c, 1, 1, 0, 0], [0x0d, 3, 0, 0, 0],
+        [0x33, 2, 0, 0, 0], [0x2c, 1, 2, 0, 0],
+    ]);
+    let health = f.ctx.state.lock().unwrap().dongle.health.clone();
+    assert_eq!(health.hearing_aid_requested, Some(false));
+    assert!(!health.hearing_aid_editable);
+    assert!(health.hearing_aid_error.is_none());
+}
+
+#[test]
+fn stem_shortcuts_do_not_resubscribe_after_handoff_during_a_hearing_write() {
+    let f = Fixture::with_assignments("hearing_aid_left", |h| {
+        h.cached.get_mut(&2).unwrap()[8] = 1;
+        h.cached.get_mut(&3).unwrap()[7] = 1;
+        let stems = h.stems.as_mut().unwrap();
+        stems.handoff_after_hearing = true;
+        stems.silent_hearing = true;
+    });
+    f.stem_preference("hearing_aid_left", 1);
+    until(|| f.stem_owner() != 0);
+    f.press(1, 1);
+    until(|| f.ctx.state.lock().unwrap().dongle.health.audio_owned == Some(false));
+    assert_eq!(f.stem_owner(), 0);
+    let h = f.hardware.lock().unwrap();
+    assert_eq!(h.raw_requests.iter().filter(|(op, p)| *op == 2 && p[4] == 9 && p[6] == 0x2c).count(), 1);
+    assert!(!h.raw_requests.iter().any(|(op, p)| *op == 2 && p[4] == 0x0f));
+    assert!(h.stems.as_ref().unwrap().previous.is_empty());
+}
+
+#[test]
+fn stem_shortcuts_with_no_enrollment_can_use_ca_and_previous_without_retrying_a_lost_receipt() {
+    let f = Fixture::with_assignments("previous_conversation", |h| {
+        h.cached.get_mut(&2).unwrap()[7] = 2;
+        h.stems.as_mut().unwrap().lose_previous_reply = true;
+    });
+    f.stem_preference("previous_conversation", 1);
+    until(|| f.stem_owner() != 0);
+    f.press(1, 1);
+    f.wait_ack();
+    until(|| f.hardware.lock().unwrap().commits.iter().any(|(op, p)|
+        *op == 7 && p.starts_with(&[35, 1]) && p[10] == 1));
+    f.press(2, 2);
+    f.wait_ack();
+    let h = f.hardware.lock().unwrap();
+    let stems = h.stems.as_ref().unwrap();
+    assert_eq!(stems.previous, [1]);
+    assert_eq!(stems.ca_writes, [1]);
+    assert_eq!(h.commits.iter().filter(|(op, p)| *op == 7 && p.starts_with(&[35, 3])).count(), 1);
+    assert!(h.raw_requests.iter().all(|(op, _)| *op != 2));
+}
+
+#[test]
+fn stem_shortcuts_with_no_ca_report_use_hearing_and_previous_then_return_to_native() {
+    let f = Fixture::with_assignments("hearing_previous", |h| {
+        h.stems.as_mut().unwrap().no_ca_report = true;
+    });
+    f.stem_preference("hearing_previous", 1);
+    until(|| f.stem_owner() != 0);
+    f.press(1, 1);
+    f.wait_ack();
+    assert_eq!(f.ctx.state.lock().unwrap().dongle.health.hearing_aid_enabled, Some(true));
+    f.press(2, 2);
+    f.wait_ack();
+    f.stem_preference("native", 2);
+    until(|| f.stem_owner() == 0);
+    let h = f.hardware.lock().unwrap();
+    let stems = h.stems.as_ref().unwrap();
+    assert_eq!(stems.previous, [2]);
+    assert!(stems.ca_writes.is_empty());
+}
+
+#[test]
+fn stem_shortcuts_wait_for_call_end_even_when_pc_audio_stays_owned() {
+    let f = Fixture::with_assignments("conversation_conversation", |h| {
+        h.stems.as_mut().unwrap().local_call = true;
+    });
+    f.stem_preference("conversation_conversation", 1);
+    until_within(Duration::from_secs(4), || f.hardware.lock().unwrap().commits.iter()
+        .filter(|(op, p)| *op == 7 && p.starts_with(&[35, 0])).count() >= 2);
+    let before = {
+        let mut h = f.hardware.lock().unwrap();
+        assert!(!h.commits.iter().any(|(op, p)| *op == 7 && p.first() == Some(&35) && p[1] != 0));
+        h.stems.as_mut().unwrap().local_call = false;
+        h.commits.len()
+    };
+    until_within(Duration::from_secs(4), || f.stem_owner() != 0);
+    let h = f.hardware.lock().unwrap();
+    let route: Vec<_> = h.commits[before..].iter()
+        .filter(|(op, p)| *op == 7 && matches!(p[0], 20 | 35))
+        .map(|(_, p)| (p[0], p.get(1).copied())).take(3).collect();
+    assert_eq!(route, [(35, Some(0)), (20, None), (35, Some(1))]);
+}
+
+#[test]
+fn stem_shortcuts_require_fresh_ownership_after_a_handoff_and_return_without_stream_edges() {
+    let f = Fixture::with_stems();
+    f.stem_preference("hearing_aid_left", 1);
+    until(|| f.stem_owner() != 0);
+    {
+        let mut h = f.hardware.lock().unwrap();
+        h.ownership_flags = 0x61;
+        h.stems.as_mut().unwrap().press = Some((1, 2));
+    }
+    until(|| f.ctx.state.lock().unwrap().dongle.health.audio_owned == Some(false));
+    let d = f.ctx.state.lock().unwrap().dongle.clone();
+    let command = ntpods_ipc::Command::DongleHealth {
+        session: d.session, generation: d.generation,
+        command: Box::new(ntpods_ipc::Command::RefreshDeviceSettings),
+    };
+    dongle_health::apply(&f.ctx, &command);
+    until(|| !dongle_health::busy(&f.ctx));
+    // A later probe can identify firmware support without acquiring the triple-press mask.
+    until(|| f.hardware.lock().unwrap().commits.iter().filter(|(op, p)|
+        *op == 7 && p.starts_with(&[35, 0])).count() >= 2);
+    assert_eq!(f.stem_owner(), 0);
+    assert!(f.hardware.lock().unwrap().stems.as_ref().unwrap().ca_writes.is_empty());
+    let queries = || f.hardware.lock().unwrap().features.iter().filter(|id| **id == 20).count();
+    let before = queries();
+    f.hardware.lock().unwrap().ownership_flags = 0x63;
+    until_within(Duration::from_secs(4), || f.stem_owner() != 0);
+    assert_eq!(queries(), before + 1);
+    assert_eq!(f.ctx.state.lock().unwrap().dongle.health.audio_owned, Some(true));
+    f.press(2, 2);
+    f.wait_ack();
+    assert_eq!(f.hardware.lock().unwrap().stems.as_ref().unwrap().ca_writes, [1]);
+}
+
+#[test]
+fn stem_shortcuts_reject_a_staged_write_after_remapping_and_restore_native_on_shutdown() {
+    let f = Fixture::with_stems();
+    f.stem_preference("hearing_aid_left", 1);
+    until(|| f.stem_owner() != 0);
+    let block = Arc::new(CommitBlock::default());
+    {
+        let mut h = f.hardware.lock().unwrap();
+        h.block_feature = Some(1);
+        h.stage_block = Some(block.clone());
+    }
+    f.press(1, 2);
+    until(|| block.entered.load(Ordering::Acquire));
+    f.stem_preference("native", 2);
+    block.release.store(true, Ordering::Release);
+    until(|| f.stem_owner() == 0);
+    assert!(f.hardware.lock().unwrap().stems.as_ref().unwrap().ca_writes.is_empty());
+    f.stem_preference("hearing_aid_left", 3);
+    until(|| f.stem_owner() != 0);
+    f.ctx.shutting_down.store(true, Ordering::Release);
+    until(|| f.ctx.dongle.stopped.load(Ordering::Acquire));
+    assert_eq!(f.stem_owner(), 0);
+}
+
+#[test]
+fn dongle_quiet_boost_reverses_without_enabling_hearing_or_overwriting_stem_gain() {
+    let f = Fixture::start_config(true, |h| {
+        configure_hearing(h);
+        h.fitting_write = Some(|body| {
+            body[44..48].fill(0);
+            body[92..96].fill(0);
+        });
+    });
+    until(|| f.hearing_settings().hearing_aid_editable);
+    f.hardware.lock().unwrap().clinical.as_mut().unwrap()[36..40].copy_from_slice(&0.25f32.to_le_bytes());
+    f.change_fitting(|settings| {
+        settings.left_conversation_boost = true;
+        settings.right_conversation_boost = true;
+    });
+    let health = f.hearing_settings();
+    assert_eq!(health.hearing_boost_requested, Some(true), "{:?}", health.hearing_aid_error);
+    let actual = health.hearing_aid_settings.unwrap();
+    assert_eq!(actual.left_amplification, 0.25);
+    assert!(!actual.left_conversation_boost && !actual.right_conversation_boost);
+    f.change_fitting(|settings| settings.right_tone = 0.25);
+    let health = f.hearing_settings();
+    assert_eq!(health.hearing_boost_requested, Some(true));
+    assert_eq!(health.hearing_aid_settings.unwrap().right_tone, 0.25);
+    f.change_fitting(|settings| {
+        settings.left_conversation_boost = false;
+        settings.right_conversation_boost = false;
+    });
+    let health = f.hearing_settings();
+    assert_eq!(health.hearing_boost_requested, None);
+    assert_eq!(health.hearing_aid_enabled, Some(false));
+    assert!(health.hearing_aid_error.is_none() && health.hearing_aid_editable);
+    let h = f.hardware.lock().unwrap();
+    assert!(!h.raw_requests.iter().any(|(op, _)| *op == 2));
+    let writes: Vec<_> = h.raw_requests.iter().filter(|(_, p)| p[0] == 0x12).collect();
+    assert_eq!(writes.len(), 3);
+    for ((_, p), desired) in writes.into_iter().zip([1f32, 1., 0.]) {
+        assert_eq!(&p[39..43], &0.25f32.to_le_bytes());
+        assert_eq!(&p[47..51], &desired.to_le_bytes());
+        assert_eq!(&p[95..99], &desired.to_le_bytes());
+    }
+}
+
+#[test]
+fn dongle_verified_fitting_stays_editable_after_silent_on_and_off_without_more_mode_writes() {
+    let f = Fixture::with_assignments("hearing_aid_left", |h| {
+        h.stems.as_mut().unwrap().invalidate_modes_on_send = true;
+        h.fitting_write = Some(|_| {});
+    });
+    until(|| f.hearing_settings().hearing_aid_editable);
+    for (on, tone) in [(true, 0.25), (false, 0.5)] {
+        f.hearing_command(ntpods_ipc::Command::SetHearingAidMode { request_id: 1, on });
+        let before = f.hearing_controls();
+        let health = f.hearing_settings();
+        assert_eq!(health.hearing_aid_requested, Some(on), "{:?}", health.hearing_aid_error);
+        assert_eq!(health.hearing_aid_enabled, None);
+        assert!(health.hearing_aid_editable);
+        f.change_fitting(|settings| settings.left_tone = tone);
+        let health = f.hearing_settings();
+        assert_eq!(health.hearing_aid_settings.unwrap().left_tone, tone, "{:?}", health.hearing_aid_error);
+        assert_eq!(health.hearing_aid_requested, Some(on));
+        assert_eq!(health.hearing_aid_enabled, None);
+        assert_eq!(f.hearing_controls(), before);
+    }
+}
+
+#[test]
+fn dongle_unreported_hearing_mode_does_not_authorize_a_fitting_write() {
+    let f = Fixture::start_config(true, |h| {
+        configure_hearing(h);
+        h.cached.remove(&2);
+    });
+    until(|| f.hearing_settings().hearing_aid_settings.is_some());
+    assert!(!f.hearing_settings().hearing_aid_editable);
+    f.change_fitting(|settings| settings.left_tone = 0.25);
+    assert!(f.hearing_settings().hearing_aid_error.is_some());
+    let h = f.hardware.lock().unwrap();
+    assert!(h.raw_requests.iter().all(|(op, p)| *op == 1 && !matches!(p[0], 0x12 | 0x52)));
+}
+
+#[test]
+fn dongle_microphone_start_during_hid_staging_cancels_both_fitting_and_control_commits() {
+    use ntpods_ipc::Command;
+    for fitting in [true, false] {
+        let f = Fixture::with_stems();
+        until(|| f.hearing_settings().hearing_aid_editable);
+        let d = f.ctx.state.lock().unwrap().dongle.clone();
+        let block = Arc::new(CommitBlock::default());
+        let command = if fitting {
+            f.hardware.lock().unwrap().att_write_block = Some(block.clone());
+            let expected = d.health.hearing_aid_settings.unwrap();
+            Command::EditDongleFitting {
+                request_id: 1, expected, expected_boost_request: None,
+                settings: ntpods_ipc::HearingAidSettings { left_tone: 0.25, ..expected },
+            }
+        } else {
+            let mut h = f.hardware.lock().unwrap();
+            h.stage_block = Some(block.clone());
+            h.block_feature = Some(1);
+            Command::SetDeviceControl {
+                id: 0x28, value: 1, device_id: Some(format!("dongle:{}:{}", d.session, d.generation)),
+            }
+        };
+        assert!(dongle_health::apply(&f.ctx, &Command::DongleHealth {
+            session: d.session, generation: d.generation, command: Box::new(command),
+        }));
+        until(|| block.entered.load(Ordering::Acquire));
+        f.hardware.lock().unwrap().microphone_active = true;
+        until(|| f.ctx.state.lock().unwrap().dongle.microphone_active);
+        block.release.store(true, Ordering::Release);
+        until(|| !dongle_health::busy(&f.ctx));
+        let h = f.hardware.lock().unwrap();
+        assert!(!h.commits.iter().any(|(op, p)| {
+            (*op == 1 && matches!(p[0], 0x12 | 0x52)) || (*op == 7 && p[0] == 1)
+        }));
+        assert_eq!(h.lease, None);
+        if fitting {
+            assert_eq!(h.lease_calls.last(), Some(&(2, 0x7654_3210)));
+        }
+    }
+}
+
+#[test]
+fn dongle_primary_generation_change_during_fitting_read_blocks_the_write() {
+    let f = Fixture::start_config(true, configure_hearing);
+    until(|| f.hearing_settings().hearing_aid_editable && f.hearing_settings().transparency.is_some());
+    f.hardware.lock().unwrap().after_request = Some((1, vec![0x0a, 0x39, 0], |h| {
+        h.primary_revision += 2;
+    }));
+    f.change_fitting(|settings| settings.left_tone = 0.25);
+    let h = f.hardware.lock().unwrap();
+    assert!(h.after_request.is_none());
+    assert!(h.raw_requests.iter().all(|(op, p)| *op == 1 && !matches!(p[0], 0x12 | 0x52)));
+}
+
+#[test]
+fn dongle_custom_transparency_rechecks_shared_gate_before_the_att_write() {
+    let f = Fixture::start_config(true, configure_hearing);
+    until(|| f.hearing_settings().transparency.is_some());
+    let expected = f.hearing_settings().transparency.unwrap();
+    let mut settings = expected;
+    settings.enabled = true;
+    f.hardware.lock().unwrap().after_request = Some((1, vec![0x0a, 0x35, 0], |h| {
+        h.cached.get_mut(&3).unwrap()[7] = 1;
+        h.revision += 1;
+    }));
+    for _ in 0..2 {
+        f.hearing_command(ntpods_ipc::Command::SetTransparency { settings, expected: Some(expected) });
+        assert!(f.hearing_settings().transparency_error.is_some());
+    }
+    let h = f.hardware.lock().unwrap();
+    assert!(h.after_request.is_none());
+    assert!(!h.raw_requests.iter().any(|(_, p)| matches!(p[0], 0x12 | 0x52)));
+}
+
+#[test]
+fn dongle_accommodations_revalidates_the_pme_revision_after_the_last_worker_read() {
+    let f = Fixture::start_config(true, configure_hearing);
+    until(|| f.hearing_settings().headphone_accommodations
+        .is_some_and(|view| view.audiogram_available && view.editable));
+    let d = f.ctx.state.lock().unwrap().dongle.clone();
+    let view = d.health.headphone_accommodations.unwrap();
+    // The last preflight returns the old revision. The bytes are identical,
+    // but we received another report before acquiring the send lock.
+    f.hardware.lock().unwrap().after_request = Some((1, vec![0x0a, 0x39, 0], |h| {
+        h.after_request = Some((3, vec![4], |h| h.revision += 1));
+    }));
+    f.hearing_command(ntpods_ipc::Command::SetHeadphoneAccommodations {
+        request_id: 1, device_id: format!("dongle:{}:{}", d.session, d.generation),
+        session: view.session, revision: view.revision, edit_version: view.edit_version,
+        audiogram: false, phone: Some(true), media: Some(true), preset: None,
+    });
+    let h = f.hardware.lock().unwrap();
+    assert!(h.after_request.is_none());
+    assert!(h.raw_requests.iter().all(|(op, p)| *op == 1 && !matches!(p[0], 0x12 | 0x52)));
+}
+
+#[test]
+fn dongle_accommodations_conflicting_pme_after_send_stops_the_curve_write() {
+    let f = Fixture::start_config(true, configure_hearing);
+    until(|| f.hearing_settings().headphone_accommodations
+        .is_some_and(|view| view.audiogram_available && view.editable));
+    let d = f.ctx.state.lock().unwrap().dongle.clone();
+    let view = d.health.headphone_accommodations.unwrap();
+    f.hardware.lock().unwrap().after_request = Some((2, vec![4, 0, 4, 0, 0x53], |h| {
+        h.cached.get_mut(&4).unwrap()[10] = 1;
+        h.revision += 1;
+    }));
+    f.hearing_command(ntpods_ipc::Command::SetHeadphoneAccommodations {
+        request_id: 1, device_id: format!("dongle:{}:{}", d.session, d.generation),
+        session: view.session, revision: view.revision, edit_version: view.edit_version,
+        audiogram: true, phone: Some(true), media: Some(true), preset: None,
+    });
+    let h = f.hardware.lock().unwrap();
+    assert!(h.after_request.is_none());
+    assert!(!h.raw_requests.iter().any(|(op, p)| *op == 1 && matches!(p[0], 0x12 | 0x52)));
+}
+
+#[test]
+fn dongle_audiogram_uses_the_saved_profile_and_rejects_a_stale_live_edit_version() {
+    let fixture = Fixture::start_config(false, configure_hearing);
     dongle_health::start(fixture.ctx.clone());
     until(|| fixture.ctx.state.lock().unwrap().dongle.health.headphone_accommodations.as_ref()
         .is_some_and(|view| view.audiogram_available && view.editable));
@@ -1533,6 +2852,181 @@ fn regression_uncertain_ownership_revokes_the_retained_pause() {
     }
 }
 
+fn unidentified_case_fixture() -> Fixture {
+    Fixture::start_config(true, |h| {
+        h.capabilities |= 512;
+        h.case = Some(CaseHardware::default());
+        let mut metadata = vec![4, 0, 4, 0, 0x1d, 0, 2, 0, 0, 4, 0];
+        for field in ["", "A3063", "", "CASE1", "9B47", "", "", "", "LEFT2", "RIGHT3", ""] {
+            metadata.extend_from_slice(field.as_bytes());
+            metadata.push(0);
+        }
+        h.metadata = Some(metadata);
+    })
+}
+
+#[test]
+fn background_case_identification_waits_for_microphone_release() {
+    let f = unidentified_case_fixture();
+    let d = || f.ctx.state.lock().unwrap().dongle.clone();
+    until(|| d().health.case_keep_awake_supported);
+    f.hardware.lock().unwrap().microphone_active = true;
+    until(|| d().microphone_active);
+    f.ctx.companion_preferences.lock().unwrap().case_search = Some((0x010203040506,
+        ntpods_ipc::CompanionPreference { key: "case_keep_awake".into(), rev: "0000000000000001".into(),
+            origin: "pc".into(), value: serde_json::json!(true) }));
+    until(|| d().health.case_keep_awake_enabled);
+    assert_eq!(f.hardware.lock().unwrap().case.as_ref().unwrap().renewals, 0);
+    f.hardware.lock().unwrap().microphone_active = false;
+    until(|| f.hardware.lock().unwrap().case.as_ref().unwrap().queries == 1);
+}
+
+#[test]
+fn case_finder_identifies_once_then_keeps_signals_separate_and_releases_on_exit() {
+    let f = unidentified_case_fixture();
+    let d = || f.ctx.state.lock().unwrap().dongle.clone();
+    let health = || d().health;
+    until(|| health().case_keep_awake_supported);
+    assert!(!health().case_keep_awake_enabled);
+    assert_eq!(f.hardware.lock().unwrap().case.as_ref().unwrap().renewals, 0);
+    let id = format!("dongle-finder:{}:{}", d().session, d().pair_token);
+    let owner = dongle_health::start_finder(&f.ctx, &id).unwrap();
+    until_within(Duration::from_secs(5), || f.hardware.lock().unwrap().case.as_ref().unwrap().renewals >= 3);
+    assert!(!health().case_finder.available_identity);
+    assert!(!health().case_keep_awake_active);
+    {
+        let mut h = f.hardware.lock().unwrap();
+        let case = h.case.as_mut().unwrap();
+        assert_eq!(case.queries, 1, "An ATT receipt cannot confirm the group or authorize a retry");
+        case.matched = true;
+        case.age = Some(50);
+    }
+    until(|| health().case_finder.rssi == Some(-53));
+    assert_eq!(health().nearby_finder.rssi, None);
+    assert_eq!(health().case_finder.last_heard_age_ms, Some(50));
+    assert!(health().case_keep_awake_active);
+    assert!(dongle_health::stop_finder(&f.ctx, &id, owner));
+    until(|| !health().case_keep_awake_active && health().case_finder.rssi.is_none());
+    let h = f.hardware.lock().unwrap();
+    assert_eq!(h.case.as_ref().unwrap().stops, 1);
+    assert!(!h.case.as_ref().unwrap().held);
+    assert!(h.basic_writes.is_empty());
+}
+
+#[test]
+fn case_finder_can_start_without_bud_identity_and_never_stops_a_replacement() {
+    let f = Fixture::start_config(true, |h| {
+        h.capabilities |= 512;
+        h.case = Some(CaseHardware {
+            matched: true, missing_bud_identity: true, age: Some(50), ..Default::default()
+        });
+    });
+    let d = || f.ctx.state.lock().unwrap().dongle.clone();
+    until(|| d().health.case_keep_awake_supported);
+    let id = format!("dongle-finder:{}:{}", d().session, d().pair_token);
+    let owner = dongle_health::start_finder(&f.ctx, &id).unwrap();
+    until(|| d().health.case_finder.rssi == Some(-53));
+    assert!(!d().health.nearby_finder.active);
+    f.hardware.lock().unwrap().case.as_mut().unwrap().missing_bud_identity = false;
+    until_within(Duration::from_secs(4), || d().health.nearby_finder.active);
+    {
+        let mut h = f.hardware.lock().unwrap();
+        h.case.as_mut().unwrap().session += 1;
+        assert!(dongle_health::stop_finder(&f.ctx, &id, owner));
+    }
+    until(|| !d().health.case_finder.active);
+    let h = f.hardware.lock().unwrap();
+    assert_eq!(h.case.as_ref().unwrap().stops, 0);
+    assert!(h.case.as_ref().unwrap().held);
+}
+
+#[test]
+fn case_finder_can_turn_off_a_saved_timer_on_older_firmware_without_reprobing() {
+    let f = Fixture::start_config(false, |h| h.capabilities |= 512);
+    {
+        let mut prefs = f.ctx.companion_preferences.lock().unwrap();
+        prefs.case_search = Some((0x010203040506, ntpods_ipc::CompanionPreference {
+            key: "case_keep_awake".into(), rev: "0000000000000001".into(),
+            origin: "pc".into(), value: serde_json::json!(true),
+        }));
+        prefs.case_deadline = Some([1, 1]);
+    }
+    dongle_health::start(f.ctx.clone());
+    let health = || f.ctx.state.lock().unwrap().dongle.health.clone();
+    until(|| health().case_keep_awake_enabled);
+    assert!(!health().case_keep_awake_supported);
+    assert_eq!(health().case_keep_awake_remaining_ms, Some(0));
+    f.ctx.companion_preferences.lock().unwrap().case_search = None;
+    until(|| !health().case_keep_awake_enabled);
+    assert_eq!(health().case_keep_awake_remaining_ms, None);
+    assert_eq!(f.hardware.lock().unwrap().features.iter().filter(|id| **id == 36).count(), 1);
+}
+
+#[test]
+fn case_finder_opt_in_waits_for_a_fresh_match_and_an_actual_reopening_after_expiry() {
+    use dongle_protocol::spec::control::capability::*;
+    let f = Fixture::start_config(false, |h| {
+        h.capabilities |= 512 | CASE_LID_EVENTS;
+        h.connected = false;
+        h.case = Some(CaseHardware { matched: true, age: Some(3000), ..Default::default() });
+    });
+    dongle_health::start(f.ctx.clone());
+    let d = || f.ctx.state.lock().unwrap().dongle.clone();
+    until(|| d().health.case_keep_awake_supported);
+    f.ctx.companion_preferences.lock().unwrap().case_search = Some((0x010203040506,
+        ntpods_ipc::CompanionPreference { key: "case_keep_awake".into(), rev: "0000000000000001".into(),
+            origin: "pc".into(), value: serde_json::json!(true) }));
+    until(|| d().health.case_keep_awake_active);
+    assert_eq!(d().health.case_keep_awake_remaining_ms, None);
+    assert!(!d().health.case_finder.active);
+    assert_eq!(d().health.case_finder.rssi, None);
+    f.hardware.lock().unwrap().case.as_mut().unwrap().age = Some(40);
+    until(|| d().health.case_keep_awake_remaining_ms == Some(86_400_000));
+    f.ctx.companion_preferences.lock().unwrap().case_deadline = Some([1, 1]);
+    until(|| d().health.case_keep_awake_remaining_ms == Some(0) && !d().health.case_keep_awake_active);
+    let lid = |edge| {
+        let mut h = f.hardware.lock().unwrap();
+        h.capabilities = (h.capabilities & !(CASE_LID_OPEN | CASE_LID_CLOSED)) | edge;
+        drop(h);
+        until(|| d().capabilities & edge != 0);
+    };
+    lid(CASE_LID_OPEN);
+    lid(CASE_LID_CLOSED);
+    assert_eq!(d().health.case_keep_awake_remaining_ms, Some(0));
+    lid(CASE_LID_OPEN);
+    until(|| d().health.case_keep_awake_active);
+    assert_eq!(d().health.case_keep_awake_remaining_ms, None);
+    f.hardware.lock().unwrap().case.as_mut().unwrap().age = Some(30);
+    until(|| d().health.case_keep_awake_remaining_ms == Some(86_400_000));
+    f.ctx.companion_preferences.lock().unwrap().case_search = None;
+    until(|| !d().health.case_keep_awake_active);
+    let h = f.hardware.lock().unwrap();
+    assert_eq!(h.case.as_ref().unwrap().stops, 2);
+    assert!(h.raw_requests.is_empty());
+    assert!(h.basic_writes.is_empty());
+}
+
+#[test]
+fn finder_recovers_a_queued_start_after_a_control_reconnect_for_the_same_pair() {
+    let f = Fixture::start(false);
+    let d = || f.ctx.state.lock().unwrap().dongle.clone();
+    let before = d();
+    let id = format!("dongle-finder:{}:{}", before.session, before.pair_token);
+    let owner = dongle_health::start_finder(&f.ctx, &id).unwrap();
+    {
+        let mut h = f.hardware.lock().unwrap();
+        h.generation += 1;
+        let generation = h.generation;
+        h.reply[8..12].copy_from_slice(&generation.to_le_bytes());
+    }
+    until(|| d().generation != before.generation);
+    dongle_health::start(f.ctx.clone());
+    until(|| d().health.nearby_finder.active);
+    assert!(dongle_health::stop_finder(&f.ctx, &id, owner));
+    until(|| !d().health.nearby_finder.active);
+    assert_eq!(f.hardware.lock().unwrap().features.iter().filter(|id| **id == 6).count(), 1);
+}
+
 #[test]
 fn finder_shutdown_preserves_foreign_search_even_when_our_start_was_cancelled() {
     let f = Fixture::start_config(false, |h| h.finder = true);
@@ -1579,9 +3073,15 @@ fn a_failed_finder_read_after_stop_cannot_rearm_cleanup() {
     let finder = format!("dongle-finder:{}:{}", d.session, d.pair_token);
     let owner = dongle_health::start_finder(&f.ctx, &finder).unwrap();
     until(|| f.ctx.state.lock().unwrap().dongle.health.nearby_finder.active);
+    let active_revision = f.ctx.state.lock().unwrap().dongle.health.nearby_finder.revision;
     hardware.lock().unwrap().stop_status_error = true;
     assert!(dongle_health::stop_finder(&f.ctx, &finder, owner));
     until(|| !hardware.lock().unwrap().stop_status_error);
+    until(|| {
+        let state = f.ctx.state.lock().unwrap();
+        let signal = &state.dongle.health.nearby_finder;
+        signal.revision > active_revision && signal.available_identity && !signal.active && !signal.paused
+    });
     hardware.lock().unwrap().finder = true;
     let reads = hardware.lock().unwrap().ear_reads;
     until(|| hardware.lock().unwrap().ear_reads >= reads + 2);
@@ -1709,11 +3209,68 @@ fn settings_session(fixture: &Fixture) -> dongle_rpc::Session {
 }
 
 #[test]
+fn usb_eq_checks_the_current_pair_and_report_before_one_leased_write() {
+    use ntpods_ipc::{Command, Equalizer};
+    let expected = Equalizer { mode: 1, low: 50, mid: 50, high: 50 };
+    let requested = Equalizer { mode: 2, low: 45, mid: 60, high: 70 };
+    let fixture = Fixture::start_config(true, |h| {
+        let mut metadata = vec![4, 0, 4, 0, 0x1d, 0, 2, 0, 0, 4, 0];
+        for field in ["", "A3050", "", "", "9A348", "", "", "", "", "", ""] {
+            metadata.extend_from_slice(field.as_bytes());
+            metadata.push(0);
+        }
+        h.metadata = Some(metadata);
+        h.cached.insert(7, aap::eq_command(expected).to_vec());
+    });
+    let view = || fixture.ctx.state.lock().unwrap().dongle.clone();
+    until(|| view().health.eq == Some(expected));
+    let d = view();
+    let edit = |pair_token, expected, requested| {
+        let command = Command::DongleHealth {
+            session: d.session,
+            generation: d.generation,
+            command: Box::new(Command::SetDongleEq {
+                expected, requested, pair_token,
+                device_id: format!("dongle:{}:{}", d.session, d.generation),
+            }),
+        };
+        assert!(dongle_health::apply(&fixture.ctx, &command));
+        until(|| !dongle_health::busy(&fixture.ctx) && !view().health.device_settings_pending);
+        assert_eq!(view().health.eq_pending, None);
+    };
+    fixture.ctx.state.lock().unwrap().connected = true;
+    edit(d.pair_token, expected, requested);
+    fixture.ctx.state.lock().unwrap().connected = false;
+    edit(0, expected, requested);
+    edit(d.pair_token.wrapping_add(1), expected, requested);
+    edit(d.pair_token, expected, Equalizer { high: 101, ..requested });
+    edit(d.pair_token, expected, expected);
+    assert!(fixture.hardware.lock().unwrap().raw_requests.is_empty());
+    edit(d.pair_token, expected, requested);
+    assert_eq!(view().health.eq, Some(requested));
+    assert_eq!(view().health.device_settings_error, None);
+    {
+        let mut h = fixture.hardware.lock().unwrap();
+        assert_eq!(h.raw_requests, [(2, aap::eq_command(requested).to_vec())]);
+        assert!(h.lease.is_none());
+        h.cached.insert(7, aap::eq_command(Equalizer { low: 30, ..requested }).to_vec());
+        h.revision += 1;
+    }
+    edit(d.pair_token, requested, expected);
+    assert!(view().health.device_settings_error.is_some());
+    assert_eq!(fixture.hardware.lock().unwrap().raw_requests.len(), 1);
+    let mut rpc = settings_session(&fixture);
+    assert!(rpc.cached(6).is_err());
+    assert!(rpc.cached(8).is_err());
+}
+
+#[test]
 fn settings_lease_is_lazy_and_required_before_old_firmware_raw_requests() {
     let fixture = Fixture::start(false);
     fixture.hardware.lock().unwrap().capabilities = 24;
     let mut rpc = settings_session(&fixture);
     assert!(rpc.cached(1).unwrap().is_none());
+    assert!(rpc.cached(7).is_err());
     assert_eq!(rpc.feature(&[2]).unwrap(), [1, 0]);
     assert!(rpc.exchange(&[0x0a, 1, 0]).unwrap_err().contains("Update"));
     assert!(rpc.send_aacp(&[4, 0, 4, 0, 9]).is_err());

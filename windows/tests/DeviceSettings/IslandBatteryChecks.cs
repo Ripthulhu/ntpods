@@ -7,6 +7,7 @@ internal static class IslandBatteryChecks
 {
     public static void Run(Action<bool, string> check)
     {
+        CheckObservationTime(check);
         const ulong seen = 1_792_000_000_000;
         DateTimeOffset At(ulong age) => DateTimeOffset.FromUnixTimeMilliseconds((long)(seen + age));
         Snapshot Case() => new()
@@ -161,5 +162,50 @@ internal static class IslandBatteryChecks
         d.Connected = true; d.Capabilities = 1;
         check(Read(181_007).Badge is null, "Older boards without presence evidence stay age limited.");
         Console.WriteLine("Island case grace, connected battery display and cached ages passed.");
+    }
+
+    private static void CheckObservationTime(Action<bool, string> check)
+    {
+        const ulong observed = 1_800_000_000_000;
+        var changes = new SnapshotChanges();
+        Snapshot Report(ulong asOf, int volume)
+        {
+            string line = $$"""
+                {"event":"state","dongle":{"serial":"TEST","selected":true,"session":3,"present":true,
+                "connected":true,"controls_ready":true,"usb_audio_available":true,"generation":1,"pair_token":4,
+                "capabilities":64,"battery_present":3,"battery_case_source":2,
+                "battery":{"left":52,"left_charging":true,"right":63,"right_charging":true,"case":72},
+                "battery_age_ms":[29901,89900,89900],"battery_age_as_of_ms":{{asOf}},
+                "output_volume":{"percent":{{volume}},"muted":false} } }
+                """;
+            return ((DaemonEvent.State)Wire.ParseEvent(line, changes)!).Snapshot;
+        }
+        var first = Report(observed, 40);
+        var repeat = Report(observed, 40);
+        var before = new TrayPresentation(first, observed + 99).Device;
+        var after = new TrayPresentation(repeat, observed + 100).Device;
+        check(before.BatteryFreshness!.Case.TimestampMs == observed - 89_900 &&
+            after.BatteryFreshness!.Case.TimestampMs == before.BatteryFreshness.Case.TimestampMs &&
+            IslandBatteryPresentation.CaseGraceExpiresAt(before, DateTimeOffset.FromUnixTimeMilliseconds((long)observed + 99))
+                == DateTimeOffset.FromUnixTimeMilliseconds((long)observed + 100) &&
+            !IslandBatteryPresentation.IsCurrentForDisplay(after, BatteryPart.Case, DateTimeOffset.FromUnixTimeMilliseconds((long)observed + 100)),
+            "Replaying an identical HID observation cannot extend the absent case's display deadline.");
+        check(BatteryPresentation.IsCharging(before, BatteryPart.Left) && BatteryPresentation.IsCharging(before, BatteryPart.Right) &&
+            !after.BatteryLive && !BatteryPresentation.IsCharging(after) &&
+            BatteryPresentation.CurrentForDisplay(after, BatteryPart.Left) && !BatteryPresentation.CurrentForDisplay(after, BatteryPart.Right),
+            "Elapsed time expires AACP after 30,000 ms and case reports at 90,000 ms while preserving the connected bud level.");
+        check(Report(observed, 41).VolumeOnly && !Report(observed + 1, 42).VolumeOnly,
+            "A slider update skips the full refresh only while the HID observation time remains unchanged.");
+        foreach (ulong invalid in new[] { 0UL, 100UL, observed + 1, ulong.MaxValue })
+        {
+            var stale = new TrayPresentation(Report(invalid, 42), observed).Device;
+            check(!stale.BatteryLive && stale.BatteryFreshness!.Left.TimestampMs is null &&
+                stale.BatteryFreshness.Case.TimestampMs is null && stale.Battery.Case == 72,
+                "An impossible timestamp retains cached percentages without granting freshness.");
+        }
+        first.Dongle.BatteryAgeAsOfMs = null;
+        var legacy = new TrayPresentation(first, observed + 100).Device;
+        check(legacy.BatteryLive && legacy.BatteryFreshness!.Case.TimestampMs == observed + 100 - 89_900,
+            "Older daemons without a measurement time still use receipt-relative ages.");
     }
 }

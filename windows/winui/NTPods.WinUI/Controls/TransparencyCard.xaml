@@ -54,6 +54,7 @@
                 </Grid>
             </Border>
         </StackPanel>
+        <TextBlock x:Name="MissingText" Style="{StaticResource SectionTitle}" TextWrapping="Wrap" Visibility="Collapsed" />
         <TextBlock x:Name="ErrorText" FontSize="12" TextWrapping="Wrap" Margin="16,0" Visibility="Collapsed" Foreground="{ThemeResource SystemFillColorCriticalBrush}" AutomationProperties.LiveSetting="Polite" />
     </StackPanel>
 </UserControl>

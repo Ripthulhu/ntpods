@@ -62,7 +62,7 @@ def _report(device):
 
 def _connection_id(device, generation):
     receipt = rpc_request(device, bytes((FEATURE, 0)), generation)
-    if len(receipt) != 5 or receipt[0] != VERSION:
+    if len(receipt) != 5 or receipt[0] != VERSION or not any(receipt[1:]):
         raise RuntimeError('Malformed AirPods connection identifier')
     return struct.unpack_from('<I', receipt, 1)[0]
 
@@ -186,9 +186,10 @@ class UpdateTransport:
             if len(result) != 10 or result[0] != VERSION:
                 raise RuntimeError('Malformed AirPods update OPEN receipt')
             token, tx, rx, depth = struct.unpack_from('<IHHB', result, 1)
+            self.token = token or None  # Release a granted lease even if its limits are invalid.
             if not token or min(tx, rx) < 14 or not depth:
                 raise RuntimeError('Invalid AirPods update transport limits')
-            self.token, self.tx_max, self.rx_max, self.rx_depth = token, tx, rx, depth
+            self.tx_max, self.rx_max, self.rx_depth = tx, rx, depth
             if self._bulk:
                 self._cdc = _open_cdc(self.target.serial)
                 self._cdc.reset_input_buffer()

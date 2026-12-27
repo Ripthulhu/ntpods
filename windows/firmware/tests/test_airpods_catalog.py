@@ -26,14 +26,14 @@ def plist(*assets):
     return plistlib.dumps(dict(Assets=list(assets), AssetType=catalog.ASSET_TYPE, FormatVersion=1))
 
 
-def archive(build=(8, 1, 41, 0), model='A3064', image_tag=0x46544142):
+def archive(build=(8, 1, 41, 0), model='A3064', image_tag=0x46544142, offset=84):
     output = io.BytesIO()
     with zipfile.ZipFile(output, 'w') as bundle:
         bundle.writestr('Info.plist', plistlib.dumps(dict(CFBundleIdentifier='com.apple.MobileAsset.UARP.' + model)))
         info = dict(CFBundleIdentifier='com.apple.accessory.updater.payload.' + model, FirmwareImageFile='firmware.uarp')
         bundle.writestr('AssetData/Firmware.acsw/Info.plist', plistlib.dumps(info))
         head = struct.pack('>11I', 3, 44, 85, *build, 0, 0, 44, 40)
-        row = struct.pack('>2I16x4I', 40, image_tag, 0, 0, 84, 1)
+        row = struct.pack('>2I16x4I', 40, image_tag, 0, 0, offset, 1)
         bundle.writestr('AssetData/Firmware.acsw/firmware.uarp', head + row + b'x' + b'distributor trailer')
     return output.getvalue()
 
@@ -84,6 +84,8 @@ class CatalogTests(unittest.TestCase):
 
     def test_public_firmware_selection_matches_pro3_reports(self):
         self.assertEqual('9A348', catalog.public_build('', '9442752'))
+        self.assertEqual('9B47', catalog.public_build('', '9503472'))
+        self.assertIsNone(catalog.public_build('', '09503472'))
         self.assertEqual('9A348', catalog.public_build('9A348', '9437184'))
         self.assertEqual('8B41', catalog.public_build('9A348', ' 8B41 '))
         self.assertEqual('9A348a', catalog.public_build('8B41', '9A348a'))
@@ -109,7 +111,7 @@ class CatalogTests(unittest.TestCase):
         for body, kwargs in ((raw, {'size': len(raw) + 1}), (raw, {'digest': b'x' * 32}),
                              (raw, {'source': 'https://other.invalid/file.zip'}), (b'not an archive', {}),
                              (archive(model='A3065'), {}), (archive(build=(8, 1, 42, 0)), {}),
-                             (archive(image_tag=0), {})):
+                             (archive(image_tag=0), {}), (archive(offset=0), {}), (archive(offset=83), {})):
             with self.subTest(kwargs=kwargs), self.assertRaises(RuntimeError):
                 verify(body, **kwargs)
 

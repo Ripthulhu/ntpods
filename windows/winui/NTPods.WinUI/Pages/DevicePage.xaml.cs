@@ -2,8 +2,11 @@ using NTPods.WinUI.Ipc;
 using NTPods.WinUI.Services;
 using NTPods.WinUI.Controls;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Windows.System;
 
 namespace NTPods.WinUI.Pages;
 
@@ -17,14 +20,17 @@ public sealed partial class DevicePage : UserControl
     private readonly DeviceViewIdentity _identity = new();
     private readonly SectionTransitions _sections;
     private Snapshot _snapshot = new();
+    private CompanionPreferences _preferences = new();
+    private readonly StemShortcutEdit _stems = new();
     private string? _caseInformationTarget;
     private string? _caseInformationPreviousDevice;
     private long _caseInformationDeadline;
     private string _page = "main";
     private bool _daemonReady;
     private bool _visible;
+    private bool _windowActive;
     private readonly VolumeFrame _volumeFrame = new();
-    private Button? _lastMainNavigation;
+    private readonly Stack<(string Route, double Offset, Button? Origin)> _history = new();
     private readonly Dictionary<string, (StackPanel Panel, string Title)> _pages;
 
     /// The daemon client, propagated to the header + every command-sending card.
@@ -58,7 +64,7 @@ public sealed partial class DevicePage : UserControl
         _pages = new()
         {
             ["recorder"] = (RecorderPage, "MicTitle.Text"), ["heart"] = (HeartRatePage, "HeartRateTitle.Text"),
-            ["left"] = (HoldPage, "Apple.Left"), ["right"] = (HoldPage, "Apple.Right"),
+            ["left"] = (HoldPage, "Apple.PressHold"), ["right"] = (HoldPage, "Apple.PressHold"),
             ["calls"] = (CallPage, "Apple.CallControls"), ["microphone"] = (MicrophonePage, "Apple.MicrophoneMode"),
             ["equalizer"] = (EqualizerPage, "Apple.Equalizer"), ["hearing"] = (HearingPage, "Apple.HearingAid"),
             ["protection"] = (ProtectionPage, "Apple.HearingProtection"), ["accessibility"] = (AccessibilityPage, "Apple.Accessibility"),
@@ -81,13 +87,21 @@ public sealed partial class DevicePage : UserControl
         DeviceSettingsCard.MoveRows(VolumeControlRows, 0x25);
         DeviceSettingsCard.MoveRows(SwipeSpeedRows, 0x23);
         ProtectionHost.Content = DeviceSettingsCard.TakeHearingProtection();
+        DeviceSettingsCard.MoveRows(En352Rows, ControlId.En352Protection);
         OffListeningHost.Content = FeaturesCard.TakeOffListeningMode();
-        AccommodationsCard.TransparencyRequested += () => ShowPage("transparency", true);
+        AccommodationsCard.TransparencyRequested += () =>
+            OpenPage("transparency", AccommodationsCard.FindName("TransparencyButton") as Button);
+        SubpageBackButton.KeyboardAccelerators.Add(new KeyboardAccelerator
+        {
+            Key = VirtualKey.Left, Modifiers = VirtualKeyModifiers.Menu, ScopeOwner = this
+        });
+        SubpageBackButton.KeyboardAccelerators.Add(new KeyboardAccelerator { Key = VirtualKey.GoBack, ScopeOwner = this });
         HeadTrackingCard.MotionRate += DongleCard.ShowMotionRate;
+        HeadTrackingCard.TrackingChanged += RefreshForeground;
         Header.SettingsRequested += () => SettingsRequested?.Invoke();
         Header.PairingRequested += () => PairingRequested?.Invoke();
         _scrollbars = new AutoHideScrollbars(PageScrollViewer);
-        _sections = new SectionTransitions(this, DeviceRoot, DeviceSections, VolumeSections, ExtraSections, HealthSections);
+        _sections = new SectionTransitions(this, DeviceRoot, DeviceSections, ExtraSections, HealthSections, StemRows);
         // Hearing assistance remains an opt-in for supported models.
         ApplyExperimentalVisibility();
         Unloaded += async (_, _) => await StopNearbyCaseInformationAsync();
@@ -99,6 +113,11 @@ public sealed partial class DevicePage : UserControl
         _sections.Capture();
         DongleCard.RefreshDiagnostics();
         ApplyExperimentalVisibility();
+        if (!AppSettings.EnableExperimental)
+        {
+            StopEditing();
+            if (_page is "hearing" or "transparency" or "accommodations" or "hardware") ShowPage("main");
+        }
         _sections.AnimateChanges();
     }
 
@@ -113,8 +132,16 @@ public sealed partial class DevicePage : UserControl
         HardwareDiagnosticsCard.Visibility = DongleHealthPresentation.ShowDiagnostics(health, AppSettings.EnableExperimental)
             ? Visibility.Visible : Visibility.Collapsed;
         HearingAidButton.Visibility = vis;
+        RenderStemShortcuts();
         HardwareButton.Visibility = HardwareDiagnosticsCard.Visibility;
-        HearingProtectionButton.Visibility = DongleHealthPresentation.ShowHearingProtection(_snapshot) ? Visibility.Visible : Visibility.Collapsed;
+        bool dongle = DongleHealthPresentation.UsesDongle(_snapshot);
+        HearingProtectionButton.Visibility = DongleHealthPresentation.ShowHearingProtection(health, dongle)
+            ? Visibility.Visible : Visibility.Collapsed;
+        LoudSoundReductionGroup.Visibility = DongleHealthPresentation.ShowLoudSoundReduction(health, dongle)
+            ? Visibility.Visible : Visibility.Collapsed;
+        En352Group.Visibility = dongle && DeviceSettingStatus.Available(health, ControlId.En352Protection)
+            ? Visibility.Visible : Visibility.Collapsed;
+        if (_page == "protection" && HearingProtectionButton.Visibility == Visibility.Collapsed) ShowPage("main");
         HealthSections.Visibility = vis == Visibility.Visible || HearingProtectionButton.Visibility == Visibility.Visible
             ? Visibility.Visible : Visibility.Collapsed;
         HealthDivider.Visibility = vis == Visibility.Visible && HearingProtectionButton.Visibility == Visibility.Visible
@@ -129,9 +156,14 @@ public sealed partial class DevicePage : UserControl
     public void Update(Snapshot s)
     {
         _sections.Capture();
-        bool changed = _identity.Update(s);
-        if (s.DeviceId != _snapshot.DeviceId) { ShowPage("main"); AboutSerial.Visibility = Visibility.Collapsed; }
-        var profile = DeviceModels.Find(s.Model);
+        var presentation = SelectedDevicePresentation.Project(s, (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        bool changed = _identity.Update(presentation);
+        var finder = DongleHealthPresentation.FinderProject(s);
+        bool hasTarget = s.Dongle.Selected && !s.Dongle.Ambiguous;
+        if (_identity.SwitchedDevice || !hasTarget && DeviceBody.Visibility == Visibility.Visible) StopEditing();
+        if (_page != "main" && (!hasTarget || _identity.SwitchedDevice ||
+            _page == "finder" && finder.DeviceId != NearbyFinderCard.DeviceId))
+            ShowPage("main");
         _snapshot = s;
         var health = DongleHealthPresentation.Project(s);
         string healthTarget = health.DeviceId;
@@ -141,66 +173,57 @@ public sealed partial class DevicePage : UserControl
         HearingAidCard.SendCommand = HardwareDiagnosticsCard.SendCommand = route;
         AccommodationsCard.SendCommand = route;
         TransparencyCard.SendCommand = route;
+        EqualizerCard.SendCommand = route;
         DeviceSettingsCard.SendCommand = FeaturesCard.SendCommand = NoiseControlCard.SendCommand = route;
         bool dongle = DongleHealthPresentation.UsesDongle(s);
         DeviceSettingsCard.PlaceNoiseCycle(HoldRows, DeviceModels.Headphone(health));
         DongleCard.Update(s.Dongle);
-        DeviceBody.Visibility = s.Dongle.Selected ? Visibility.Visible : Visibility.Collapsed;
-        NearbyFinderCard.Visibility = string.IsNullOrEmpty(DongleHealthPresentation.FinderProject(s).DeviceId) ? Visibility.Collapsed : Visibility.Visible;
+        DeviceBody.Visibility = hasTarget ? Visibility.Visible : Visibility.Collapsed;
+        NearbyFinderCard.Visibility = string.IsNullOrEmpty(finder.DeviceId) ? Visibility.Collapsed : Visibility.Visible;
         NearbyCaseCard.Visibility = !string.IsNullOrEmpty(s.DeviceId) && CaseInformationPresentation.CasePnpProduct(s.Model).HasValue
             ? Visibility.Visible : Visibility.Collapsed;
         NoiseControlCard.Visibility = DeviceModels.Listening(health) ? Visibility.Visible : Visibility.Collapsed;
-        EqualizerCard.Visibility = DeviceModels.CustomEq(s) ? Visibility.Visible : Visibility.Collapsed;
-        HeartRateCard.Visibility = profile.HeartRate || s.HeartRateEnabled ? Visibility.Visible : Visibility.Collapsed;
+        EqualizerCard.Visibility = dongle && DongleHealthPresentation.ShowDongleEq(health)
+            ? Visibility.Visible : Visibility.Collapsed;
         MicCard.Visibility = DeviceModels.HighQualityMic(s) || s.AutoMode || s.MicManualActive || s.MicCaptureActive
             ? Visibility.Visible : Visibility.Collapsed;
         ApplyExperimentalVisibility();
         Header.Update(s);
         BatteryCard.Update(s);
         UpdateVolume(s);
-        EqualizerCard.Update(s);
+        EqualizerCard.Update(health);
         DeviceSettingsCard.Update(health);
         NoiseControlCard.Update(health);
         bool featuresChanged = FeaturesCard.Update(health);
         MicCard.Update(s);
         MultipointCard.Update(s);
-        HeartRateCard.Update(s);
         HeadTrackingCard.Update(s.Dongle);
         RefreshSpatialStop();
         HearingAidCard.Update(health);
         TransparencyCard.Update(health);
         AccommodationsCard.Update(health, dongle ? s.Dongle.PairedDeviceId : s.DeviceId);
         HardwareDiagnosticsCard.Update(health);
-        NearbyFinderCard.Update(DongleHealthPresentation.FinderProject(s));
+        NearbyFinderCard.Update(finder);
+        RefreshForeground();
         NearbyCaseCard.Update(s);
         ReadCaseAfterPairing();
 
         if (dongle)
         {
-            BatteryCard.Visibility = Visibility.Visible;
-            VolumeSections.Visibility = MicCard.Visibility = Visibility.Collapsed;
-            HeartRateCard.Visibility = MultipointCard.Visibility = NearbyCaseCard.Visibility = Visibility.Collapsed;
-        }
-        else
-        {
-            BatteryCard.Visibility = VolumeSections.Visibility = Visibility.Visible;
+            MicCard.Visibility = Visibility.Collapsed;
+            MultipointCard.Visibility = NearbyCaseCard.Visibility = Visibility.Collapsed;
         }
         bool on = health.Connected;
         NoiseControlCard.IsEnabled = on;
         // The microphone permission is local; it must remain possible to turn
         // it off after the AirPods disconnect or the capture driver disappears.
         MicCard.IsEnabled = true;
-        HeartRateCard.IsEnabled = _client?.IsReady == true && (profile.HeartRate || s.HeartRateEnabled);
         HearingAidCard.IsEnabled = health.Connected;
         MicrophoneControlsButton.Visibility = MicCard.Visibility;
         HeartRateButton.Visibility = HeartRateCard.Visibility;
-        string codec = s.Dongle.Connected ? s.Dongle.Codec switch
-        {
-            1 => "SBC", 2 => "AAC", 3 => "AAC-ELD", _ => ""
-        } : "";
-        PlaybackSummary.Text = s.Dongle.Connected && s.Dongle.Health.Audio is { GameModeState: "confirmed", GameModeRequested: true }
-            ? Localize.Get("Playback_GameMode") : codec;
+        PlaybackSummary.Text = SelectedDevicePresentation.PlaybackSummary(health);
         PlaybackSummary.Visibility = PlaybackSummary.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+        AutomationProperties.SetHelpText(PlaybackButton, PlaybackSummary.Text);
         SpatialDivider.Visibility = HeadTrackingButton.Visibility = Controls.HeadTrackingCard.Supports(s.Dongle) || HeadTrackingCard.WaitingForRoute
             ? Visibility.Visible : Visibility.Collapsed;
         EqualizerButton.Visibility = EqualizerCard.Visibility;
@@ -210,42 +233,83 @@ public sealed partial class DevicePage : UserControl
         PressHoldGroup.Visibility = DeviceModels.SupportsControl(health, 0x16) ? Visibility.Visible : Visibility.Collapsed;
         CallControlsButton.Visibility = DeviceModels.SupportsControl(health, 0x24) ? Visibility.Visible : Visibility.Collapsed;
         MicrophoneButton.Visibility = DeviceModels.SupportsControl(health, 0x01) ? Visibility.Visible : Visibility.Collapsed;
+        MicrophoneSummary.Text = SelectedDevicePresentation.MicrophoneSummary(health);
+        MicrophoneSummary.Visibility = MicrophoneSummary.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+        AutomationProperties.SetHelpText(MicrophoneButton, MicrophoneSummary.Text);
         EarDetectionGroup.Visibility = DeviceModels.SupportsControl(health, 0x0A) ? Visibility.Visible : Visibility.Collapsed;
         SleepGroup.Visibility = DeviceModels.SupportsControl(health, 0x35) ? Visibility.Visible : Visibility.Collapsed;
         OptimizedGroup.Visibility = DeviceModels.SupportsControl(health, 0x3B) ? Visibility.Visible : Visibility.Collapsed;
         OffListeningGroup.Visibility = DeviceModels.SupportsControl(health, 0x34) ? Visibility.Visible : Visibility.Collapsed;
         AccessibilityButton.Visibility = new byte[] { 0x17, 0x18, 0x1B, 0x1F, 0x25, 0x23 }.Any(id => DeviceModels.SupportsControl(health, id)) ||
             AccommodationsButton.Visibility == Visibility.Visible ? Visibility.Visible : Visibility.Collapsed;
-        foreach (var (group, id) in new[] { (PressSpeedGroup, (byte)0x17), (HoldDurationGroup, (byte)0x18),
-            (OneBudGroup, (byte)0x1B), (ToneVolumeGroup, (byte)0x1F), (VolumeControlGroup, (byte)0x25), (SwipeSpeedGroup, (byte)0x23) })
+        foreach (var (group, id) in new (FrameworkElement, byte)[] { (PressSpeedGroup, 0x17), (HoldDurationGroup, 0x18),
+            (OneBudGroup, 0x1B), (ToneVolumeGroup, 0x1F), (VolumeControlGroup, 0x25), (SwipeSpeedGroup, 0x23) })
             group.Visibility = DeviceModels.SupportsControl(health, id) ? Visibility.Visible : Visibility.Collapsed;
-        var presentation = SelectedDevicePresentation.Project(s, (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         NameButton.Visibility = dongle ? Visibility.Collapsed : Visibility.Visible;
         NameButton.IsEnabled = !dongle && s.Connected && !s.LinkStale;
         NameValue.Text = string.IsNullOrWhiteSpace(presentation.DevName) ? DeviceModels.DisplayName(presentation, Localize.Get("Device_DefaultName")) : presentation.DevName;
+        AutomationProperties.SetHelpText(NameButton, NameValue.Text);
         var hold = DeviceSettingStatus.DisplayValue(health, 0x16);
-        LeftHoldValue.Text = HoldActionText(hold is { } actions ? (actions >> 8) & 0xFF : null);
-        RightHoldValue.Text = HoldActionText(hold is { } rightActions ? rightActions & 0xFF : null);
-        AboutModel.Text = DeviceModels.Find(health.Model) is { Known: true } model ? model.Name : health.Model;
-        AboutFirmware.Text = string.IsNullOrEmpty(health.Firmware) ? "—" : health.Firmware;
-        AboutSerial.Text = string.IsNullOrEmpty(health.Serial) ? "—" : health.Serial;
-        if (_pages.TryGetValue(_page, out var current)) SubpageTitle.Text = Localize.Get(current.Title);
+        LeftHoldValue.Text = HoldActionText(hold, right: false);
+        RightHoldValue.Text = HoldActionText(hold, right: true);
+        AutomationProperties.SetHelpText(LeftHoldButton, LeftHoldValue.Text);
+        AutomationProperties.SetHelpText(RightHoldButton, RightHoldValue.Text);
+        AboutModel.Text = DeviceModels.Find(presentation.Model) is { Known: true } model ? model.Name :
+            string.IsNullOrWhiteSpace(presentation.Model) ? "—" : presentation.Model;
+        AboutFirmware.Text = string.IsNullOrWhiteSpace(presentation.Firmware) ? "—" : presentation.Firmware;
+        if (_identity.SwitchedDevice || AboutSerial.Text != presentation.Serial) RevealSerialButton.IsChecked = false;
+        AboutSerial.Text = presentation.Serial;
+        AboutSerialGroup.Visibility = string.IsNullOrWhiteSpace(presentation.Serial) ? Visibility.Collapsed : Visibility.Visible;
+        if (_pages.TryGetValue(_page, out var current))
+        {
+            var origin = _history.TryPeek(out var previous) ? previous.Origin : null;
+            if (!SelectedDevicePresentation.DetailAvailable(_page, origin?.Visibility != Visibility.Collapsed,
+                PressHoldGroup.Visibility == Visibility.Visible, AccommodationsButton.Visibility == Visibility.Visible))
+            {
+                StopEditing();
+                ShowPage("main", true);
+            }
+            else
+            {
+                if (_page is "left" or "right") DeviceSettingsCard.ShowHoldSide(_page == "right");
+                SubpageTitle.Text = Localize.Get(current.Title);
+            }
+        }
         _sections.AnimateChanges(changed || featuresChanged);
     }
 
     private void Navigate_Click(object sender, RoutedEventArgs e)
     {
-        if (sender is not Button { Tag: string route }) return;
+        if (sender is not Button { Tag: string route } button) return;
         if (route == "rename") { Header.BeginRename(); return; }
-        if (_page == "main") _lastMainNavigation = (Button)sender;
+        OpenPage(route, button);
+    }
+
+    private void OpenPage(string route, Button? origin)
+    {
+        _history.Push((_page, PageScrollViewer.VerticalOffset, origin));
         ShowPage(route, true);
     }
 
     internal void SetWindowVisible(bool visible)
     {
         _visible = visible;
+        RefreshForeground();
         HeadTrackingCard.SetRoomWindowVisible(visible);
         ScheduleVolumeFrame();
+    }
+
+    internal void SetWindowActive(bool active)
+    {
+        _windowActive = active;
+        RefreshForeground();
+    }
+
+    private void RefreshForeground()
+    {
+        bool active = _windowActive && _visible && _daemonReady;
+        NearbyFinderCard.SetForeground(active && _page == "finder" && NearbyFinderCard.Visibility == Visibility.Visible);
+        HeartRateCard.Update(_snapshot, active && _page == "heart", HeadTrackingCard.Tracking);
     }
 
     internal void UpdateVolume(Snapshot s)
@@ -286,16 +350,19 @@ public sealed partial class DevicePage : UserControl
         DetailSections.IsEnabled = _daemonReady || waiting && _page == "headtracking";
     }
 
-    private void ShowPage(string route, bool focus = false)
+    private void ShowPage(string route, bool focus = false, double offset = 0, Button? origin = null)
     {
-        if (_page == "finder" && route != "finder") NearbyFinderCard.Stop();
+        if (_page == "about") RevealSerialButton.IsChecked = false;
+        if (_page == "hearing") HearingAidCard.StopBackup();
+        if (route == "main") _history.Clear();
+        if (_pages.TryGetValue(_page, out var previous)) previous.Panel.Visibility = Visibility.Collapsed;
         _page = route;
+        RefreshForeground();
         ScheduleVolumeFrame();
         bool main = route == "main";
         Header.Visibility = main ? Visibility.Visible : Visibility.Collapsed;
         MainSections.Visibility = main ? Visibility.Visible : Visibility.Collapsed;
         SubpageNavigation.Visibility = DetailSections.Visibility = main ? Visibility.Collapsed : Visibility.Visible;
-        foreach (var panel in _pages.Values.Select(value => value.Panel).Distinct()) panel.Visibility = Visibility.Collapsed;
         if (_pages.TryGetValue(route, out var page))
         {
             page.Panel.Visibility = Visibility.Visible;
@@ -305,34 +372,114 @@ public sealed partial class DevicePage : UserControl
         HeadTrackingCard.ShowRoom(route == "headtracking");
         RefreshSpatialStop();
         if (route == "protection") DeviceSettingsCard.ReadHearingProtection();
-        PageScrollViewer.ChangeView(null, 0, null, true);
-        if (focus)
-        {
-            if (main) _lastMainNavigation?.Focus(FocusState.Programmatic);
-            else SubpageBackButton.Focus(FocusState.Programmatic);
-        }
+        // The shared viewer still has the outgoing page's extent until layout runs.
+        if (offset > 0) PageScrollViewer.UpdateLayout();
+        PageScrollViewer.ChangeView(null, offset, null, true);
+        if (!focus || origin?.Focus(FocusState.Programmatic) == true) return;
+        if (main) Header.FocusActions();
+        else SubpageBackButton.Focus(FocusState.Programmatic);
     }
 
-    private void SubpageBack_Click(object sender, RoutedEventArgs e) => ShowPage(_page switch
+    private void SubpageBack_Click(object sender, RoutedEventArgs e)
     {
-        "transparency" => "accommodations", "accommodations" => "accessibility", _ => "main"
-    }, true);
+        if (_history.TryPop(out var previous))
+            ShowPage(previous.Route, true, previous.Offset, previous.Origin);
+    }
 
-    private static string HoldActionText(uint? action) => action switch
+    private static string HoldActionText(uint? pair, bool right) => LiveDeviceChoices.HoldIndex(pair, right) switch
     {
-        1 => Localize.Get("DeviceControls.Assistant"), 5 => Localize.Get("DeviceControls.NoiseControl"), _ => "—"
+        0 => Localize.Get("DeviceControls.NoiseControl"), 1 => Localize.Get("DeviceControls.Assistant"), _ => "—"
     };
 
-    private void RevealSerial_Click(object sender, RoutedEventArgs e) =>
-        AboutSerial.Visibility = AboutSerial.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
+    private void RenderStemShortcuts()
+    {
+        _stems.Update(_snapshot, _preferences, AppSettings.EnableExperimental);
+        TriplePressGroup.Visibility = _stems.Visible ? Visibility.Visible : Visibility.Collapsed;
+        if (!_stems.Visible)
+        {
+            LeftStemAction.IsDropDownOpen = RightStemAction.IsDropDownOpen = false;
+            return;
+        }
+        StemSwitch.IsOn = _stems.Enabled;
+        StemSwitch.IsEnabled = _stems.CanChoose(_stems.Toggle);
+        string help = Localize.Get(_stems.CurrentHelpKey);
+        RenderStemPicker(LeftStemAction, true, help);
+        RenderStemPicker(RightStemAction, false, help);
+        StemSaveError.Visibility = _stems.Failed ? Visibility.Visible : Visibility.Collapsed;
+        AutomationProperties.SetHelpText(StemSwitch, help);
+        ToolTipService.SetToolTip(StemSwitchRow, help);
+    }
+
+    private void RenderStemPicker(ComboBox picker, bool left, string currentHelp)
+    {
+        var current = _stems.Assignment;
+        bool canEdit = false;
+        for (int i = 0; i < picker.Items.Count; i++)
+        {
+            var item = (ComboBoxItem)picker.Items[i];
+            var next = current.WithSide(left, (StemAction)i);
+            bool available = _stems.CanChoose(next);
+            canEdit |= available;
+            item.Visibility = (StemAction)i == StemAction.Hearing && !_stems.SupportsHearing && next != current
+                ? Visibility.Collapsed : Visibility.Visible;
+            item.IsEnabled = next == current || available;
+            string? help = _stems.HelpKey(next) is string key ? Localize.Get(key) : null;
+            AutomationProperties.SetHelpText(item, help ?? "");
+            ToolTipService.SetToolTip(item, help);
+        }
+        picker.IsEnabled = canEdit;
+        picker.SelectedIndex = (int)(left ? current.Left : current.Right);
+        AutomationProperties.SetHelpText(picker, currentHelp);
+        ToolTipService.SetToolTip(picker, currentHelp);
+    }
+
+    private void RefreshStemShortcuts()
+    {
+        _sections.Capture();
+        RenderStemShortcuts();
+        _sections.AnimateChanges();
+    }
+
+    private void StemSwitch_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (StemSwitch.IsOn != _stems.Enabled) SaveStemShortcuts(_stems.Toggle);
+    }
+
+    private void StemAction_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (sender is not ComboBox { IsEnabled: true, SelectedIndex: >= 0 } picker) return;
+        var next = _stems.Assignment.WithSide(picker == LeftStemAction, (StemAction)picker.SelectedIndex);
+        if (next != _stems.Assignment) SaveStemShortcuts(next);
+    }
+
+    private async void SaveStemShortcuts(StemAssignment next)
+    {
+        if (_stems.Begin(next) is not { } edit) return;
+        RefreshStemShortcuts();
+        if (_client?.SetCompanionPreference(StemShortcutEdit.Key, edit.Value, edit.DeviceId, edit.RequestId) == true)
+            await Task.Delay(TimeSpan.FromSeconds(3));
+        if (!_stems.Fail(edit.RequestId)) return;
+        RefreshStemShortcuts();
+        _client?.RequestPreferences();
+    }
+
+    private void RevealSerial_Toggled(object sender, RoutedEventArgs e) =>
+        AboutSerial.Visibility = RevealSerialButton.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+
+    private void StopEditing()
+    {
+        HearingAidCard.StopEditing();
+        TransparencyCard.StopEditing();
+        AccommodationsCard.StopEditing();
+    }
 
     /// The events pipe dropped — surface it in the header.
     public void ShowWaitingForDaemon()
     {
         // Retire pending gestures before the next daemon can accept commands.
-        HearingAidCard.StopEditing();
-        TransparencyCard.StopEditing();
-        AccommodationsCard.StopEditing();
+        _preferences = new();
+        RefreshStemShortcuts();
+        StopEditing();
         VolumeCard.Update(new Snapshot());
         DeviceSettingsCard.Update(new Snapshot());
         NoiseControlCard.Update(new Snapshot());
@@ -342,6 +489,12 @@ public sealed partial class DevicePage : UserControl
         NearbyFinderCard.ResetSession();
         _ = StopNearbyCaseInformationAsync();
         Header.ShowWaitingForDaemon();
+        if (DongleHealthPresentation.UsesDongle(_snapshot))
+        {
+            HearingProtectionButton.Visibility = HealthDivider.Visibility = En352Group.Visibility = Visibility.Collapsed;
+            HealthSections.Visibility = HearingAidButton.Visibility;
+            if (_page == "protection") ShowPage("main");
+        }
     }
 
 
@@ -389,7 +542,7 @@ public sealed partial class DevicePage : UserControl
     public void SetDaemonReady(bool ready)
     {
         _daemonReady = ready;
-        if (!ready) NearbyFinderCard.Stop();
+        RefreshForeground();
         if (!ready) _caseInformationTarget = null;
         NearbyCaseCard.SetDaemonReady(ready);
         DeviceBody.IsEnabled = ready;
@@ -397,11 +550,17 @@ public sealed partial class DevicePage : UserControl
         Header.SetDaemonReady(ready);
     }
 
-    public void CompletePreference(DaemonEvent.CommandResult result) => FeaturesCard.CompletePreference(result);
+    public void CompletePreference(DaemonEvent.CommandResult result)
+    {
+        NearbyFinderCard.CompletePreference(result);
+        if (!result.Ok && result.Command == "companion_set_preference" && _stems.Fail(result.RequestId))
+            RefreshStemShortcuts();
+    }
 
     public void UpdatePreferences(CompanionPreferences preferences)
     {
-        FeaturesCard.UpdatePreferences(preferences);
+        _preferences = preferences;
+        RefreshStemShortcuts();
         BatteryCard.Update(_snapshot);
     }
 

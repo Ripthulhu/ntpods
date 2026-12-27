@@ -1,4 +1,5 @@
 using NTPods.WinUI.Ipc;
+using NTPods.WinUI.Services;
 
 namespace NTPods.WinUI.Controls;
 
@@ -13,14 +14,22 @@ internal sealed class SpatialPlaybackReturn
     internal bool Armed => _serial is not null;
     internal bool Waiting { get; private set; }
 
+    internal static bool Supports(DongleState d) => d.Selected && !d.Ambiguous &&
+        DeviceModels.Find(d.Health.Model) is { Family: "airpods_pro_3", HeadTracking: true };
+
+    internal static string? ReadySerial(DongleState d) => Supports(d) &&
+        d is { Present: true, Connected: true, UsbAudioAvailable: true, MicrophoneActive: false,
+            Serial: { Length: > 0 } serial, PairToken: > 0 } && ValidPair(d) ? serial : null;
+
+    private static bool ValidPair(DongleState d) => d.Session != 0 && d.PairedDeviceId is { Length: 12 } pair &&
+        pair.All(Uri.IsHexDigit) && pair.Any(c => c != '0') && !pair.Equals("FFFFFFFFFFFF", StringComparison.OrdinalIgnoreCase);
+
     internal void Arm(DongleState d)
     {
         Clear();
-        if (d.Serial is not { Length: > 0 } || d.PairedDeviceId is not { Length: 12 } pair ||
-            !pair.All(Uri.IsHexDigit) || !pair.Any(c => c != '0') ||
-            pair.Equals("FFFFFFFFFFFF", StringComparison.OrdinalIgnoreCase) || d.Session == 0) return;
+        if (d.Serial is not { Length: > 0 } || !ValidPair(d)) return;
         _serial = d.Serial;
-        _pair = pair;
+        _pair = d.PairedDeviceId;
         _session = d.Session;
     }
 
@@ -50,9 +59,9 @@ internal sealed class SpatialPlaybackReturn
             Waiting = true;
     }
 
-    internal bool Take(DongleState d, bool ready)
+    internal bool Take(DongleState d)
     {
-        if (!Waiting || !ready || d.Serial != _serial ||
+        if (!Waiting || ReadySerial(d) != _serial ||
             !string.Equals(d.PairedDeviceId, _pair, StringComparison.OrdinalIgnoreCase)) return false;
         // Only SPATIAL_READY can rearm this after the one relaunch succeeds.
         Clear();

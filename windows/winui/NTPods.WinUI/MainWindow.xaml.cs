@@ -8,6 +8,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Media;
+using Windows.System;
 using Windows.UI.ViewManagement;
 
 namespace NTPods.WinUI;
@@ -20,8 +21,9 @@ public sealed partial class MainWindow : Window
     private bool _entrancePending;
     private bool _closed;
     private bool _showingSettings;
+    private bool _active;
     private int _navigationVersion;
-    private ulong? _preferencesQueriedEpoch;
+    private (ulong Epoch, string? Pair)? _queriedPreferences;
 
     public MainWindow(DaemonClient client)
     {
@@ -30,6 +32,8 @@ public sealed partial class MainWindow : Window
         ElementCompositionPreview.GetElementVisual(SettingsView).Opacity = 0;
         DevicePageView.GettingFocus += (_, args) => { if (_showingSettings) args.TryCancel(); };
         SettingsView.GettingFocus += (_, args) => { if (!_showingSettings) args.TryCancel(); };
+        BackButton.KeyboardAccelerators.Add(new() { Key = VirtualKey.Left, Modifiers = VirtualKeyModifiers.Menu, ScopeOwner = SettingsView });
+        BackButton.KeyboardAccelerators.Add(new() { Key = VirtualKey.GoBack, ScopeOwner = SettingsView });
 
         WindowDisplay.Observe(this, RootGrid, () => FitWindow());
         RootGrid.Loaded += (_, _) =>
@@ -71,8 +75,14 @@ public sealed partial class MainWindow : Window
 
         FitWindow(opening: true);
         ApplyTitleBarTheme();
+        Activated += (_, args) =>
+        {
+            _active = args.WindowActivationState != WindowActivationState.Deactivated;
+            RefreshWindowActivity();
+        };
         AppWindow.Changed += (sender, e) =>
         {
+            if (e.DidVisibilityChange || e.DidSizeChange || e.DidPresenterChange) RefreshWindowActivity();
             if (e.DidVisibilityChange) DevicePageView.SetWindowVisible(sender.IsVisible && !_showingSettings);
             if (e.DidVisibilityChange && !sender.IsVisible)
             {
@@ -238,6 +248,7 @@ public sealed partial class MainWindow : Window
     private void OnClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
         args.Cancel = true;   // Keep the tray client alive when the window closes.
+        DevicePageView.SetWindowVisible(false);
         DevicePageView.StopNearbyFinder();
         FinishEntrance();
         FinishNavigation();
@@ -246,10 +257,15 @@ public sealed partial class MainWindow : Window
 
     // ---- Navigation --------------------------------------------------------
 
+    private void RefreshWindowActivity() =>
+        DevicePageView.SetWindowActive(!_closed && _active && !_showingSettings && AppWindow.IsVisible &&
+            AppWindow.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Minimized });
+
     private void ShowSettings(bool settings)
     {
         if (_showingSettings == settings) return;
         _showingSettings = settings;
+        RefreshWindowActivity();
         DevicePageView.SetWindowVisible(!settings && AppWindow.IsVisible);
         UpdatePairingAvailability();
         if (settings)
@@ -418,11 +434,15 @@ public sealed partial class MainWindow : Window
             DevicePageView.SetDaemonReady(ready);
             if (!ready)
             {
-                _preferencesQueriedEpoch = null;
+                _queriedPreferences = null;
                 DevicePageView.ShowWaitingForDaemon();
             }
-            else if (_preferencesQueriedEpoch != epoch && _client.RequestPreferences())
-                _preferencesQueriedEpoch = epoch;
+            else
+            {
+                // Pairing or attaching a dongle need not restart the daemon.
+                var target = (epoch, _lastSnapshot?.Dongle.PreferencePair);
+                if (_queriedPreferences != target && _client.RequestPreferences()) _queriedPreferences = target;
+            }
         });
     }
 }

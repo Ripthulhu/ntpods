@@ -13,6 +13,25 @@ internal static class TransparencyChecks
         check(!(original with { LeftEq = [] }).IsValid && !(original with { OwnVoice = float.NaN }).IsValid &&
             !(original with { OwnVoice = 1.1f }).IsValid && !(original with { RightEq = [0, 0, 0, 0, 0, 0, 0, 101] }).IsValid,
             "Incomplete or invalid Transparency records must not be writable.");
+        var board = new Snapshot { DeviceId = "dongle:4:2", Model = "A3063", Transparency = original };
+        var controls = new TransparencyEditState();
+        controls.Update(board, true);
+        check(!TransparencyEditState.CanEnable(board), "An unknown hearing mode blocks enabling Transparency.");
+        board.HearingAidEnabled = board.MediaAssistEnabled = false;
+        check(TransparencyEditState.CanEnable(board) && !controls.CanTune(board), "Only the master is available while off.");
+        controls.Edit(original with { Enabled = true });
+        check(controls.CanTune(board), "Turning on Transparency unlocks the sliders.");
+        board.MediaAssistEnabled = true;
+        check(!controls.CanTune(board), "An incompatible hearing mode blocks adjustments.");
+        board.Model = "A2083";
+        check(controls.CanTune(board), "The original Pro has no hearing mode requirement.");
+        board.Dongle.PairToken++;
+        controls.Update(board, true);
+        check(!controls.Dirty && !controls.CanTune(board), "Identical settings on a different pair cannot inherit edits.");
+        controls.Edit(original with { Enabled = true });
+        board.Dongle.Serial = "replacement";
+        controls.Update(board, true);
+        check(!controls.Dirty && !controls.CanTune(board), "A replacement board cannot inherit edits.");
         var asymmetric = original with { LeftAmplification = -1, RightAmplification = 1 };
         check(TransparencyTuning.Amplification(asymmetric) == -1 && TransparencyTuning.Balance(asymmetric) == 2 &&
             !TransparencyTuning.CanEditCombined(asymmetric),
@@ -154,16 +173,30 @@ internal static class TransparencyChecks
         edit.Update(s, true);
         check(!edit.Dirty && !edit.Sending && edit.Draft!.SameValues(changed),
             "A failed live write discards queued edits rather than retrying stale complete records.");
-        s.TransparencyError = null;
-        edit.Update(s, true);
         edit.Edit(latest);
         edit.Begin(s, writing: true);
         edit.Edit(latest with { OwnVoice = 1 });
+        s.TransparencyError = null;
+        s.TransparencyPending = true;
+        edit.Update(s, true);
+        check(edit.Sending && edit.Dirty && edit.Draft?.OwnVoice == 1,
+            "Clearing a previous error as the retry starts must preserve the latest slider adjustment.");
+        s.TransparencyPending = false;
         s.Transparency = latest;
         s.TransparencyError = "Verification failed after write.";
         edit.Update(s, true);
         check(!edit.Dirty && !edit.Sending && edit.Draft!.SameValues(latest),
             "A matching record with a failed transaction cannot authorize a queued successor.");
+        edit.Edit(changed);
+        edit.Begin(s, writing: true);
+        edit.Edit(changed with { LeftConversationBoost = true, RightConversationBoost = true });
+        s.TransparencyError = null;
+        edit.Update(s, true);
+        check(edit.Dirty && edit.Sending, "A new gesture survives clearing the last failure.");
+        s.TransparencyError = "Verification failed after write.";
+        edit.Update(s, true);
+        check(!edit.Dirty && !edit.Sending && edit.Draft!.SameValues(latest),
+            "An identical new failure after a clear must cancel the toggle without waiting for a timeout.");
         Console.WriteLine("Custom Transparency edit checks passed.");
     }
 }

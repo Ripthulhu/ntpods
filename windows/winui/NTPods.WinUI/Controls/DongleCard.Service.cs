@@ -1,5 +1,6 @@
 using System.IO;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using NTPods.WinUI.Services;
 using Windows.Storage.Pickers;
@@ -27,7 +28,7 @@ public sealed partial class DongleCard
         if (!_updating && _checkedTarget != current && (_offer?.CanVerify != true || current != null && !_checkedTarget!.SamePair(current)))
             _offer = null;
         var reply = _offer;
-        var versions = reply?.Versions;
+        var versions = _checkedTarget == current ? reply?.Versions : null;
         FirmwareVersions.Visibility = versions is { Length: > 0 } ? Visibility.Visible : Visibility.Collapsed;
         if (versions is { Length: > 0 })
             FirmwareVersions.Text = string.Join("\n", versions.Select(v => v.Staged is null ?
@@ -46,10 +47,20 @@ public sealed partial class DongleCard
         if (action) InstallFirmware.Content = S(reply!.CanVerify ? "Verify" : reply.Retry ? "Retry" : "Install", reply.Build!);
         bool pro3 = _state.Health is { Model: "A3063" or "A3064" or "A3065", Firmware: "9B47" };
         FullCharge.Visibility = ProfileFiles.Visibility = pro3 ? Visibility.Visible : Visibility.Collapsed;
-        FullCharge.IsEnabled = SaveProfile.IsEnabled = CompareProfile.IsEnabled = ready && connected && idle;
-        GameBuffer.IsEnabled = MicTiming.IsEnabled = ready && connected;
-        RestartStream.IsEnabled = ready && connected && !_state.MicrophoneActive &&
-            (_state.Streaming || _state.Health.Audio is { Streaming: true });
+        SaveProfile.IsEnabled = CompareProfile.IsEnabled = ready && connected && idle;
+        RenderTool(GameBuffer);
+        RenderTool(MicTiming);
+        RenderTool(RestartStream);
+        RenderTool(FullCharge);
+
+        void RenderTool(Button button)
+        {
+            var reason = DongleService.ToolBlockReason(_state, (string)button.Tag);
+            button.IsEnabled = ready && connected && reason == null;
+            string? help = reason == null ? null : S(reason);
+            ToolTipService.SetToolTip(button, help);
+            AutomationProperties.SetHelpText(button, help ?? "");
+        }
     }
 
     private void FirmwarePart_Changed(object sender, SelectionChangedEventArgs args)
@@ -195,13 +206,20 @@ public sealed partial class DongleCard
                 if (string.IsNullOrEmpty(path)) return;
             }
             if (target != CurrentTarget || _state.Pending || DongleHealthPresentation.Busy(_state.Health) ||
-                action is "charge" or "backup" or "compare" && !DongleService.Idle(_state))
+                action is "backup" or "compare" && !DongleService.Idle(_state))
             {
                 ServiceStatus.Text = S("Changed");
                 return;
             }
+            if (action is "buffer" or "restart" or "mic" or "charge" &&
+                DongleService.ToolBlockReason(_state, action, buffer.HasValue) is { } reason)
+            {
+                ServiceStatus.Text = S(reason);
+                return;
+            }
             var response = await DongleService.RunAsync(target, action, false, null, _ => { }, buffer, path);
-            ServiceStatus.Text = response.Counts is { } counts ? S(response.Status, counts.Cast<object>().ToArray()) :
+            ServiceStatus.Text = action == "restart" && response.Status == "Busy" ? S("RestartHelp") :
+                response.Counts is { } counts ? S(response.Status, counts.Cast<object>().ToArray()) :
                 response.Buffer is int ms ? S(response.Status, ms) : S(response.Status);
         }
         catch (Exception) { ServiceStatus.Text = S("Failed"); }

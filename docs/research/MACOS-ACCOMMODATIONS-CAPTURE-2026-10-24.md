@@ -49,7 +49,7 @@ occurred earlier than its visually isolated pass.
 Custom Transparency's 104-byte record contains the five shown sliders and
 Conversation Boost. Own Voice Amplification is float32 LE at offset 100, with
 native centre 0.5. Its exact layout and write/readback rules are in the
-[control reference](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#att-settings).
+[control reference](../WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#att-settings).
 The isolated scalar changes also distinguish the native Balance conversion:
 frame 12509 increases both amplification slots equally, while frame 12561
 increases only the right slot. Frames 12701 and 12745 show the corresponding
@@ -103,7 +103,7 @@ wizard capture. The earlier Windows preview's automatic confirmation refresh
 also tore down playback; that was application behavior, not a demonstrated PME
 requirement. The revised native Windows and Android paths keep the connection
 and distinguish Sent from device-reported confirmation; see the
-[control reference](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#pme-record-aacp-0x53).
+[control reference](../WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#pme-record-aacp-0x53).
 
 ### Audiogram from an explicitly selected stored profile
 

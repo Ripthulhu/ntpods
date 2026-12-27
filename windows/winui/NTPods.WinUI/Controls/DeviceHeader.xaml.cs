@@ -83,7 +83,8 @@ public sealed partial class DeviceHeader : UserControl
         ConnectedDot.Visibility = s.AudioOutputReady && !_linkStale ? Visibility.Visible : Visibility.Collapsed;
         StaleDot.Visibility = _linkStale ? Visibility.Visible : Visibility.Collapsed;
         ConnectButton.Content = Localize.Get(_linkStale ? "Action_Repair" : "HeaderConnectBtn.Content");
-        ConnectButton.Visibility = dongle && s.Dongle.Selected && (!s.Connected || _linkStale || !s.AudioOutputReady) ? Visibility.Visible : Visibility.Collapsed;
+        ConnectButton.Visibility = dongle && SelectedDevicePresentation.SupportsDongleConnect(s.Dongle) &&
+            (!s.Connected || _linkStale || !s.AudioOutputReady) ? Visibility.Visible : Visibility.Collapsed;
         ConnectButton.IsEnabled = _daemonReady && (!dongle || SelectedDevicePresentation.ConnectCommand(_source) is not null);
         // Repair must remain available when Windows is connected but the AAP link is stale.
         RenameBtn.Visibility = !dongle && s.Connected ? Visibility.Visible : Visibility.Collapsed;

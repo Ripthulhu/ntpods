@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'dongle'))
 import airpods_update as update
 import airpods_update_usb as usb
 from airpods_update_usb import RequestRejected, UpdateTransport
-from test_airpods_uarp import Fixture, OLD, TARGET, ZERO, image
+from test_airpods_uarp import CaseFixture, Fixture, OLD, TARGET, ZERO, case_image, image
 
 
 def components(left='8B34', right='8B34', *, staged=None):
@@ -297,6 +297,22 @@ class WindowsUpdateTest(unittest.TestCase):
         session.install.assert_called_once()
         reconnect.assert_called_once_with(self.target, timeout_s=1200)
         new.close.assert_called_once()
+
+    def test_declined_case_apply_stays_terminal_if_transport_close_fails(self):
+        family = update.airpods_catalog.FAMILIES[3]
+        asset = SimpleNamespace(build='9B47')
+        radio = CaseFixture(family, None)
+        radio.state[family.case] = OLD, TARGET
+        radio.apply_disposition = 2
+        radio.open, radio.close = Mock(), Mock(side_effect=OSError('CLOSE failed'))
+        with radio.clock(), patch.object(update, 'UpdateTransport', return_value=radio), \
+                patch.object(update.airpods_catalog, 'verified_firmware', return_value=case_image(family)), \
+                self.assertRaisesRegex(OSError, 'CLOSE failed'):
+            update.install_checked(self.device, self.target, {}, family, asset, case_only=True, progress=Mock())
+        self.assertEqual([(17, b'')], radio.writes(10))
+        self.target.connection_id += 1
+        reports = {family.case: SimpleNamespace(route=17, active='8B41', staged=asset.build)}
+        self.assertEqual('pending', update.case_attempt(self.target, reports, family, asset.build))
 
     def test_bad_archive_never_opens_bulk_transport(self):
         session = Mock()

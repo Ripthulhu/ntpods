@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using NTPods.WinUI.Ipc;
+using NTPods.WinUI.Services;
 
 namespace NTPods.WinUI.Controls;
 
@@ -72,9 +73,15 @@ internal static class LiveDeviceChoices
 {
     public static uint? Hold(int left, int right) => left is 0 or 1 && right is 0 or 1
         ? ((left == 0 ? 5u : 1u) << 8) | (right == 0 ? 5u : 1u) : null;
-    public static int HoldIndex(uint? value, bool right) => value is uint raw
+    public static int HoldIndex(uint? value, bool right) => value is uint raw && DeviceSettingStatus.CurrentValue(0x16, raw).HasValue
         ? ((raw >> (right ? 0 : 8)) & 0xFF) switch { 5 => 0, 1 => 1, _ => -1 } : -1;
-    public static uint? NoiseCycle(uint mask) => mask <= 15 && System.Numerics.BitOperations.PopCount(mask) >= 2 ? mask : null;
+    public static (bool Left, bool Right) HoldSides(uint? value, bool right) =>
+        HoldIndex(value, !right) < 0 ? (true, true) : (!right, right);
+    public static uint SupportedNoiseCycle(Snapshot state) =>
+        6u | (DeviceSettingStatus.AllowOffEnabled(state) && !state.DeviceControlsPending.ContainsKey(Feature.AllowOff) ? 1u : 0u) |
+        (DeviceModels.Adaptive(state) ? 8u : 0u);
+    public static uint? NoiseCycle(uint mask, uint supported = 15) =>
+        (mask & ~supported) == 0 && System.Numerics.BitOperations.PopCount(mask) >= 2 ? mask : null;
     public static bool CanToggleNoiseMode(uint mask, int index) =>
         (mask & (1u << index)) == 0 || NoiseCycle(mask & ~(1u << index)) is not null;
 }

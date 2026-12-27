@@ -106,6 +106,19 @@ internal static class UiInteractionChecks
         board.OutputVolume = new() { Percent = 55, Muted = true };
         check(board.OutputVolume.Muted && SetDongleVolumeCmd.For(board, muted: false) is { Muted: false },
             "A muted physical output preserves its level and can be unmuted explicitly.");
+        board.Health.AudioOwned = true;
+        board.Streaming = board.UsbPlayback = true;
+        volume.Update(55, true, board.PcPlaybackOwned);
+        volume.BeginInteraction();
+        volume.Request(75);
+        board.UsbPlayback = false;
+        board.PhoneConnected = true;
+        volume.Update(55, true, board.PcPlaybackOwned);
+        check(volume.Displayed == 75, "A connected phone alone is not a handoff.");
+        board.Health.Audio = new() { Streaming = true, Input = 2 };
+        volume.Update(55, true, board.PcPlaybackOwned);
+        check(!volume.Request(80) && volume.Displayed == 55, "An active phone relay retires a PC drag even with dongle ownership.");
+        volume.EndInteraction();
         board.PairToken = 0;
         check(!board.HasOutputVolume && SetDongleVolumeCmd.For(board, muted: false) is null,
             "A reconnect cannot unmute before it identifies the selected pair.");
@@ -175,6 +188,20 @@ internal static class UiInteractionChecks
         volume.Update(30, false);
         check(volume.Displayed == 30 && volume.Requested is null && !volume.Interacting,
             "Disconnect must discard the gesture instead of replaying it after reconnect.");
+
+        volume.Update(30, true, owned: true);
+        check(!volume.Request(90), "Reconnect must not carry a drag across the offline interval.");
+        volume.EndInteraction();
+        volume.BeginInteraction();
+        volume.Request(80);
+        volume.Update(30, true, owned: null);
+        check(volume.Displayed == 80, "Unknown ownership alone must not interrupt a drag.");
+        volume.Update(30, true, owned: false);
+        check(!volume.Request(90) && volume.Displayed == 30, "A handoff retires the drag even if the endpoint level is unchanged.");
+        volume.EndInteraction();
+        check(volume.Request(40), "A new gesture may explicitly adjust the idle PC endpoint.");
+        volume.Update(30, true, owned: true);
+        check(volume.Requested is null && volume.Displayed == 30, "Returning PC audio must not revive the idle edit.");
 
         var normal = TrayMenuLayout.Fit(1900, 1030, 260, 440, 0, 0, 1920, 1040);
         check(normal == (1660, 590, 260, 440), "A normal tray menu retains its position above the tray.");

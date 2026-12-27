@@ -11,6 +11,7 @@ static void Check(bool condition, string message)
 
 UiInteractionChecks.Run(Check);
 ReceiverHistoryChecks.Run(Check);
+HeartRateLeaseChecks.Run(Check);
 AppleNavigationChecks.Run(Check);
 AppSettingsChecks.Run(Check);
 PairingChecks.Run(Check);
@@ -73,6 +74,7 @@ HardwareDiagnosticsChecks.Run(Check);
 IslandTakeoverChecks.Run(Check);
 IslandActivityChecks.Run(Check);
 IslandBatteryChecks.Run(Check);
+IslandLifecycleChecks.Run(Check);
 NearbyFinderChecks.Run(Check);
 DultCaseChecks.Run(Check);
 CaseInformationChecks.Run(Check);
@@ -131,7 +133,9 @@ foreach (byte id in new byte[] { 0x01, 0x0A, 0x1A, 0x23, 0x31, 0x40 })
         DeviceSettingStatus.DisplayValue(unreported, id) is null,
         $"Known Pro 3 setting {id:X2} can be explicitly chosen without pretending it was reported.");
 Check(!DeviceSettingStatus.CanChoose(unreported, 0x1F), "Unreported tone volume keeps its readback requirement.");
-Check(!DeviceSettingStatus.CanEdit(unreported, 0x16), "A single stem cannot be edited without the other action.");
+Check(DeviceSettingStatus.CanEdit(unreported, 0x16) && DeviceSettingStatus.DisplayValue(unreported, 0x16) is null &&
+    LiveDeviceChoices.Hold(0, -1) is null && LiveDeviceChoices.Hold(0, 1) == 0x0501,
+    "Without a hold report both actions must be chosen before sending the pair.");
 unreported.DeviceControlsRequested[0x16] = 0x0500;
 Check(!DeviceSettingStatus.CanEdit(unreported, 0x16), "A partial saved hold pair is unusable.");
 unreported.DeviceControlsRequested[0x16] = 0x0501;

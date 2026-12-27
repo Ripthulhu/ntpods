@@ -15,7 +15,7 @@ public sealed partial class VolumeCard : UserControl
 
     private bool _applying;
     private bool _muted;
-    private ulong? _epoch;
+    private ulong _epoch;
     private DongleState? _dongle;
     private string _deviceId = "";
     private readonly VolumeEditState _edit = new();
@@ -45,14 +45,13 @@ public sealed partial class VolumeCard : UserControl
     {
         _dongle = DongleHealthPresentation.UsesDongle(s) ? s.Dongle : null;
         string id = _dongle is { } d ? $"dongle:{d.Serial}:{d.Session}:{d.Generation}:{d.PairToken}" : s.DeviceId;
-        var epoch = Client?.SessionEpoch;
         bool enabled = Client?.IsReady == true && (_dongle?.HasOutputVolume ?? s.Connected);
-        if (!enabled || _deviceId != id || _epoch != epoch) _edit.RetireRoute();
+        if (_deviceId != id || _epoch != s.SessionEpoch) _edit.RetireRoute();
         _deviceId = id;
-        _epoch = epoch;
+        _epoch = s.SessionEpoch;
         IsEnabled = enabled;
         _muted = _dongle is null ? s.Muted : _dongle.OutputVolume?.Muted == true;
-        _edit.Update(_dongle is null ? s.Volume : _dongle.OutputVolume?.Percent ?? 0, IsEnabled);
+        _edit.Update(_dongle is null ? s.Volume : _dongle.OutputVolume?.Percent ?? 0, IsEnabled, _dongle?.PcPlaybackOwned);
         if (_edit.Requested is null) _timeout.Stop();
         if (render) Render();
     }
@@ -78,7 +77,7 @@ public sealed partial class VolumeCard : UserControl
         byte value = (byte)Math.Clamp(Math.Round(e.NewValue), 0, 100);
         if (!_edit.Request(value)) { Render(); return; }
         object? command = _dongle is null ? new SetVolumeCmd { Percent = value } : SetDongleVolumeCmd.For(_dongle, percent: value);
-        if (command is null || _epoch != Client?.SessionEpoch || Client?.Send(command) != true) _edit.RetireRoute();
+        if (command is null || Client?.Send(command, _epoch) != true) _edit.RetireRoute();
         ArmTimeout();
         Render();
     }
@@ -104,6 +103,8 @@ public sealed partial class VolumeCard : UserControl
     private void Mute_Click(object sender, RoutedEventArgs e)
     {
         object? command = _dongle is null ? new ToggleMuteCmd() : SetDongleVolumeCmd.For(_dongle, muted: MuteToggle.IsChecked == true);
-        if (command is null || _epoch != Client?.SessionEpoch || Client?.Send(command) != true) Render();
+        if (IsEnabled && command is not null) Client?.Send(command, _epoch);
+        // Enqueueing the request does not confirm that Windows muted this route.
+        Render();
     }
 }

@@ -1,7 +1,7 @@
 # Tahoe audio protocol findings
 
 The Windows comparisons in this capture refer to the earlier host encoder.
-For current playback see [the Pico audio path](WINDOWS-AIRPODS-AUDIO-PROTOCOL.md).
+For current playback see [the Pico audio path](../WINDOWS-AIRPODS-AUDIO-PROTOCOL.md).
 
 Evidence: AirPods Pro 3 firmware 9A348, Tahoe 26.7.1 (25G241), and the Intel
 AX200 VM in the [capture guide](MACOS-PROTOCOL-CAPTURE.md). The 2026-10-12 traces
@@ -251,7 +251,7 @@ application by the earbuds nor restoration of their original setting.
 
 PFC A2DP descriptor `0x12` reports delay as LE16 tenths of a millisecond.
 Three case/wear connections contain complete PFC setup; frame 927 in the first
-carries `12 02 DC 05` (150 ms). See the [PFC reference](APPLE-FAST-CONNECT.md#a2dp-descriptors)
+carries `12 02 DC 05` (150 ms). See the [PFC reference](../APPLE-FAST-CONNECT.md#a2dp-descriptors)
 for decoder addresses, byte order, the shared AVDTP latency setter and sources.
 NTPods uses ordinary negotiated AVDTP reporting.
 

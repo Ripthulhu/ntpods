@@ -11,6 +11,7 @@ namespace NTPods.WinUI.Controls;
 public sealed partial class EqualizerCard : UserControl
 {
     public DaemonClient? Client { get; set; }
+    public Func<object, bool>? SendCommand { get; set; }
     private Snapshot _snapshot = new();
     private bool _applying = true;
     private readonly EqualizerEditState _edit = new();
@@ -51,31 +52,31 @@ public sealed partial class EqualizerCard : UserControl
         if (_ready) Flush();
     }
 
-    private static bool Supported(Snapshot s) => DeviceModels.CustomEq(s);
+    private bool Supported(Snapshot s) => SendCommand is not null && DongleHealthPresentation.ShowDongleEq(s);
 
-    private static bool Available(Snapshot s) => s.Connected && !s.LinkStale && Supported(s);
+    private bool Available(Snapshot s) => Supported(s) && !s.Dongle.MicrophoneActive &&
+        (s.EqPending is not null || !DongleHealthPresentation.Busy(s.Dongle.Health));
 
     private void Render()
     {
         var s = _snapshot;
         bool supported = Supported(s);
-        bool available = Available(s);
-        LowSlider.IsEnabled = available;
-        MidSlider.IsEnabled = available;
-        HighSlider.IsEnabled = available;
-        // An unsubmitted slider edit belongs to the user, even as battery updates arrive.
-        if (_edit.Displayed is { } eq)
+        bool available = Available(s) && Client?.IsReady == true;
+        LowSlider.IsEnabled = MidSlider.IsEnabled = HighSlider.IsEnabled = available;
+        var eq = _edit.Displayed ?? EqualizerEditState.Recommended;
+        _applying = true;
+        try
         {
-            _applying = true;
             LowSlider.Value = eq.Low;
             MidSlider.Value = eq.Mid;
             HighSlider.Value = eq.High;
-            _applying = false;
         }
+        finally { _applying = false; }
         RecommendedButton.IsEnabled = available;
         string status = Localize.Get(!s.Connected ? "DeviceSetting.Disconnected" :
             s.LinkStale ? "DeviceSetting.Stale" :
             !supported ? "Equalizer.Unsupported" :
+            !available && SendCommand is not null ? s.Dongle.MicrophoneActive ? "DeviceControls.RefreshHint" : "Dongle_Busy" :
             _edit.Dirty ? "DeviceSetting.Unsent" :
             s.EqPending is not null || _edit.Requested is not null ? "DeviceSetting.Pending" :
             s.Eq is null ? "Equalizer.Unknown" :
@@ -85,11 +86,12 @@ public sealed partial class EqualizerCard : UserControl
         StatusText.Text = showPreset
             ? Localize.Get(displayed!.Mode == 1 ? "Equalizer.RecommendedActive" : "Equalizer.CustomActive") : "";
         StatusText.Visibility = showPreset ? Visibility.Visible : Visibility.Collapsed;
-        AutomationProperties.SetHelpText(EqualizerExpander, status);
+        AutomationProperties.SetHelpText(this, status);
+        AutomationProperties.SetHelpText(RecommendedButton, status);
         AutomationProperties.SetHelpText(LowSlider, status);
         AutomationProperties.SetHelpText(MidSlider, status);
         AutomationProperties.SetHelpText(HighSlider, status);
-        ToolTipService.SetToolTip(EqualizerExpander, available && !_edit.Dirty && s.EqPending is null && _edit.Requested is null && showPreset ? null : status);
+        ToolTipService.SetToolTip(this, available && !_edit.Dirty && s.EqPending is null && _edit.Requested is null && showPreset ? null : status);
         ValuesText.Text = Localize.Get("Equalizer.Values", (int)LowSlider.Value, (int)MidSlider.Value, (int)HighSlider.Value);
     }
 
@@ -105,8 +107,7 @@ public sealed partial class EqualizerCard : UserControl
     private void Recommended_Click(object sender, RoutedEventArgs e)
     {
         if (!RecommendedButton.IsEnabled || Client is null) return;
-        var requested = new Equalizer { Mode = 1, Low = 50, Mid = 50, High = 50 };
-        _edit.Edit(requested);
+        _edit.Edit(EqualizerEditState.Recommended);
         _debounce.Stop();
         _ready = true;
         Flush();
@@ -119,7 +120,9 @@ public sealed partial class EqualizerCard : UserControl
             _owner != LiveSettingScope.For(_snapshot, Client.SessionEpoch) || _edit.Take() is not { } requested) return;
         _requestTimeout.Stop();
         _requestTimeout.Start();
-        if (!Client.Send(new SetEqCmd { Mode = requested.Mode, Low = requested.Low, Mid = requested.Mid, High = requested.High }))
+        if (_snapshot.Eq is not { } expected || SendCommand?.Invoke(new SetDongleEqCmd {
+            DeviceId = _snapshot.DeviceId, PairToken = _snapshot.Dongle.PairToken,
+            Expected = expected, Requested = requested }) != true)
             _edit.Cancel();
         Render();
     }

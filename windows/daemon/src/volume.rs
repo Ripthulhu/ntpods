@@ -54,38 +54,33 @@ fn dongle_adapter(instance: &str) -> bool {
         })
 }
 
-/// A single dongle render endpoint must also be the current default output.
-pub(crate) fn default_dongle_output() -> windows::core::Result<IMMDevice> {
+fn selected_dongle_output(
+    serial: &str, default_id: &str, output_id: Option<&str>, owner: Option<&str>,
+) -> bool {
+    output_id == Some(default_id) && owner.is_some_and(|id| id.eq_ignore_ascii_case(serial))
+}
+
+/// The only active dongle output must be both the default and the selected board.
+pub(crate) fn default_dongle_output(serial: &str) -> windows::core::Result<IMMDevice> {
     unsafe {
         let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let default = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
         let default_id = endpoint_id(&default).ok_or_else(|| Error::from(E_FAIL))?;
         let devices = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
-        let mut matching = Vec::new();
+        let mut matching = None;
         for index in 0..devices.GetCount()? {
             let device = devices.Item(index)?;
-            if adapter_instance(&enumerator, &device).is_ok_and(|instance| dongle_adapter(&instance)) {
-                matching.push(device);
+            let Ok(instance) = adapter_instance(&enumerator, &device) else { continue };
+            if dongle_adapter(&instance) {
+                if matching.is_some() || !selected_dongle_output(
+                    serial, &default_id, endpoint_id(&device).as_deref(), adapter_serial(&instance).as_deref(),
+                ) {
+                    return Err(Error::from(E_FAIL));
+                }
+                matching = Some(device);
             }
         }
-        if matching.len() == 1 && endpoint_id(&matching[0]).as_deref() == Some(&default_id) {
-            Ok(matching.pop().unwrap())
-        } else {
-            Err(Error::from(E_FAIL))
-        }
-    }
-}
-
-pub(crate) fn player_owns_dongle_output(player: &str) -> bool {
-    default_dongle_output().is_ok_and(|selected| player_owns_device(selected, player))
-}
-
-pub(crate) fn default_dongle_output_id(serial: &str) -> Option<String> {
-    let output = default_dongle_output().ok()?;
-    unsafe {
-        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-        let adapter = adapter_instance(&enumerator, &output).ok()?;
-        adapter_serial(&adapter)?.eq_ignore_ascii_case(serial).then(|| endpoint_id(&output)).flatten()
+        matching.ok_or_else(|| Error::from(E_FAIL))
     }
 }
 
@@ -341,11 +336,7 @@ pub fn render_activity(address: Option<u64>) -> windows::core::Result<bool> {
     render_activity_on(output_device_for(address)?)
 }
 
-pub(crate) fn dongle_render_activity() -> windows::core::Result<bool> {
-    render_activity_on(default_dongle_output()?)
-}
-
-fn render_activity_on(device: IMMDevice) -> windows::core::Result<bool> {
+pub(crate) fn render_activity_on(device: IMMDevice) -> windows::core::Result<bool> {
     unsafe {
         let manager = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)?;
         let sessions = manager.GetSessionEnumerator()?;
@@ -386,11 +377,7 @@ fn is_application_session(result: windows::core::HRESULT) -> bool {
 
 /// Bind an SMTC player to this output before an automatic transfer pauses it.
 /// Ambiguous players or the same application rendering elsewhere are refused.
-pub(crate) fn player_owns_output(address: u64, player: &str) -> bool {
-    output_device_for(Some(address)).is_ok_and(|selected| player_owns_device(selected, player))
-}
-
-fn player_owns_device(selected: IMMDevice, player: &str) -> bool {
+pub(crate) fn player_owns_device(selected: IMMDevice, player: &str) -> bool {
     (|| -> windows::core::Result<bool> {
         let selected_id = endpoint_id(&selected).ok_or_else(|| Error::from(E_FAIL))?;
         unsafe {
@@ -626,8 +613,12 @@ impl ConvDuck {
             }
             update_duck_for_route_policy(&mut self.active, status, &self.policy, current);
         } else {
+            if status == 10 {
+                // Drop the pause ticket before touching the endpoint so a later 9 cannot resume it.
+                self.paused = None;
+            }
             update_duck_policy(&mut self.active, status, &self.policy, || None);
-            if matches!(status, 4 | 6 | 7 | 8 | 9) {
+            if matches!(status, 4 | 6..=10) {
                 self.speaking_output = None;
                 self.finish_pause();
             }
@@ -850,7 +841,7 @@ fn update_duck_policy<E: DuckVolume>(
     find_endpoint: impl FnOnce() -> Option<E>,
 ) {
     match status {
-        4 | 6 | 7 | 8 | 9 => {
+        4 | 6..=10 => {
             restore_duck(active);
             return;
         }
@@ -954,6 +945,16 @@ fn override_duck<E: DuckVolume>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn auto_pause_requires_the_selected_board_even_when_another_is_the_only_default() {
+        let matches = |id, owner| super::selected_dongle_output("board-a", "default", id, owner);
+        assert!(matches(Some("default"), Some("BOARD-A")));
+        assert!(!matches(Some("default"), Some("board-b")));
+        assert!(!matches(Some("default"), None));
+        assert!(!matches(Some("other"), Some("board-a")));
+        assert!(!matches(None, Some("board-a")));
+    }
+
     #[test]
     fn dongle_output_identity_uses_composite_serial_not_interface_location_or_another_product() {
         assert_eq!(super::dongle_parent_serial(r"USB\VID_CAFE&PID_4015\BOARD123"), Some("BOARD123"));
@@ -1611,7 +1612,7 @@ mod tests {
 
     #[test]
     fn every_end_status_restores_and_releases_the_saved_endpoint() {
-        for status in [4, 6, 7, 8, 9] {
+        for status in [4, 6, 7, 8, 9, 10] {
             let endpoint = Endpoint::new(0.6);
             let mut active = None;
             update_duck(&mut active, 1, 25, || Some(endpoint.clone()));
@@ -1620,6 +1621,32 @@ mod tests {
             });
             assert_eq!(endpoint.level.get(), 0.6, "status {status}");
             assert!(active.is_none());
+        }
+    }
+
+    #[test]
+    fn conversation_cancellation_releases_only_the_owned_level_once() {
+        for manual in [false, true] {
+            let endpoint = Endpoint::new(0.8);
+            let mut active = None;
+            update_duck(&mut active, 1, 25, || Some(endpoint.clone()));
+            update_duck(&mut active, 2, 25, || None);
+            let reduced = endpoint.level.get();
+            for status in [5, 11] {
+                update_duck(&mut active, status, 25, || None);
+                assert_eq!(endpoint.level.get(), reduced);
+                assert!(active.is_some());
+            }
+            if manual {
+                endpoint.level.set(0.4);
+            }
+            let before = endpoint.writes.borrow().len();
+            for status in [10, 10, 9, 2] {
+                update_duck(&mut active, status, 25, || panic!("cannot acquire an endpoint"));
+                assert!(active.is_none());
+                assert_eq!(endpoint.level.get(), if manual { 0.4 } else { 0.8 });
+                assert_eq!(endpoint.writes.borrow().len(), before + usize::from(!manual));
+            }
         }
     }
 

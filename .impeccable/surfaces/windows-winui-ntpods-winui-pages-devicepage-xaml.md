@@ -58,8 +58,10 @@ device controls. Keep the listening rail outside the grouped cards.
 Omit unsupported features. Place microphone, sensors and checks below
 the listening controls. Keep one instance of each
 control and preserve its pending and cleanup behavior. Use real subpages with a
-round Back action and centered title. The header gear opens app settings in one
-step.
+round Back action and centered title. Back and its keyboard shortcuts restore
+the previous control and scroll position. Changing boards or pairs clears that
+history. Show the microphone side on Microphone Mode when known. The header
+gear opens app settings in one step.
 The dongle shows the pair name in the header, with the editable Name row reserved
 for routes that support renaming. App Settings starts with appearance and local
 preferences.
@@ -82,10 +84,16 @@ valid choice for the next write. Numeric edits commit only complete, valid value
 Preserve untouched settings from the current pair's confirmed profile; retire
 queued edits on failure, a changed pair or connection. Loading a report never writes it.
 
-Reuse Hearing Aid, Headphone Accommodations and Hardware checks through their
-subpages for USB dongles. Prefer a connected native session; otherwise use the dongle's own
-reported model and session, without exposing unrelated native controls. Changing
+Show EN 352 Protection when the selected Pro 3 pair reports it. Over USB
+on Pro 2 and Pro 3, show Refresh until Loud Sound Reduction has a current
+reading. Disable read-only values and wait for confirmed changes.
+Use the selected dongle’s model and session for Hearing Aid, Headphone
+Accommodations and Hardware checks. Changing
 the USB target clears drafts and confirmations. Keep the experimental opt-in.
+Place Swipe to control amplification under Hearing Aid. Enable the switch
+only with Hearing Aid on and a valid swipe report from the selected pair.
+Keep playback volume swipes separate. Show the last sent choice until a
+fresh report or disconnect, with confirmation status in accessible help.
 
 The existing dongle group owns the native board picker. Show it for multiple
 boards or a missing selected board, retaining selection by serial across USB
@@ -109,9 +117,10 @@ including across fresh sessions. Send user changes live. Show the last successfu
 choice without a routine warning or reconnect, keeping it separate from device
 readback. Fresh reports supersede it; a changed connection discards it.
 Omit unverified Customize Audio and Play Sample actions.
-Equalizer labels follow the displayed live selection while pending; device
-confirmation stays in accessibility help and tooltips. Use the shared 12-DIP
-helper size for its description, preset label and band summary.
+On USB, show Equalizer only for a supported pair with a current EQ report.
+Open directly to the sliders. Keep the preset label in sync with the displayed
+bands and confirmation in accessibility help and tooltips. Use 12-DIP helper
+text for the description, preset and band summary.
 
 Transparency uses an independent master group, five independent slider groups
 (Amplification, Balance, Tone, Ambient Noise Reduction and Own Voice Amplification),
@@ -173,13 +182,15 @@ its requested scan. Inhibit discovery during microphone capture and shutdown.
 
 ## Checks
 
-Find nearby is a collapsed native expander with explicit Start and Stop. Show
-verified signal strength and trend for the selected pair, with last-heard age.
-Dim the retained signal when reports become stale; do not show distance, direction,
-or lost-device claims. Stop the view's search on collapse, navigation, window hide,
-unload, pair change or daemon loss. Opening the card must never start scanning or
-take over audio. Reuse native controls and the existing expander motion in every
-theme, including high contrast and reduced motion.
+Open Find nearby for a selected pair with the AirPods connected and disconnected.
+Search starts on entry without playing sound or taking over audio. Check the
+AirPods and case separately. An earbud report cannot identify the case or refresh
+its signal. Clear stale and paused readings while retaining last-heard ages.
+Confirm navigation, hiding, minimizing, loss of focus, unload, pair change and
+daemon loss release the foreground search and case wake request. The optional
+24-hour switch belongs to the pair. Check its battery warning, countdown and
+expired state waiting for a verified reopening. Check both themes, high contrast
+and reduced motion.
 
 Hardware checks use a collapsed expander and load saved data automatically. Show saved per-ear
 results with neutral text and separate device timestamps from the time read.
@@ -191,6 +202,10 @@ observation, so it must not claim to stop the firmware check.
 Do not show a blanket missing-audiogram or Experimental warning over a validated
 stored hearing profile. Missing-profile and failed-write handling must reflect
 the actual state; retain backend editing and enrollment guards.
+Open Hearing Aid directly to the switches, Adjustments and Audiogram. Explain
+automatic saving above the thresholds. When Conversation Boost differs between
+ears, name the active side and offer On or Off for both ears. Send Boost on its
+own. Compare backups only against a confirmed profile for the same pair and board.
 
 Keep backend behavior, localization, themes and error handling intact. Visual
 tests must use an isolated renderer and must not send commands to AirPods.

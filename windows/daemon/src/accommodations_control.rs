@@ -227,6 +227,21 @@ impl Edits {
     pub fn clear(&mut self) { *self = Self::default(); }
     pub fn has_sent(&self) -> bool { self.sent.is_some() }
     pub fn forget_source(&mut self) { self.source = None; }
+    /// Only a locally edited, verified fitting can move the baseline for a
+    /// still-unreported PME send. Ordinary profile reads cannot authorize it.
+    pub fn fitting_edited(&mut self, owner: Owner, session: u64, profile: Vec<u8>) {
+        let current = self.anchor.as_ref().is_some_and(|(saved, report)|
+            *saved == owner && report.session() == session);
+        if current {
+            self.version = self.version.saturating_add(1);
+        }
+        if self.record_source(owner, session, profile).is_ok() && current {
+            if let (Some(sent), Some(source)) = (&mut self.sent, &self.source) {
+                sent.clinical.clone_from(&source.profile);
+                sent.audiogram &= sent.plan.expected_report_packet()[12..] == source.curves;
+            }
+        }
+    }
     pub fn record_source(&mut self, owner: Owner, session: u64, profile: Vec<u8>) -> Result<(), String> {
         self.source = None;
         let curves = hearing::legacy_audiogram_curves(&profile)?;
@@ -920,6 +935,21 @@ mod tests {
         change.verify_sent(|| true, &mut |request| fake.borrow_mut().exchange(request)).unwrap();
         assert_eq!(edits.complete(&edit, &change).unwrap(), AccommodationsResult::Sent);
         edit
+    }
+
+    #[test]
+    fn verified_fitting_edit_preserves_silent_destinations_and_retires_the_old_edit_version() {
+        let original = original();
+        let mut edits = Edits::default();
+        let fake = RefCell::new(Fake::new());
+        let packets = RefCell::new(Vec::new());
+        perform_edit(&mut edits, &original, 0, true, true, &fake, &packets);
+        fake.borrow_mut().clinical[36..40].copy_from_slice(&0.25f32.to_le_bytes());
+        edits.fitting_edited(owner(), original.session(), fake.borrow().clinical.clone());
+        assert!(edits.prepare(owner(), &original, 1, Some(false), None, None).is_err());
+        let edit = edits.prepare(owner(), &original, 2, Some(false), None, None).unwrap();
+        assert_eq!(&edit.plan.desired_packet()[10..12], &[2, 1]);
+        assert_eq!(edit.clinical, Some(fake.borrow().clinical.clone()));
     }
 
     #[test]

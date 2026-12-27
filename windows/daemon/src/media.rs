@@ -16,6 +16,7 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
     MediaPropertiesChangedEventArgs, PlaybackInfoChangedEventArgs,
 };
+use windows::Win32::Media::Audio::IMMDevice;
 
 pub struct AutoPausePolicy {
     enabled: bool,
@@ -241,49 +242,34 @@ pub struct SelectedPause {
 
 #[cfg(test)]
 thread_local! {
-    static TEST_PAUSE_START: std::cell::RefCell<Option<Box<dyn FnOnce(Option<u64>) -> SelectedPause>>> =
+    static TEST_PAUSE_START: std::cell::RefCell<Option<Box<dyn FnOnce(u64) -> SelectedPause>>> =
         std::cell::RefCell::new(None);
 }
 
 impl SelectedPause {
     pub fn start(address: u64) -> Self {
-        Self::start_output(Some(address))
-    }
-
-    pub fn start_dongle() -> Self {
-        Self::start_output(None)
-    }
-
-    fn start_output(address: Option<u64>) -> Self {
         #[cfg(test)]
         if let Some(start) = TEST_PAUSE_START.with(|factory| factory.borrow_mut().take()) {
             return start(address);
         }
+        Self::start_output(move || crate::volume::output_device_for(Some(address)))
+    }
+
+    pub fn start_dongle(serial: String) -> Self {
+        Self::start_output(move || crate::volume::default_dongle_output(&serial))
+    }
+
+    fn start_output(output: impl Fn() -> windows::core::Result<IMMDevice> + Send + 'static) -> Self {
         let (send_receipt, receipts) = mpsc::channel();
         let (commands, receive_command) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = cancelled.clone();
         std::thread::spawn(move || {
             init();
-            let route_ready = || {
-                address.map_or_else(
-                    || crate::volume::default_dongle_output().is_ok(),
-                    |address| crate::volume::output_device_for(Some(address)).is_ok(),
-                )
-            };
             let owns_player = |player: &str| {
-                address.map_or_else(
-                    || crate::volume::player_owns_dongle_output(player),
-                    |address| crate::volume::player_owns_output(address, player),
-                )
+                output().is_ok_and(|device| crate::volume::player_owns_device(device, player))
             };
-            let active = if route_ready() {
-                crate::volume::render_activity(address)
-            } else {
-                Err(windows::core::Error::from(
-                    windows::Win32::Foundation::E_FAIL,
-                ))
-            };
+            let active = output().and_then(crate::volume::render_activity_on);
             let playback = match active {
                 Ok(false) => None,
                 Ok(true) if !worker_cancelled.load(Ordering::Acquire) => {
@@ -313,7 +299,7 @@ impl SelectedPause {
                         if worker_cancelled.load(Ordering::Acquire) || !owns_player("Plexamp.exe") {
                             return None;
                         }
-                        crate::plexamp::pause(address).map(PausedPlayback::Plexamp)
+                        crate::plexamp::pause(output().ok()?).map(PausedPlayback::Plexamp)
                     });
                     if selected.is_none() {
                         let _ = send_receipt.send(PauseReceipt::Failed);
@@ -344,7 +330,7 @@ impl SelectedPause {
                 Ok(SelectedPauseCommand::Resume(permitted)) => {
                     let resumed = resume_owned(
                         &worker_cancelled,
-                        || permitted() && route_ready(),
+                        || permitted() && output().is_ok(),
                         || playback.is_some_and(PausedPlayback::resume),
                     );
                     let _ = send_receipt.send(PauseReceipt::Resumed(resumed));
@@ -363,7 +349,8 @@ impl SelectedPause {
     pub fn poll(&self) -> Option<PauseReceipt> {
         match self.receipts.try_recv() {
             Ok(receipt) => Some(receipt),
-            Err(TryRecvError::Empty | TryRecvError::Disconnected) => None,
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(PauseReceipt::Failed),
         }
     }
 
@@ -421,9 +408,9 @@ mod tests {
             let worker_cancelled = cancelled.clone();
             TEST_PAUSE_START.with(|factory| {
                 *factory.borrow_mut() = Some(Box::new(move |address| {
-                    assert_eq!(address, Some(SELECTED));
+                    assert_eq!(address, SELECTED);
                     receipt
-                        .send(if address == Some(player_output) {
+                        .send(if address == player_output {
                             PauseReceipt::Paused
                         } else {
                             PauseReceipt::Failed
@@ -638,6 +625,24 @@ mod tests {
             || panic!("cancelled guard must not run"),
             || panic!("cancelled play")
         ));
+    }
+
+    #[test]
+    fn an_expired_pause_worker_releases_its_ticket() {
+        use super::*;
+        let (sender, receipts) = mpsc::channel();
+        let (commands, _receiver) = mpsc::channel();
+        let ticket = SelectedPause {
+            receipts,
+            commands,
+            cancelled: Arc::default(),
+            resume_requested: false,
+        };
+        sender.send(PauseReceipt::Paused).unwrap();
+        assert_eq!(ticket.poll(), Some(PauseReceipt::Paused));
+        assert_eq!(ticket.poll(), None);
+        drop(sender);
+        assert_eq!(ticket.poll(), Some(PauseReceipt::Failed));
     }
 
     #[test]

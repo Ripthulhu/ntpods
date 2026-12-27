@@ -33,6 +33,44 @@ request and the current device before updating controls. Discard stale
 work on a disconnect. Closing a pipe releases the client. **Quit** requests
 daemon shutdown.
 
+## Find nearby
+
+`start_nearby_finder` and `stop_nearby_finder` use the selected
+`dongle-finder:<usb session>:<pair token>` as their device ID. The command
+pipe owns its foreground request. Closing the pipe releases it. A new
+AirPods control generation can retain the same USB session and pair.
+
+The dongle health snapshot carries separate `nearby_finder` and
+`case_finder` readings. Each has its own revision, identity, active and
+paused flags, RSSI and age in milliseconds. Use each reading’s own time
+of arrival when aging it. The case reading expires at 15 seconds.
+
+The optional `case_keep_awake` preference uses the paired device ID
+instead of the foreground ID. The health fields distinguish availability
+(`case_keep_awake_supported`), opt-in (`case_keep_awake_enabled`) and
+a verified case lease (`case_keep_awake_active`). A lease may be held
+for background work without a foreground signal. The field
+`case_keep_awake_remaining_ms` is null before the first matching report
+or while disabled. Zero means the deadline passed. A new countdown
+requires a close and reopen followed by a fresh report.
+
+## Heart rate
+
+The only heart rate field in the dongle health snapshot is `heart_rate_supported`. Send
+`cmd=heart_rate` with `action` set to `start`, `renew` or `stop`, the current
+`session`, `generation` and `pair_token`, a nonzero `request_id` unique to
+the view, and `sent_at_ms` in UTC milliseconds. Keep the same target and
+request ID until Stop. Start and Renew must arrive less than one second
+after `sent_at_ms`. [WinUI](../../winui/NTPods.WinUI/Controls/HeartRateLease.cs)
+renews about every 800 ms while the view is active.
+
+The [server](../../daemon/src/ipc_server.rs) binds the command pipe to the
+requesting process's single events pipe. Only that connection receives
+`event=heart_rate` with the same target and request ID, `active`, nullable
+`bpm`, `age_ms` and the reply time `as_of_ms`. Include delivery time when
+checking [freshness](../../../docs/WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#heart-rate).
+Closing the command pipe ends the request. Reconnecting cannot resume it.
+
 ## Changing messages
 
 Change [Rust](../../ipc/src/lib.rs) and [C#](../../winui/NTPods.WinUI/Ipc/Messages.cs)

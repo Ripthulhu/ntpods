@@ -6,7 +6,7 @@ use crate::dongle_protocol::spec::{
     rpc::{self, error, field as rf, operation as op, phase},
     settings_lease_action as lease,
 };
-use crate::{dongle_hid as hid, Ctx};
+use crate::{dongle_health::StemAction, dongle_hid as hid, Ctx};
 use std::{
     thread,
     time::{Duration, Instant},
@@ -21,6 +21,7 @@ const LIMIT: usize = rpc::MAXIMUM_PAYLOAD_LENGTH;
 const CHUNK: usize = rpc::MAXIMUM_FRAGMENT_LENGTH;
 const LEASE_CAPABILITY: u16 = capability::SETTINGS_WORKFLOW_LEASE;
 pub const UNSUPPORTED_FEATURE: &str = "The dongle does not support this feature.";
+pub const MALFORMED_FEATURE: &str = "The dongle rejected the settings request format.";
 pub const STALE_REPLY: &str = "Dongle connection changed. The reply is stale.";
 const ADMISSION_WAIT: Duration = Duration::from_secs(2);
 pub(super) const CONTROL_BUSY: &str = "Waiting for the other dongle settings request timed out.";
@@ -143,6 +144,27 @@ struct Reply {
     phase: u8,
     data: Vec<u8>,
 }
+impl Reply {
+    fn check_failure(&self, active: &mut bool) -> Result<(), String> {
+        if self.phase != phase::FAILED {
+            return Ok(());
+        }
+        let (1, 0, &[code]) = (self.total, self.offset, self.data.as_slice()) else {
+            return Err("Invalid dongle failure response.".into());
+        };
+        // Firmware only acknowledges Cancel while assembling or running a request.
+        *active = false;
+        Err(match code {
+            error::UNSUPPORTED if self.op == op::TYPED_FEATURE_REQUEST => UNSUPPORTED_FEATURE,
+            error::MALFORMED if self.op == op::TYPED_FEATURE_REQUEST => MALFORMED_FEATURE,
+            error::STALE => STALE_REPLY,
+            error::TIMEOUT => "AirPods settings timed out. Reconnect, then read settings again.",
+            error::CANCELLED => "Dongle settings request was cancelled.",
+            _ => "AirPods did not complete the settings request. Read settings again.",
+        }
+        .into())
+    }
+}
 fn parse(bytes: &[u8; spec::frame::SIZE]) -> Result<Reply, String> {
     let u16_at = |at| u16::from_le_bytes(bytes[at..at + 2].try_into().unwrap()) as usize;
     let u32_at = |at| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
@@ -209,6 +231,29 @@ fn packet(
     b[rf::PAYLOAD_OFFSET..rf::PAYLOAD_OFFSET + data.len()].copy_from_slice(data);
     Ok(b)
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Primary([u8; spec::primary_status::SIZE]);
+
+impl Primary {
+    fn parse(reply: &[u8]) -> Result<Self, String> {
+        use spec::primary_status as layout;
+        let invalid = "Invalid primary earbud status.";
+        let bytes: [u8; layout::SIZE] = reply.try_into().map_err(|_| invalid)?;
+        let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        // Zero is the initial unreported role. The generation still advances
+        // at every transition, including a switch back to the same earbud.
+        if bytes[layout::VERSION_OFFSET] != layout::VERSION
+            || bytes[layout::PRIMARY_OFFSET] > 2
+            || bytes[layout::RESERVED_OFFSET..layout::GENERATION_OFFSET] != [0, 0]
+            || word(layout::GENERATION_OFFSET) == 0
+            || word(layout::CONTROL_SESSION_OFFSET) == 0
+        {
+            return Err(invalid.into());
+        }
+        Ok(Self(bytes))
+    }
+}
+
 pub struct Session {
     ctx: Ctx,
     usb: std::sync::Arc<hid::Device>,
@@ -224,6 +269,10 @@ pub struct Session {
     lease_supported: bool,
     lease_token: Option<u32>,
     lease_failed: bool,
+    primary: Option<Primary>,
+    expected_modes: Option<[Option<u32>; 3]>,
+    pub(super) stem: Option<StemAction>,
+    pub(super) write_guard: Option<crate::dongle_health::WriteGuard>,
     permission: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 impl Session {
@@ -300,6 +349,10 @@ impl Session {
             lease_supported: report.state.capabilities & LEASE_CAPABILITY != 0,
             lease_token: None,
             lease_failed: false,
+            primary: None,
+            expected_modes: None,
+            stem: None,
+            write_guard: None,
             permission: None,
         };
         if !result.current() {
@@ -307,7 +360,25 @@ impl Session {
         }
         Ok(result)
     }
-    // The USB owner retains the handle until this one bounded Stop has finished.
+    // The USB owner retains the handle for a bounded Stop on each claimed feature.
+    pub fn stop_leases(ctx: &Ctx, usb: &std::sync::Arc<hid::Device>, d: &ntpods_ipc::DongleState) {
+        let stop = |request: &[u8]| {
+            let deadline = Instant::now() + Duration::from_millis(300);
+            if let Ok(mut rpc) = Self::connect(ctx.clone(), usb.clone(), d.session, d.generation, true, Some(deadline)) {
+                let _ = rpc.feature(request);
+            }
+        };
+        if let Some(request) = crate::dongle_health::take_heart_rate_stop(ctx, d) {
+            stop(&request);
+        }
+        if let Some(request) = crate::dongle_health::take_stem_stop(ctx, d) {
+            stop(&request);
+        }
+        if crate::dongle_health::owns_case(ctx, d) {
+            stop(&[feature::CASE_FINDER, spec::case_finder::action::STOP]);
+        }
+    }
+
     pub fn stop_finder_at_shutdown(
         ctx: Ctx,
         usb: std::sync::Arc<hid::Device>,
@@ -355,26 +426,29 @@ impl Session {
             && (self.local || d.controls_ready)
     }
     fn send(&self, op: u8, total: usize, offset: usize, data: &[u8]) -> Result<(), String> {
+        self.send_observed(op, total, offset, data, || {})
+    }
+    fn send_observed(
+        &self, op: u8, total: usize, offset: usize, data: &[u8], submitting: impl FnOnce(),
+    ) -> Result<(), String> {
         if !self.current() {
             return Err("Dongle connection changed.".into());
         }
+        let frame = packet(op, self.generation, self.sequence, total, offset, data)?;
+        submitting();
         self.usb
-            .write(packet(
-                op,
-                self.generation,
-                self.sequence,
-                total,
-                offset,
-                data,
-            )?)
+            .write(frame)
             .map_err(|_| "Dongle settings transfer failed; the request was not retried.".into())
     }
     fn wait(
-        &self,
+        &mut self,
         op: u8,
         deadline: Instant,
         accept: impl Fn(&Reply) -> bool,
     ) -> Result<Reply, String> {
+        // A staged HID receipt can land one USB frame after the first read.
+        // Allow one more read before sleeping for a Windows scheduler tick.
+        let mut retry_immediately = self.stem.is_some();
         loop {
             if !self.current() {
                 return Err("Dongle connection changed.".into());
@@ -392,28 +466,22 @@ impl Session {
                 return Err(STALE_REPLY.into());
             }
             if reply.sequence == self.sequence && reply.op == op {
-                if reply.phase == phase::FAILED {
-                    return Err(match reply.data.first().copied() {
-                        Some(error::UNSUPPORTED) if op == rpc::operation::TYPED_FEATURE_REQUEST => {
-                            UNSUPPORTED_FEATURE
-                        }
-                        Some(error::STALE) => STALE_REPLY,
-                        Some(error::TIMEOUT) => {
-                            "AirPods settings timed out. Reconnect, then read settings again."
-                        }
-                        Some(error::CANCELLED) => "Dongle settings request was cancelled.",
-                        _ => "AirPods did not complete the settings request. Read settings again.",
-                    }
-                    .into());
-                }
+                reply.check_failure(&mut self.active)?;
                 if accept(&reply) {
                     return Ok(reply);
                 }
             }
-            thread::sleep(Duration::from_millis(5));
+            if !std::mem::take(&mut retry_immediately) {
+                thread::sleep(Duration::from_millis(5));
+            }
         }
     }
     fn transact(&mut self, op: u8, payload: &[u8]) -> Result<Vec<u8>, String> {
+        self.transact_observed(op, payload, || {})
+    }
+    fn transact_observed(
+        &mut self, op: u8, payload: &[u8], committing: impl FnOnce(),
+    ) -> Result<Vec<u8>, String> {
         if payload.is_empty() || payload.len() > LIMIT {
             return Err("Invalid dongle settings payload length.".into());
         }
@@ -422,7 +490,41 @@ impl Session {
         }
         let ctx = self.ctx.clone();
         let _transaction = lock_transaction(&ctx, &self.usb.serial, self.deadline)?;
-        self.ensure_lease(matches!(op, op::SEND_ATT_REQUEST | op::SEND_AACP_PACKET))?;
+        // A stem action already acquired its lease. Board-local cached slots
+        // cannot change the buds. Still renew the original token before *every*
+        // ATT exchange and control write, including the first after these reads.
+        let cached_stem = op == op::READ_CACHED_REPORT && self.stem.is_some()
+            && self.lease_token.is_some() && !self.lease_failed;
+        if !cached_stem {
+            self.ensure_lease(matches!(op, op::SEND_ATT_REQUEST | op::SEND_AACP_PACKET))?;
+        }
+        if settings_write(op, payload) {
+            // A competing USB request can hold the transaction lock past the
+            // worker's preflight. Revalidate under that lock before staging.
+            if let Some(expected) = self.expected_modes.take() {
+                for (slot, revision) in (2..=4).zip(expected) {
+                    let reply = self.transact_locked(op::READ_CACHED_REPORT, &[slot])?;
+                    if cached_report(&reply)?.map(|p| p.revision) != revision {
+                        return Err("Hearing modes changed before sending. Read the settings again.".into());
+                    }
+                }
+            }
+            self.check_primary_locked()?;
+        }
+        if let Some(action) = self.stem.filter(|_| stem_write(op, payload)) {
+            // Revalidate the actual press under the board lock after any profile reads.
+            action.check(&ctx)?;
+            let status = self.transact_locked(op::TYPED_FEATURE_REQUEST, &action.renew())?;
+            action.verify(&status)?;
+        }
+        if op == op::TYPED_FEATURE_REQUEST && payload == [feature::CASE_FINDER, spec::case_finder::action::STOP] {
+            // The USB client is shared with the CLI. Keep the board lock from
+            // an unrenewed probe through Stop so another search cannot replace ours.
+            let snapshot = self.transact_locked(op, &[feature::CASE_FINDER, spec::case_finder::action::PROBE])?;
+            if !crate::dongle_health::case_stop_matches(&ctx, &snapshot) {
+                return Ok(snapshot);
+            }
+        }
         if op == op::TYPED_FEATURE_REQUEST && payload == [feature::STOP_NEARBY_FINDER] {
             // Hold the board lock across verification and Stop, including at shutdown.
             let snapshot = self.transact_locked(op, &[feature::READ_NEARBY_FINDER])?;
@@ -430,7 +532,7 @@ impl Session {
                 return Ok(Vec::new());
             }
         }
-        let result = self.transact_locked(op, payload)?;
+        let result = self.transact_locked_observed(op, payload, committing)?;
         if op == op::TYPED_FEATURE_REQUEST && payload == [feature::START_NEARBY_FINDER]
             && !crate::dongle_health::finder_reply(&ctx, true, &result)
         {
@@ -475,7 +577,43 @@ impl Session {
         let _transaction = lock_transaction(&ctx, &self.usb.serial, self.deadline)?;
         self.ensure_lease(true)
     }
+    pub(super) fn expect_modes(&mut self, revisions: [Option<u32>; 3]) {
+        self.expected_modes = Some(revisions);
+    }
+    pub(super) fn pin_primary(&mut self) -> Result<Option<Primary>, String> {
+        if self.extended() {
+            self.primary = match self.feature(&[feature::PRIMARY_STATUS]) {
+                Ok(reply) => Some(Primary::parse(&reply)?),
+                Err(error) if error == UNSUPPORTED_FEATURE => None,
+                Err(error) => return Err(error),
+            };
+        }
+        Ok(self.primary)
+    }
+    fn check_primary_locked(&mut self) -> Result<(), String> {
+        if let Some(expected) = self.primary {
+            let reply = self.transact_locked(op::TYPED_FEATURE_REQUEST, &[feature::PRIMARY_STATUS])?;
+            if Primary::parse(&reply)? != expected {
+                return Err("The primary AirPod changed. Read the settings again.".into());
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn confirm_primary(&mut self) -> Result<(), String> {
+        if self.primary.is_none() {
+            return Ok(());
+        }
+        let ctx = self.ctx.clone();
+        let _transaction = lock_transaction(&ctx, &self.usb.serial, self.deadline)?;
+        self.ensure_lease(false)?;
+        self.check_primary_locked()
+    }
     fn transact_locked(&mut self, op: u8, payload: &[u8]) -> Result<Vec<u8>, String> {
+        self.transact_locked_observed(op, payload, || {})
+    }
+    fn transact_locked_observed(
+        &mut self, op: u8, payload: &[u8], committing: impl FnOnce(),
+    ) -> Result<Vec<u8>, String> {
         if !self.current() || !self.ctx.dongle.inventory_ready() {
             return Err("Dongle connection changed.".into());
         }
@@ -538,10 +676,18 @@ impl Session {
             if !self.ctx.dongle.inventory_ready() || !self.current() {
                 return Err("Dongle connection changed.".into());
             }
+            if let Some(action) = self.stem.filter(|_| stem_write(op, payload)) {
+                action.check(&self.ctx)?;
+            }
+            if let Some(guard) = self.write_guard.as_ref().filter(|_| settings_write(op, payload)) {
+                guard.check(&self.ctx)?;
+            }
             if op == op::TYPED_FEATURE_REQUEST && matches!(payload, [feature::START_NEARBY_FINDER] | [feature::STOP_NEARBY_FINDER]) {
                 crate::dongle_health::finder_commit(&self.ctx, payload[0] == feature::START_NEARBY_FINDER)?;
             }
-            self.send(op::COMMIT_TRANSACTION, 0, 0, &[])?;
+            // Only the requested transaction reaches this callback. Nested lease
+            // renewals, staged data and validation failures cannot retire a report.
+            self.send_observed(op::COMMIT_TRANSACTION, 0, 0, &[], committing)?;
             let mut reply = self.wait(op, Instant::now() + Duration::from_secs(4), |r| {
                 r.phase == phase::COMPLETE && r.offset == 0
             })?;
@@ -616,11 +762,73 @@ impl Session {
         })();
         self.deadline = previous;
     }
+    pub(super) fn loud_sound_reduction(
+        &mut self,
+        allowed: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+        model: &str,
+        firmware: &str,
+        requested: Option<bool>,
+    ) -> Result<crate::hearing::LoudSoundRead, String> {
+        self.guarded_settings(allowed, model, firmware, |rpc| {
+            crate::hearing::loud_sound_transaction(requested, |pdu| rpc.exchange(pdu))
+        })
+    }
+    pub(super) fn guarded_settings<T>(
+        &mut self,
+        allowed: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+        model: &str,
+        firmware: &str,
+        run: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.restrict(allowed);
+        let result = (|| {
+            self.acquire_settings_lease()?;
+            let metadata = self.cached(1)?
+                .filter(|packet| packet.packet.len() <= 384)
+                .and_then(|packet| crate::aap::parse_metadata(&packet.packet));
+            if !metadata.is_some_and(|(m, f, _)| m == model && f == firmware) {
+                return Err("The AirPods changed. Read the setting again.".into());
+            }
+            run(self)
+        })();
+        // Cancellation must still allow release of this session's lease.
+        self.permission = None;
+        result
+    }
     pub fn exchange(&mut self, pdu: &[u8]) -> Result<Vec<u8>, String> {
         self.transact(op::SEND_ATT_REQUEST, pdu)
     }
+    pub fn case_identity_request(
+        &mut self,
+        allowed: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+        queried: &mut bool,
+        eligible: impl Fn(&[u8]) -> bool,
+    ) -> Result<(), String> {
+        self.restrict(allowed);
+        let result = (|| {
+            self.acquire_settings_lease()?;
+            if !self.cached(1)?.is_some_and(|p| eligible(&p.packet)) { return Ok(()); }
+            *queried = true;
+            let Some(handle) = crate::att_settings::discover_case_channel(&mut |p| self.exchange(p))? else {
+                return Ok(());
+            };
+            let [lo, hi] = handle.to_le_bytes();
+            if self.exchange(&[0x12, lo, hi, 1, 0x0b, 1])? != [0x13] {
+                return Err("The case query was not acknowledged.".into());
+            }
+            Ok(())
+        })();
+        // A cancelled Find still needs to release the original settings lease.
+        self.permission = None;
+        result
+    }
     pub fn send_aacp(&mut self, pdu: &[u8]) -> Result<(), String> {
-        self.transact(op::SEND_AACP_PACKET, pdu).map(|_| ())
+        self.send_aacp_observed(pdu, || {})
+    }
+    pub(super) fn send_aacp_observed(
+        &mut self, pdu: &[u8], committing: impl FnOnce(),
+    ) -> Result<(), String> {
+        self.transact_observed(op::SEND_AACP_PACKET, pdu, committing).map(|_| ())
     }
     pub fn firmware_version(&mut self) -> Result<crate::dongle_features::FirmwareVersion, String> {
         crate::dongle_features::firmware_version(&self.feature(&[feature::READ_FIRMWARE_VERSION])?)
@@ -646,6 +854,13 @@ impl Session {
         // A timeout on an ordinary request must not let it commit during shutdown.
         self.cleanup = matches!(payload, [feature::MTIC_READ, spec::mtic_status::operation::CLOSE, _, _, _, _]);
         let result = self.transact(op::TYPED_FEATURE_REQUEST, payload);
+        if payload == [feature::CASE_FINDER, spec::case_finder::action::RENEW]
+            || payload.first() == Some(&feature::HEART_RATE)
+        {
+            // A foreground request may have ended while staging. Drop must
+            // still be able to cancel the unfinished transaction on this board.
+            self.permission = None;
+        }
         self.cleanup = false;
         self.deadline = previous;
         result
@@ -654,7 +869,8 @@ impl Session {
         self.permission = Some(allowed);
     }
     pub fn cached(&mut self, slot: u8) -> Result<Option<Cached>, String> {
-        if !(1..=5).contains(&slot) {
+        let eq = slot == spec::cached_slot::EQUALIZER && self.lease_supported;
+        if !(1..=5).contains(&slot) && !eq {
             return Err("Unknown dongle report.".into());
         }
         cached_report(&self.transact(op::READ_CACHED_REPORT, &[slot])?)
@@ -683,6 +899,18 @@ impl Session {
         }
     }
 }
+fn settings_write(operation: u8, payload: &[u8]) -> bool {
+    stem_write(operation, payload)
+        || (operation == op::SEND_ATT_REQUEST && matches!(payload.first(), Some(0x12 | 0x52)))
+}
+fn stem_write(operation: u8, payload: &[u8]) -> bool {
+    // The notification request also goes to the earbuds. Cached reads can
+    // continue after the press expires without sending another AACP packet.
+    operation == op::SEND_AACP_PACKET
+        || (operation == op::TYPED_FEATURE_REQUEST && (payload.first() == Some(&feature::WRITE_SETTING)
+            || payload.starts_with(&[feature::STEM_SHORTCUTS, spec::stem_shortcuts::action::PREVIOUS])))
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         self.release_lease();
@@ -692,6 +920,43 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hearing_primary_status_includes_control_session_and_role_generation() {
+        let bytes = [1, 2, 0, 0, 41, 0, 0, 0, 42, 0, 0, 0];
+        let status = Primary::parse(&bytes).unwrap();
+        assert!(Primary::parse(&bytes[..11]).is_err());
+        for offset in [1, 4, 8] {
+            let mut changed = bytes;
+            changed[offset] -= 1;
+            assert_ne!(status, Primary::parse(&changed).unwrap());
+        }
+        for (offset, bad) in [(0, 2), (1, 3), (2, 1), (4, 0), (8, 0)] {
+            let mut invalid = bytes;
+            invalid[offset] = bad;
+            assert!(Primary::parse(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn terminal_feature_rejections_allow_another_read_without_cancelling() {
+        for (code, expected) in [
+            (error::UNSUPPORTED, UNSUPPORTED_FEATURE),
+            (error::MALFORMED, MALFORMED_FEATURE),
+        ] {
+            let mut active = true;
+            let mut bytes = packet(op::TYPED_FEATURE_REQUEST, 9, 3, 1, 0, &[code]).unwrap();
+            bytes[rf::RESPONSE_PHASE_OFFSET] = phase::RUNNING;
+            parse(&bytes).unwrap().check_failure(&mut active).unwrap();
+            assert!(active);
+            bytes[rf::RESPONSE_PHASE_OFFSET] = phase::FAILED;
+            bytes[rf::TOTAL_LENGTH_OFFSET] = 2;
+            assert_ne!(parse(&bytes).unwrap().check_failure(&mut active).unwrap_err(), expected);
+            assert!(active);
+            bytes[rf::TOTAL_LENGTH_OFFSET] = 1;
+            assert_eq!(parse(&bytes).unwrap().check_failure(&mut active).unwrap_err(), expected);
+            assert!(!active);
+        }
+    }
     #[test]
     fn canonical_rpc_vectors_use_the_production_response_parser_and_request_encoder() {
         use crate::dongle_protocol::golden;

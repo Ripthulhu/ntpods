@@ -1,4 +1,4 @@
-//! Discovery shared by the AirPods hearing and Custom Transparency settings.
+//! Bounded Classic ATT service and characteristic discovery.
 
 // ATT UUIDs are little-endian, unlike their printed form.
 pub(super) const SERVICE: [u8; 16] = [
@@ -37,7 +37,7 @@ pub(super) fn discover_many(
     characteristics: &[[u8; 16]],
     name: &str,
 ) -> Result<Vec<Option<Characteristic>>, String> {
-    discover_with_properties(exchange, characteristics, name, 0x02)
+    discover_with_properties(exchange, characteristics, name, 0x02, &SERVICE)
 }
 
 pub(super) fn discover_write_request(
@@ -45,7 +45,21 @@ pub(super) fn discover_write_request(
     characteristic: &[u8; 16],
     name: &str,
 ) -> Result<Option<Characteristic>, String> {
-    Ok(discover_with_properties(exchange, &[*characteristic], name, 0x08)?[0])
+    Ok(discover_with_properties(exchange, &[*characteristic], name, 0x08, &SERVICE)?[0])
+}
+
+const CASE_SERVICE: [u8; 2] = [0x44, 0xfd];
+
+/// Only the complete five-characteristic layout supports the case group query.
+pub(super) fn discover_case_channel(
+    exchange: &mut impl FnMut(&[u8]) -> Result<Vec<u8>, String>,
+) -> Result<Option<u16>, String> {
+    let declarations = [1, 2, 3, 4, 5].map(|id| [
+        0x7a, 0x42, 0x04, 0x03, 0x73, 0x2f, 0xd4, 0xbe,
+        0xef, 0x49, 0x3b, 0x94, id, 0x00, 0x86, 0x4f,
+    ]);
+    let found = discover_with_properties(exchange, &declarations, "Case", 0x28, &CASE_SERVICE)?;
+    Ok(found[0].filter(|_| found.iter().all(Option::is_some)).map(|c| c.handle))
 }
 
 fn discover_with_properties(
@@ -53,6 +67,7 @@ fn discover_with_properties(
     characteristics: &[[u8; 16]],
     name: &str,
     required: u8,
+    service_uuid: &[u8],
 ) -> Result<Vec<Option<Characteristic>>, String> {
     if characteristics.is_empty()
         || characteristics.len() > 8
@@ -65,7 +80,7 @@ fn discover_with_properties(
     }
     let mut found = vec![None; characteristics.len()];
     let mut service_request = vec![0x06, 0x01, 0x00, 0xff, 0xff, 0x00, 0x28];
-    service_request.extend_from_slice(&SERVICE);
+    service_request.extend_from_slice(service_uuid);
     let service = exchange(&service_request)?;
     if no_attribute(&service, &service_request) {
         return Ok(found);
@@ -78,7 +93,9 @@ fn discover_with_properties(
     if start == 0 || start >= end {
         return Err(format!("{name} service range is invalid."));
     }
-    let mut previous_value = 0;
+    let exact = service_uuid == CASE_SERVICE;
+    // The first handle belongs to the service declaration itself.
+    let mut previous_value = start;
     for _ in 0..16 {
         let mut request = vec![0x08];
         request.extend_from_slice(&start.to_le_bytes());
@@ -107,7 +124,11 @@ fn discover_with_properties(
                 return Err(format!("{name} characteristic range is invalid."));
             }
 
-            if let Some(index) = characteristics.iter().position(|uuid| entry[5..] == *uuid) {
+            let index = characteristics.iter().position(|uuid| entry[5..] == *uuid);
+            if exact && (index.is_none() || entry[2] != required) {
+                return Err("Unexpected case channel declaration.".into());
+            }
+            if let Some(index) = index {
                 if found[index].is_some() || entry[2] & required != required {
                     let access = if required == 0x02 {
                         "readable"
@@ -130,7 +151,7 @@ fn discover_with_properties(
             previous = declaration;
             previous_value = handle;
         }
-        if previous == end {
+        if exact && previous_value == end {
             return Ok(found);
         }
         start = previous + 1;
@@ -142,6 +163,42 @@ fn discover_with_properties(
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+
+    #[test]
+    fn case_finder_needs_exact_characteristics_even_across_att_pages() {
+        let declaration = |id: u8, handle: u8, properties: u8| {
+            vec![9, 21, handle - 1, 0, properties, handle, 0, 0x7a, 0x42, 4, 3,
+                 0x73, 0x2f, 0xd4, 0xbe, 0xef, 0x49, 0x3b, 0x94, id, 0, 0x86, 0x4f]
+        };
+        let attempt = |last: Vec<u8>| {
+            let mut replies = VecDeque::from([
+                vec![7, 0x10, 0, 0x1a, 0],
+                declaration(3, 0x12, 0x28),
+                declaration(1, 0x14, 0x28),
+                declaration(2, 0x16, 0x28),
+                declaration(4, 0x18, 0x28),
+                last,
+            ]);
+            discover_case_channel(&mut |request| {
+                if replies.len() == 6 {
+                    assert_eq!(request, [6, 1, 0, 255, 255, 0, 0x28, 0x44, 0xfd]);
+                } else {
+                    assert_eq!(request[0], 8);
+                    assert_eq!(&request[3..], [0x1a, 0, 3, 0x28]);
+                }
+                Ok(replies.pop_front().unwrap())
+            })
+        };
+        assert_eq!(attempt(declaration(5, 0x1a, 0x28)).unwrap(), Some(0x14));
+        assert_eq!(attempt(vec![1, 8, 0x1a, 0, 0x0a]).unwrap(), None);
+        for last in [
+            declaration(1, 0x1a, 0x28), declaration(5, 0x19, 0x28),
+            declaration(5, 0x1a, 0x2a), declaration(6, 0x1a, 0x28),
+            declaration(5, 0x1a, 0x08), vec![9, 21, 0],
+        ] {
+            assert!(attempt(last).is_err());
+        }
+    }
 
     fn script(properties: u8) -> VecDeque<Vec<u8>> {
         let mut entry = vec![0x09, 21, 0x13, 0, properties, 0x14, 0];
@@ -201,6 +258,14 @@ mod tests {
             )
             .is_err());
         }
+    }
+
+    #[test]
+    fn a_characteristic_cannot_reuse_the_service_declaration_handle() {
+        let mut replies = script(0x0a);
+        replies[1][2] = 0x12;
+        assert!(discover(&mut |_| Ok(replies.pop_front().unwrap()), &[0x77; 16], "Setting").is_err());
+        assert_eq!(replies.len(), 1);
     }
 
     #[test]

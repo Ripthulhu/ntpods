@@ -20,7 +20,7 @@ All Apple manufacturer reports resolved to the paired identity key were type
 `0x07`; no other type matched in either run. Address resolution preceded filtering
 by advertisement type.
 
-Production [battery_ble.rs](../windows/daemon/src/battery_ble.rs) decoded the
+Production [battery_ble.rs](../../windows/daemon/src/battery_ble.rs) decoded the
 captured manufacturer data through Windows BCrypt and matched an independent
 interpretation of the fields:
 
@@ -30,7 +30,7 @@ interpretation of the fields:
 | B | 742 | 96 | 0 |
 
 This validates the decoder on these captures, not the Windows watcher or UI.
-AAP battery and wear results also match [aap.rs](../windows/daemon/src/aap.rs).
+AAP battery and wear results also match [aap.rs](../../windows/daemon/src/aap.rs).
 
 ## Closed-case reporting
 
@@ -84,7 +84,7 @@ policies treat the two wear slots symmetrically and do not need this role map.
 Empty CaseInfo requests at A1201/B1407 receive identical 25-byte replies at
 A1229/B1487, 213/158 ms later. The iOS 27.0.1 (24A446) wire parser establishes
 vendor/product fields, color, name, a split uint64 version and a reserved value;
-see the [current layout](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#implemented-message-families).
+see the [current layout](../WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#implemented-message-families).
 No observed change ties these fields to the charger or lid. They supply neither
 a battery report nor a verified unique case BLE identity.
 
@@ -93,7 +93,7 @@ Adaptive Volume `0x4C` carries a little-endian length of 3 followed by either
 consumer identifies these as subtype `04`, DRC mode/version pairs `02/00` and
 `3A/01`. Both occur during setup, before notification registration. They provide
 no demonstrated mapping to Personalized Volume (`0x09/0x26`) or Adaptive strength
-(`0x09/0x2E`); see the [current decoder](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#implemented-message-families).
+(`0x09/0x2E`); see the [current decoder](../WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#implemented-message-families).
 
 ### Sensor descriptions
 
@@ -111,7 +111,7 @@ The names below come from the buds' dictionaries. The two runs agree:
 
 The pinned community decoder assigns SPL0/HostLibHID/HeartRate to 17/18/19;
 those fixed labels differ on this firmware. NTPods discovers matching descriptors
-before using firmware fallbacks; see the [sensor reference](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#sensors).
+before using firmware fallbacks; see the [sensor reference](../WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#sensors).
 
 The HeartRate HID descriptor independently confirms report ID 1 as 17 data
 bytes plus the ID, matching NTPods' 18-byte record. Its first data field is
@@ -154,9 +154,9 @@ This matches LibrePods' custom Transparency layout:
 Only this unchanged value was observed; individual field effects need
 controlled testing. The similar hearing-assistance layout at `0x002A` has a
 different header, so its encoder cannot be reused unchanged. NTPods'
-[experimental implementation](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#att-settings)
+[experimental implementation](../WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#att-settings)
 uses UUID discovery, bounds and finite-float checks, preservation of unknown
-bytes and readback after writes. See [current Windows hardware coverage](WINDOWS-VALIDATION.md#controls-batteries-and-sensors)
+bytes and readback after writes. See [current Windows hardware coverage](../WINDOWS-VALIDATION.md#controls-batteries-and-sensors)
 for read/write and acoustic results.
 
 AAP `0x53` carries a two-byte length followed by 132 bytes: a four-byte prefix
@@ -287,7 +287,7 @@ acknowledgment and has no trailer.
 | First | 599 field-3 reports over 11.99 seconds, about 50 Hz | None after the zero-interval write; capture continued for 3.41 seconds |
 | Second | 581 field-3 reports; one field-7 service-16 report with 56 data bytes | Field-7 report 5.10 ms after the zero-interval write, before its ACK; none after the ACK in the remaining 3.38 seconds |
 
-The [sensor implementation](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#sensors)
+The [sensor implementation](../WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#sensors)
 accepts these macOS envelopes. The two-byte service prefix must not
 shift sensor offsets when comparing the 58-byte packed form with the
 56-byte report data. Their field units and pose interpretation remain

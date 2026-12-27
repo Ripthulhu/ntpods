@@ -12,7 +12,7 @@ namespace NTPods.WinUI.Popup;
 /// Tray menu content; the host window handles positioning, dismissal and action callbacks.
 public sealed partial class TrayMenuView : UserControl
 {
-    public Action<object>? OnCommand;
+    public Action<object, ulong>? OnCommand;
     public Action? OnOpen;
     public Action? OnBatteries;
     public Action? OnQuit;
@@ -101,7 +101,7 @@ public sealed partial class TrayMenuView : UserControl
 
     private void ChooseMode(byte mode)
     {
-        if (_tray?.AncCommand(mode) is { } command) Fire(() => OnCommand?.Invoke(command));
+        if (_tray is { } tray && tray.AncCommand(mode) is { } command) Fire(() => OnCommand?.Invoke(command, tray.Source.SessionEpoch));
     }
 
     private void AncOff_Click(object s, RoutedEventArgs e) => ChooseMode(1);
@@ -110,7 +110,7 @@ public sealed partial class TrayMenuView : UserControl
     private void AncAdaptive_Click(object s, RoutedEventArgs e) => ChooseMode(4);
     private void Mute_Click(object s, RoutedEventArgs e)
     {
-        if (_muteCommand is { } command) Fire(() => OnCommand?.Invoke(command));
+        if (_tray is { } tray && _muteCommand is { } command) Fire(() => OnCommand?.Invoke(command, tray.Source.SessionEpoch));
     }
     private void Open_Click(object s, RoutedEventArgs e) => Fire(() => OnOpen?.Invoke());
     private void Batteries_Click(object s, RoutedEventArgs e) => Fire(OnBatteries);

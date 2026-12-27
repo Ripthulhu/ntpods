@@ -25,7 +25,7 @@ enum Event {
 }
 
 /// Cloneable handle to the database writer.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct HrDb {
     tx: Option<Sender<Event>>,
 }
@@ -37,12 +37,15 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-impl HrDb {
-    #[cfg(test)]
-    pub(crate) fn for_test() -> Self {
-        Self { tx: None }
-    }
+#[test]
+fn usb_does_not_start_native_history() {
+    let ctx = crate::Ctx::for_test();
+    crate::apply_dongle_command(&ctx, crate::Command::SetHeartRate { on: true });
+    assert!(ctx.hr_db.tx.is_none());
+    assert!(!ctx.state.lock().unwrap().heart_rate_enabled);
+}
 
+impl HrDb {
     /// Open the database and start its writer; log errors without disabling the sensor.
     pub fn open(log: fn(&str)) -> HrDb {
         let path = match std::env::var("LOCALAPPDATA") {

@@ -29,6 +29,15 @@ internal sealed record ServiceReply(string Status, string? Build = null, string?
     internal bool CanInstall => Status == "Available" && HasBuild && Connection != 0 &&
         (Case == true && Versions?.Length == 1 || Case == false && Versions?.Length == 2 && !Signing && !Retry);
     internal bool CanVerify => Status == "Unconfirmed" && HasBuild && Case.HasValue;
+
+    internal ServiceReply FirmwareResult(ServiceReply result)
+    {
+        if (result.Status is "Current" or "Installed" or "Unconfirmed" && result.Build != Build)
+            throw new InvalidDataException();
+        return result.Status == "Unconfirmed"
+            ? this with { Status = result.Status, Versions = result.Versions }
+            : result;
+    }
 }
 
 internal static class DongleService
@@ -37,6 +46,24 @@ internal static class DongleService
         !d.PhonePairing && !d.UsbPlayback && !d.Streaming && !d.MicrophoneActive &&
         d.Health.Audio is not { Pending: true } and not { Streaming: true } and not { MicrophoneActive: true } &&
         d.Health.Audio?.GameModeState is not ("pending" or "restoring");
+
+    internal static string? ToolBlockReason(DongleState d, string action, bool saveBuffer = false)
+    {
+        if (!d.Connected || !d.ControlsReady) return "Changed";
+        if ((d.Capabilities & 16) == 0) return "Unavailable";
+        var audio = d.Health.Audio;
+        bool streaming = d.Streaming || audio?.Streaming == true;
+        bool mic = d.MicrophoneActive || audio?.MicrophoneActive == true;
+        return action switch
+        {
+            "restart" when !streaming || mic || d.Codec != 3 || audio?.Pending == true => "RestartHelp",
+            // A paused Game Mode request may stay pending until the next stream.
+            "buffer" when saveBuffer && (streaming || mic || d.UsbPlayback || audio?.Pending == true) => "Busy",
+            "charge" when d.Health.DeviceControls.GetValueOrDefault((byte)0x3B) != 1 => "ChargeRequired",
+            "charge" when !Idle(d) => "Busy",
+            _ => null
+        };
+    }
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
@@ -53,7 +80,7 @@ internal static class DongleService
         if (reply.Status is not ("Available" or "Current" or "Installed" or "Newer" or "Staged" or
             "Unconfirmed" or "Unavailable" or "Busy" or "Missing" or "Changed" or "Network" or "Failed" or
             "BufferSet" or "Restarted" or "ChargeSent" or "Saved" or "Match" or "Different" or "MicRead" or
-            "Unverified" or "SigningFailed" or "PackageFailed") || reply.Versions is { Length: > 2 } ||
+            "Unverified" or "ChargeRequired" or "SigningFailed" or "PackageFailed") || reply.Versions is { Length: > 2 } ||
             reply.Versions?.Any(v => v?.Model is not { Length: 5 } || v.Active?.Length > 8 || v.Staged?.Length > 8) == true ||
             reply.Status is "Current" or "Installed" && !Regex.IsMatch(reply.Build ?? "", @"\A[1-9][0-9]?[A-Z][0-9]{1,5}\z") ||
             reply.Status == "Available" && (!reply.CanInstall || reply.Versions is not { Length: > 0 }) ||
@@ -95,12 +122,6 @@ internal static class DongleService
         }
         await child.WaitForExitAsync();
         if (child.ExitCode != 0 || result is null) throw new IOException();
-        if (action is "install" or "verify")
-        {
-            if (result.Status is "Current" or "Installed" && result.Build != offer!.Build)
-                throw new InvalidDataException();
-            if (result.Status == "Unconfirmed") return offer! with { Status = "Unconfirmed", Versions = null };
-        }
-        return result;
+        return action is "install" or "verify" ? offer!.FirmwareResult(result) : result;
     }
 }

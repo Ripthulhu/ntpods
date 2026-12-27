@@ -115,10 +115,54 @@ internal static class DongleHealthChecks
             DongleHealthPresentation.Route(native, projected.DeviceId, new SetTransparencyCmd { Settings = dongle.Health.Transparency }) is
                 DongleHealthCmd { Command: SetTransparencyCmd },
             "Custom Transparency uses the selected dongle's confirmed profile and guarded transport without changing native state.");
-        check(!DongleHealthPresentation.ShowHearingProtection(native) && DeviceModels.Find(projected.Model).LoudSoundReduction,
-            "USB models must not expose a native-only Hearing Protection destination.");
-        check(DongleHealthPresentation.ShowHearingProtection(new Snapshot { Connected = true, Model = "A3063" }),
+        check(!DongleHealthPresentation.ShowHearingProtection(projected, true) && DeviceModels.Find(projected.Model).LoudSoundReduction,
+            "A model alone cannot expose Hearing Protection over USB.");
+        var reductionState = new Snapshot { Dongle = new DongleState {
+            Session = ulong.MaxValue, Generation = uint.MaxValue, PairToken = 7,
+            Present = true, Selected = true, Connected = true, ControlsReady = true, Capabilities = 0x38,
+            Health = new DongleHealthState { Available = true, Model = "A3047", LoudSoundReductionAvailable = true }
+        } };
+        var usb = reductionState.Dongle;
+        string reductionTarget = DongleHealthPresentation.Project(reductionState).DeviceId;
+        object? Reduction(bool? on, ulong pair = 7) => DongleHealthPresentation.Route(reductionState, reductionTarget,
+            new DongleLoudSoundReductionCmd { PairToken = pair, On = on });
+        check(Reduction(null) is DongleHealthCmd { Command: DongleLoudSoundReductionCmd { On: null } } &&
+            Reduction(true) is null, "A supported USB pair allows reading before it allows changes.");
+        usb.Health.LoudSoundReduction = false;
+        check(Reduction(true) is null, "A read-only characteristic cannot authorize a USB change.");
+        usb.Health.LoudSoundReductionWritable = true;
+        check(Reduction(true) is DongleHealthCmd { Command: DongleLoudSoundReductionCmd { PairToken: 7, On: true } } &&
+            Reduction(false) is null && Reduction(true, 8) is null &&
+            DongleHealthPresentation.Project(reductionState).LoudSoundReduction == false,
+            "An explicit change uses its original pair and leaves the reported value untouched.");
+        usb.Health.LoudSoundReductionPending = true;
+        check(Reduction(null) is null && Reduction(true) is null, "A pending USB change blocks competing requests.");
+        usb.Health.LoudSoundReductionPending = false;
+        usb.MicrophoneActive = true;
+        check(Reduction(true) is null, "Microphone use blocks USB protection writes.");
+        usb.MicrophoneActive = false;
+        usb.Capabilities = 0x18;
+        check(Reduction(null) is null, "The USB workflow requires lease support.");
+        usb.Capabilities = 0x38;
+        usb.Health.Model = "A3454";
+        check(Reduction(null) is null, "A native-only model must not inherit USB protection.");
+        usb.Health.Model = "A3047";
+        usb.Generation--;
+        check(Reduction(true) is null, "A new generation invalidates a delayed protection gesture.");
+        check(DongleHealthPresentation.ShowHearingProtection(new Snapshot { Connected = true, Model = "A3063" }, false),
             "Supported native models keep Hearing Protection reachable.");
+        object? Protection(string? target, uint value = 2) => DongleHealthPresentation.Route(native, projected.DeviceId,
+            new SetDeviceControlCmd { Id = ControlId.En352Protection, Value = value, DeviceId = target });
+        dongle.Health.DeviceControls[ControlId.En352Protection] = 1;
+        check(DongleHealthPresentation.ShowHearingProtection(DongleHealthPresentation.Project(native), true) &&
+            Protection(projected.DeviceId) is DongleHealthCmd { Command: SetDeviceControlCmd { Id: 0x37, Value: 2 } } &&
+            Protection(null) is null && Protection("dongle:1:2") is null && Protection(projected.DeviceId, 3) is null,
+            "A live EN 352 report permits a valid change only on its own USB target.");
+        dongle.Health.DeviceControls[ControlId.En352Protection] = 0x101;
+        check(!DongleHealthPresentation.ShowHearingProtection(DongleHealthPresentation.Project(native), true) &&
+            Protection(projected.DeviceId) is null,
+            "An unfamiliar EN 352 report cannot enable the USB control.");
+        dongle.Health.DeviceControls.Remove(ControlId.En352Protection);
         check(projected.HeadphoneAccommodations == dongle.Health.HeadphoneAccommodations &&
             DongleHealthPresentation.Route(native, projected.DeviceId, new GetHeadphoneAccommodationsCmd { DeviceId = projected.DeviceId }) is
                 DongleHealthCmd { Command: GetHeadphoneAccommodationsCmd },
@@ -263,6 +307,386 @@ internal static class DongleHealthChecks
         dongle.PairToken--;
         check(DongleHealthPresentation.FinderProject(native).DeviceId != finderId,
             "Changing the selected pair cancels the previous finder identity.");
+        RequestedHearingMode(check);
+        FittingEdits(check);
+        GainSwipe(check);
+        StemShortcuts(check);
         Console.WriteLine("Dongle health target and presentation checks passed.");
+    }
+
+    private static void RequestedHearingMode(Action<bool, string> check)
+    {
+        var source = new Snapshot { DeviceId = "native" };
+        var d = source.Dongle;
+        d.Present = d.Selected = d.Connected = d.ControlsReady = true;
+        d.Session = 7;
+        d.Generation = 2;
+        d.Health = new() { Model = "A3063", Available = true, HearingAidEnrolled = true,
+            HearingAidEditable = true, MediaAssistAvailable = true, HearingAidRevision = 8 };
+        var mode = new HearingAidRequest("set_hearing_aid_mode");
+        mode.Update(false, 7);
+        d.Health.HeadphoneAccommodations = new() { Session = 1, Phone = true, Media = false, Editable = true };
+        var accommodations = new AccommodationsEditState();
+        accommodations.Update(DongleHealthPresentation.Project(source), true);
+        accommodations.Enable(false);
+        var change = accommodations.Command(1);
+        check(change is { Phone: false }, "The current accommodations settings permit a queued change.");
+        ulong id = mode.Begin(true);
+        check(mode.Complete(new("set_hearing_aid_mode", id, true, "")), "Consume the matching command result.");
+        foreach (bool on in new[] { true, false, true })
+        {
+            d.Health.HearingAidRequested = on;
+            var view = DongleHealthPresentation.Project(source);
+            mode.Update(view.HearingAidEnabled, view.HearingAidRevision,
+                sentMode: DongleHealthPresentation.RequestedHearingMode(view));
+            accommodations.Update(view, true);
+            check(!accommodations.CanEdit && !accommodations.Dirty && accommodations.Enabled &&
+                DongleHealthPresentation.Route(source, view.DeviceId, change!) is null,
+                "A silent hearing switch retires queued accommodations edits and blocks stale sends.");
+            check(mode.SwitchOn == on && mode.Enabled is null && view.HearingAidEnabled is null &&
+                !mode.EnableUnconfirmed && mode.CanDisable == on && mode.CanEnable(true) == !on && !mode.CanEnable(false),
+                "A successful switch or shortcut can be reversed without manufacturing a mode report.");
+            check(!view.HearingAidEditable && !view.MediaAssistAvailable && !mode.QueueEdit() &&
+                DongleHealthPresentation.Route(source, view.DeviceId, new SetHearingAidCmd()) is null &&
+                DongleHealthPresentation.Route(source, view.DeviceId, new SetMediaAssistCmd()) is null &&
+                DongleHealthPresentation.Route(source, view.DeviceId, new SetTransparencyCmd { Settings = new() }) is null,
+                "The last mode request cannot authorize fitting, Media Assist or Custom Transparency edits.");
+            check(!DongleHealthPresentation.Busy(d.Health) &&
+                DongleHealthPresentation.Route(source, view.DeviceId, new SetHearingAidModeCmd { On = !on }) is
+                    DongleHealthCmd { Command: SetHearingAidModeCmd toggle } && toggle.On == !on &&
+                DongleHealthPresentation.Route(source, view.DeviceId,
+                    new SetFeatureCmd { Feature = Feature.ConversationalAwareness }) is DongleHealthCmd,
+                "Hearing Aid and independent controls remain usable after the request finishes.");
+        }
+        id = mode.Begin(false);
+        check(!mode.SwitchOn && mode.Complete(new("set_hearing_aid_mode", id, false, "Lost connection")) &&
+            mode.SwitchOn, "A rejected Off returns to the preceding successful On.");
+        d.Health.HearingAidEnabled = true;
+        mode.Update(true, 9, sentMode: true);
+        check(mode.Enabled == true && !mode.QueueEdit(), "A mode report alone cannot authorize an edit while the gate is missing.");
+        d.Health.HearingAidRequested = null;
+        mode.Update(true, 9);
+        accommodations.Update(DongleHealthPresentation.Project(source), true);
+        check(accommodations.CanEdit && accommodations.Command(2) is null,
+            "A hearing report releases the editor without replaying the old change.");
+        check(mode.SentMode is null && mode.SwitchOn && mode.QueueEdit(),
+            "The gate can arrive without a second mode revision.");
+        d.Health.HearingAidRequested = true;
+        var old = DongleHealthPresentation.Project(source);
+        d.Generation++;
+        source.Connected = true;
+        check(DongleHealthPresentation.RequestedHearingMode(old) is null &&
+            DongleHealthPresentation.RequestedHearingMode(source) is null,
+            "A shortcut cannot leak to a replacement connection or a native session.");
+        mode.Reset();
+        check(!mode.SwitchOn && mode.SentMode is null, "A session reset clears the requested mode.");
+    }
+
+    private static void FittingEdits(Action<bool, string> check)
+    {
+        var source = new Snapshot();
+        var d = source.Dongle;
+        d.Selected = d.Present = d.Connected = d.ControlsReady = true;
+        d.Session = 7;
+        d.Generation = 2;
+        var h = d.Health;
+        h.Available = h.HearingAidEditable = true;
+        h.HearingAidEnrolled = true;
+        h.Model = "A3063";
+        h.HearingAidSettings = new() { LeftEq = new float[8], RightEq = new float[8] };
+        Snapshot View() => DongleHealthPresentation.Project(source);
+        var request = new HearingAidRequest("set_hearing_aid_mode");
+        var edit = new HearingAidEditState();
+        foreach (var (reported, sent) in new (bool?, bool?)[] {
+            (false, null), (true, null), (false, true), (true, false), (null, true), (null, false) })
+        {
+            h.HearingAidEnabled = reported;
+            h.HearingAidRequested = sent;
+            request.Update(reported, ++h.HearingAidRevision, sentMode: sent);
+            var view = View();
+            bool editable = DongleHealthPresentation.CanEditFitting(view);
+            check(editable && request.QueueEdit(editable) && request.TakeEdit(editable),
+                "A verified fitting remains editable when the mode switch is silent.");
+            ulong id = request.BeginFitting();
+            check(request.SwitchOn == (sent ?? reported) && !request.EnableUnconfirmed &&
+                request.Complete(new("set_hearing_aid", id, true, "")) && request.SwitchOn == (sent ?? reported),
+                "Fitting writes must leave the mode alone, including a silent Off.");
+            check(!view.MediaAssistAvailable, "A fitting cannot authorize Media Assist.");
+        }
+        edit.Update(View(), true);
+        check(edit.EditConversationBoost(true) && edit.Dirty, "Turn Boost on.");
+        edit.Begin();
+        h.HearingBoostRequested = true;
+        edit.Update(View(), true);
+        check(edit.Draft?.LeftConversationBoost == true && edit.Draft.RightConversationBoost &&
+            edit.Baseline?.LeftConversationBoost == false && !edit.Sending && !edit.Dirty,
+            "The completed choice is visible without changing the reported baseline.");
+        check(edit.EditTone(0.25f) && edit.Draft!.LeftConversationBoost,
+            "Another adjustment must preserve the sent choice.");
+        edit.CancelWrite();
+        check(edit.Draft!.RightConversationBoost && edit.EditConversationBoost(false) && edit.Dirty &&
+            edit.Draft.SameValues(edit.Baseline), "Reversing a silent On must send an explicit Off.");
+        var reverse = new EditDongleFittingCmd { RequestId = 8, Expected = edit.Baseline!,
+            ExpectedBoostRequest = edit.ExpectedBoostRequest, Settings = edit.Draft! };
+        string target = View().DeviceId;
+        object? Route() => DongleHealthPresentation.Route(source, target, reverse);
+        check(Route() is DongleHealthCmd { Command: EditDongleFittingCmd { ExpectedBoostRequest: true } },
+            "A reversal must be sent as a fitting-only command.");
+        edit.Begin();
+        h.HearingBoostRequested = null;
+        edit.Update(View(), true);
+        check(!edit.Sending && !edit.Dirty && !edit.Draft!.LeftConversationBoost && Route() is null,
+            "Resolved Boost clears the choice and rejects a stale reversal.");
+        var savedFitting = h.HearingAidSettings!;
+        edit.EditTone(0.25f);
+        edit.EditConversationBoost(true);
+        var on = edit.Begin()!;
+        check(on.SameValues(savedFitting with { LeftConversationBoost = true, RightConversationBoost = true }) &&
+            edit.Dirty && edit.Begin() is null, "Send Boost alone and keep the unsent tone behind it.");
+        edit.EditConversationBoost(false);
+        h.HearingBoostRequested = true;
+        edit.Update(View(), true);
+        check(edit.ExpectedBoostRequest == true && edit.Begin()!.SameValues(savedFitting) && edit.Dirty,
+            "Reverse an unreported Boost without combining it with a tone edit.");
+        h.HearingBoostRequested = null;
+        edit.Update(View(), true);
+        check(edit.Begin()!.SameValues(savedFitting with { LeftTone = 0.25f, RightTone = 0.25f }),
+            "Send the retained tone after the reversal.");
+        edit.CancelWrite();
+        h.HearingBoostRequested = true;
+        edit.Update(View(), true);
+        edit.EditBalance(0.5f);
+        h.HearingBoostRequested = null;
+        h.HearingAidSettings = on;
+        check(!edit.Update(View(), true) && edit.Dirty && edit.Draft!.RightAmplification == 0.25f &&
+            edit.ExpectedBoostRequest is null, "A matching late Boost echo keeps the latest balance edit.");
+        h.HearingAidSettings = savedFitting;
+        h.HearingBoostRequested = true;
+        h.HearingAidSettings = h.HearingAidSettings with { LeftAmplification = 0.5f };
+        check(Route() is null, "A stem gain change must invalidate the old fitting.");
+        h.HearingAidEnabled = h.HearingAidRequested = null;
+        check(!DongleHealthPresentation.CanEditFitting(View()), "A request alone cannot unlock an unknown mode.");
+        h.HearingAidEnabled = true;
+        h.HearingAidEnrolled = false;
+        check(!DongleHealthPresentation.CanEditFitting(View()), "A fitting requires enrollment.");
+        h.HearingAidEnrolled = true;
+        d.Generation++;
+        h.HearingBoostRequested = null;
+        edit.Update(View(), true);
+        check(edit.ExpectedBoostRequest is null && !edit.Draft!.LeftConversationBoost && Route() is null,
+            "No request or draft may survive a connection change.");
+    }
+
+    private static void GainSwipe(Action<bool, string> check)
+    {
+        const byte swipe = ControlId.GainSwipe;
+        var source = new Snapshot();
+        var d = source.Dongle;
+        d.Selected = d.Present = d.Connected = d.ControlsReady = true;
+        d.Session = 7;
+        d.Generation = 2;
+        d.Capabilities = 24;
+        var h = d.Health;
+        h.Available = true;
+        h.HearingAidEnrolled = true;
+        h.HearingAidEnabled = true;
+        h.DeviceControls[0x25] = 1;
+        h.DeviceControls[0x23] = 2;
+        Snapshot View() => DongleHealthPresentation.Project(source);
+        bool CanChange() => DongleHealthPresentation.CanSetGainSwipe(View());
+        foreach (var model in new[] { "A2931", "A3047", "A3063" })
+        {
+            h.Model = model;
+            h.DeviceControls.Remove(swipe);
+            check(!CanChange(), "Volume swipe and speed cannot stand in for amplification swipe.");
+            h.DeviceControls[swipe] = 0x101;
+            check(!CanChange() && DeviceSettingStatus.DisplayValue(View(), swipe) is null,
+                "An unfamiliar amplification swipe report stays read-only.");
+            h.DeviceControls[swipe] = 2;
+            check(CanChange(), "A fitted Pro 2 or Pro 3 can change swipes without editing its hearing profile.");
+        }
+        var target = View().DeviceId;
+        var on = new SetDeviceControlCmd { Id = swipe, DeviceId = target, Value = DeviceSettingStatus.ToggleValue(swipe, true) };
+        check(DongleHealthPresentation.Route(source, target, on) is DongleHealthCmd
+            { Session: 7, Generation: 2, Command: SetDeviceControlCmd { Id: 0x2F, Value: 1, DeviceId: "dongle:7:2" } } &&
+            DeviceSettingStatus.ToggleValue(swipe, false) == 2, "Gain swipe sends its own switch value to the selected pair.");
+        check(DongleHealthPresentation.Route(source, target, new SetDeviceControlCmd { Id = swipe, Value = 1 }) is null,
+            "An amplification swipe request must name its connection.");
+        h.HearingAidEnabled = false;
+        check(!CanChange() && DongleHealthPresentation.Route(source, target, on) is null, "Hearing Aid Off blocks swipe changes.");
+        h.HearingAidRequested = true;
+        h.DeviceControlsRequested[swipe] = 1;
+        check(CanChange() && DeviceSettingStatus.DisplayValue(View(), swipe) == 1 &&
+            DeviceSettingStatus.Text(View(), swipe) == Localize.Get("DeviceSetting.Sent") &&
+            View().DeviceControls[swipe] == 2 && !View().HearingAidEditable,
+            "Silent On replies leave swipes reversible without confirming a report or unlocking the fitting.");
+        h.DeviceControlsPending[swipe] = 2;
+        check(!CanChange() && DeviceSettingStatus.DisplayValue(View(), swipe) == 2,
+            "A pending Off previews the choice and blocks another write.");
+        h.DeviceControlsPending.Clear();
+        check(DeviceSettingStatus.DisplayValue(View(), swipe) == 1, "A rejected Off restores the previous choice.");
+        h.DeviceControls[swipe] = 1;
+        h.DeviceControlsRequested[swipe] = 2;
+        check(CanChange() && DeviceSettingStatus.DisplayValue(View(), swipe) == 2 && View().DeviceControls[0x25] == 1,
+            "A silent Off is independent of playback volume swipes.");
+        h.DeviceControlsRequested.Clear();
+        check(DeviceSettingStatus.DisplayValue(View(), swipe) == 1, "A fresh report supersedes the sent choice.");
+        h.HearingAidEnabled = true;
+        h.HearingAidRequested = false;
+        check(!CanChange(), "A silent Hearing Aid Off blocks amplification swipes despite an older On report.");
+        h.HearingAidRequested = null;
+        h.HearingAidEnrolled = false;
+        check(!CanChange(), "The active pair must have a hearing profile.");
+        h.HearingAidEnrolled = true;
+        h.Model = "A3056";
+        check(!CanChange(), "A stray report cannot enable amplification swipes on AirPods 4.");
+        h.Model = "A3063";
+        d.MicrophoneActive = true;
+        check(!CanChange(), "Microphone use blocks amplification swipe writes.");
+        d.MicrophoneActive = false;
+        h.DeviceSettingsPending = true;
+        check(!CanChange(), "Wait for the current settings request.");
+        h.DeviceSettingsPending = false;
+        var old = View();
+        d.Generation++;
+        check(!DongleHealthPresentation.CanSetGainSwipe(old) && DongleHealthPresentation.Route(source, target, on) is null &&
+            DongleHealthPresentation.Route(source, View().DeviceId, on) is null,
+            "A stale swipe request cannot move to another connection.");
+    }
+
+    private static void StemShortcuts(Action<bool, string> check)
+    {
+        static CompanionPreferences Saved(string? assignment = null) => new()
+        {
+            DeviceId = "00112233abcd",
+            Records = assignment is null ? [] : [new() { Key = "stem_shortcuts", Rev = "0000000000000001",
+                Origin = "pc", Value = System.Text.Json.JsonSerializer.SerializeToElement(assignment) }]
+        };
+        var s = new Snapshot();
+        var d = s.Dongle;
+        d.Selected = d.Present = d.Connected = d.ControlsReady = true;
+        d.PairedDeviceId = "00112233ABCD";
+        d.Session = 7;
+        d.Capabilities = 0x0200;
+        check(d.PreferencePair == "00112233abcd", "Query the selected pair after attaching a dongle.");
+        d.Ambiguous = true;
+        check(d.PreferencePair is null, "A missing board selection clears the preference target.");
+        d.Ambiguous = false;
+        d.Health = new() { Model = "A3063", Available = true, HearingAidEnabled = false, HearingAidEnrolled = true };
+        d.Health.DeviceControls[Feature.ConversationalAwareness] = 2;
+        var edit = new StemShortcutEdit();
+        edit.Update(s, Saved(), true);
+        check(!edit.Visible && edit.Begin(edit.Toggle) is null, "Legacy firmware cannot assign stem shortcuts.");
+        d.Health.StemShortcutsAvailable = true;
+        edit.Update(s, Saved(), false);
+        check(!edit.Visible && !edit.Enabled, "Stem shortcuts share the experimental opt-in.");
+        d.Health.Model = "A2084";
+        edit.Update(s, Saved(), true);
+        check(!edit.Visible, "Hide shortcuts on models that support neither toggle.");
+        d.Health.Model = "A3454";
+        edit.Update(s, Saved(), true);
+        check(!edit.Visible, "Conversation Awareness on headphones cannot authorize a stem shortcut.");
+        d.Health.Model = "A3056";
+        edit.Update(s, Saved(), true);
+        var rightConversation = StemAssignment.Native.WithSide(false, StemAction.Conversation);
+        var leftHearing = StemAssignment.Native.WithSide(true, StemAction.Hearing);
+        check(edit.Visible && !edit.SupportsHearing && edit.Toggle == rightConversation &&
+            edit.CanChoose(rightConversation) && !edit.CanChoose(leftHearing),
+            "A stem-capable model reporting shortcut support can use Conversation Awareness alone.");
+        d.Health.Model = "A3063";
+        d.Health.HearingAidEnrolled = false;
+        edit.Update(s, Saved(), true);
+        check(edit.CanChoose(edit.Toggle) && edit.HelpKey(leftHearing) == "HearingAid.SetupRequired" &&
+            edit.Begin(leftHearing) is null, "Only assignments using Hearing Aid require enrollment.");
+        var shortcut = edit.Begin(edit.Toggle)!.Value;
+        check(shortcut.Value == "previous_conversation", "Opting in without a fitting keeps Previous Track on the left.");
+        edit.Update(s, new() { DeviceId = "00112233abcd", Error = "unavailable", Records = Saved(shortcut.Value).Records }, true);
+        check(edit.Pending is null && !edit.Fail(shortcut.RequestId) && !edit.Enabled && !edit.CanChoose(rightConversation) &&
+            edit.CurrentHelpKey == "Stem.PreferencesUnavailable", "Ignore stale assignments after a preference read error.");
+        edit.Update(s, Saved(shortcut.Value), true);
+        check(edit.Assignment == rightConversation, "Recover the saved shortcut when preferences return.");
+        d.Health.HearingAidEnrolled = true;
+        edit.Update(s, Saved(shortcut.Value), true);
+        check(edit.Assignment == rightConversation, "A new fitting cannot rewrite a saved mapping.");
+        edit.Update(s, Saved(), true);
+        check(!edit.CanChoose(leftHearing), "Wait for the shared assistance state before assigning Hearing Aid On.");
+        d.Health.HearingAidEnabled = true;
+        edit.Update(s, Saved(), true);
+        check(edit.CanChoose(leftHearing), "A known enabled Hearing Aid still offers its Off shortcut.");
+        d.Health.HearingAidEnabled = null;
+        foreach (bool on in new[] { true, false })
+        {
+            d.Health.HearingAidRequested = on;
+            edit.Update(s, Saved(), true);
+            check(edit.CanChoose(leftHearing) && edit.CanChoose(edit.Toggle),
+                "A completed Hearing Aid request keeps both stem assignments available.");
+        }
+        d.Health.HearingAidRequested = null;
+        edit.Update(s, Saved(), true);
+        check(!edit.CanChoose(leftHearing) && edit.CanChoose(rightConversation),
+            "An unknown hearing mode without a request still needs a report.");
+        d.Health.HearingAidEnabled = false;
+        d.Health.MediaAssistEnabled = false;
+        d.Health.DeviceControls.Clear();
+        d.Health.DeviceControlsRequested[Feature.ConversationalAwareness] = 1;
+        edit.Update(s, Saved(), true);
+        check(!edit.CanChoose(edit.Toggle) && edit.CanChoose(leftHearing),
+            "Conversation Awareness requires a live report only when assigned.");
+        d.Health.DeviceControls[Feature.ConversationalAwareness] = 2;
+        d.Health.DeviceControlsPending[Feature.ConversationalAwareness] = 1;
+        edit.Update(s, Saved(), true);
+        check(!edit.CanChoose(rightConversation) && edit.CanChoose(leftHearing),
+            "Pending Conversation Awareness does not block a Hearing Aid shortcut.");
+        d.Health.DeviceControlsPending.Clear();
+        d.MicrophoneActive = true;
+        edit.Update(s, Saved(), true);
+        check(!edit.CanChoose(leftHearing) && !edit.CanChoose(rightConversation), "Wait for microphone use to end.");
+        d.MicrophoneActive = false;
+        edit.Update(s, Saved(), true);
+        check(!edit.Enabled && edit.Assignment == StemAssignment.Native && edit.Begin(StemAssignment.Native) is null,
+            "Missing preferences use Previous Track on both sides without saving.");
+        check(edit.Begin(edit.Toggle) is { DeviceId: "00112233abcd", Value: "hearing_aid_left" } &&
+            edit.Assignment is { Left: StemAction.Hearing, Right: StemAction.Conversation },
+            "Opting in assigns Hearing Aid left and Conversation Awareness right.");
+        edit.Update(s, Saved(), true);
+        check(edit.Enabled && !edit.CanChoose(leftHearing) && !edit.CanChoose(edit.Toggle) && !edit.Fail(0),
+            "A stale update or unrelated reply cannot supersede a save.");
+        edit.Update(s, Saved("hearing_aid_left"), true);
+        var retry = edit.Begin(rightConversation);
+        check(retry is { Value: "previous_conversation" } && edit.Fail(retry.Value.RequestId) && edit.Failed &&
+            edit.Assignment == StemAssignment.Default, "Roll back a rejected side change.");
+        edit.Update(s, Saved("hearing_aid_right"), true);
+        check(!edit.Failed && edit.Assignment is { Left: StemAction.Conversation, Right: StemAction.Hearing },
+            "A later save report clears the failure and updates both assignments.");
+
+        foreach (var (left, action, value) in new[]
+        {
+            (false, StemAction.Conversation, "conversation_conversation"),
+            (true, StemAction.Previous, "previous_conversation"),
+            (true, StemAction.Hearing, "hearing_aid_left"),
+            (false, StemAction.Hearing, "hearing_hearing"),
+            (true, StemAction.Previous, "previous_hearing"),
+            (true, StemAction.Conversation, "hearing_aid_right"),
+            (false, StemAction.Previous, "conversation_previous"),
+            (true, StemAction.Hearing, "hearing_previous"),
+            (true, StemAction.Previous, "native"),
+        })
+        {
+            var next = edit.Assignment.WithSide(left, action);
+            check(edit.Begin(next)?.Value == value, $"Change just one side to save {value}.");
+            edit.Update(s, Saved(value), true);
+            check(edit.Assignment == next && edit.Pending is null && edit.Enabled == (value != "native"),
+                $"Confirm {value} and turn off only for two Previous Track assignments.");
+        }
+        d.Connected = false;
+        d.Health = new();
+        edit.Update(s, Saved("hearing_aid_right"), false);
+        check(edit.Visible && edit.CurrentHelpKey == "Dongle_NotConnected" &&
+            !edit.CanChoose(leftHearing) && edit.Begin(edit.Toggle) is { Value: "native" },
+            "Saved overrides can be cleared even after losing support.");
+        ulong request = edit.Pending!.Value;
+        d.PairedDeviceId = "001122334455";
+        edit.Update(s, Saved("hearing_aid_right"), true);
+        check(!edit.Visible && !edit.Enabled && !edit.Fail(request), "An old pair's assignments and pending reply cannot cross a selection change.");
     }
 }

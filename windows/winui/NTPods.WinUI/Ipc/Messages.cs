@@ -237,6 +237,8 @@ public sealed record NearbyFinderState
     [JsonPropertyName("rssi")] public short? Rssi { get; init; }
     [JsonPropertyName("trend")] public string Trend { get; init; } = "unknown";
     [JsonPropertyName("last_heard_age_ms")] public ulong? LastHeardAgeMs { get; init; }
+    [JsonIgnore] public bool IsValid => Rssi is null or (>= -126 and <= 20) &&
+        Trend is "unknown" or "stronger" or "steady" or "weaker" && (!Active || AvailableIdentity);
 }
 
 public sealed class DongleAudioState
@@ -326,10 +328,13 @@ public sealed class DongleHealthState
     [JsonPropertyName("device_controls_pending")] public Dictionary<byte, uint> DeviceControlsPending { get; set; } = new();
     [JsonPropertyName("device_settings_pending")] public bool DeviceSettingsPending { get; set; }
     [JsonPropertyName("device_settings_error")] public string? DeviceSettingsError { get; set; }
+    [JsonPropertyName("eq")] public Equalizer? Eq { get; set; }
+    [JsonPropertyName("eq_pending")] public Equalizer? EqPending { get; set; }
     [JsonPropertyName("allow_off_requested")] public bool? AllowOffRequested { get; set; }
     [JsonPropertyName("adaptive_strength_requested")] public uint? AdaptiveStrengthRequested { get; set; }
     [JsonPropertyName("anc_unconfirmed")] public bool AncUnconfirmed { get; set; }
     [JsonPropertyName("firmware_auto_pause")] public bool FirmwareAutoPause { get; set; }
+    [JsonPropertyName("stem_shortcuts_available")] public bool StemShortcutsAvailable { get; set; }
     [JsonPropertyName("reconnect_automatically")] public bool? ReconnectAutomatically { get; set; }
     [JsonPropertyName("reconnect_policy_error")] public bool ReconnectPolicyError { get; set; }
     [JsonPropertyName("audio_owned"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -337,8 +342,18 @@ public sealed class DongleHealthState
     [JsonPropertyName("audio")] public DongleAudioState? Audio { get; set; }
     [JsonPropertyName("performance")] public DonglePerformanceState? Performance { get; set; }
     [JsonPropertyName("motion_status")] public DongleMotionStatus? MotionStatus { get; set; }
+    [JsonPropertyName("heart_rate_supported")] public bool HeartRateSupported { get; set; }
     [JsonPropertyName("nearby_finder")] public NearbyFinderState NearbyFinder { get; set; } = new();
+    [JsonPropertyName("case_finder")] public NearbyFinderState CaseFinder { get; set; } = new();
+    [JsonPropertyName("case_keep_awake_supported")] public bool CaseKeepAwakeSupported { get; set; }
+    [JsonPropertyName("case_keep_awake_enabled")] public bool CaseKeepAwakeEnabled { get; set; }
+    [JsonPropertyName("case_keep_awake_active")] public bool CaseKeepAwakeActive { get; set; }
+    [JsonPropertyName("case_keep_awake_remaining_ms")] public ulong? CaseKeepAwakeRemainingMs { get; set; }
     [JsonPropertyName("hearing_aid_enabled")] public bool? HearingAidEnabled { get; set; }
+    [JsonPropertyName("hearing_aid_requested"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? HearingAidRequested { get; set; }
+    [JsonPropertyName("hearing_boost_requested"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? HearingBoostRequested { get; set; }
     [JsonPropertyName("hearing_aid_revision")] public ulong HearingAidRevision { get; set; }
     [JsonPropertyName("hearing_aid_enrolled")] public bool? HearingAidEnrolled { get; set; }
     [JsonPropertyName("media_assist_enabled")] public bool? MediaAssistEnabled { get; set; }
@@ -351,16 +366,21 @@ public sealed class DongleHealthState
     [JsonPropertyName("hardware_diagnostics")] public HardwareDiagnostics? HardwareDiagnostics { get; set; }
     [JsonPropertyName("hardware_diagnostics_pending")] public bool HardwareDiagnosticsPending { get; set; }
     [JsonPropertyName("hardware_diagnostics_error")] public string? HardwareDiagnosticsError { get; set; }
+    [JsonPropertyName("loud_sound_reduction_available")] public bool LoudSoundReductionAvailable { get; set; }
+    [JsonPropertyName("loud_sound_reduction")] public bool? LoudSoundReduction { get; set; }
+    [JsonPropertyName("loud_sound_reduction_writable")] public bool LoudSoundReductionWritable { get; set; }
+    [JsonPropertyName("loud_sound_reduction_pending")] public bool LoudSoundReductionPending { get; set; }
+    [JsonPropertyName("loud_sound_reduction_error")] public string? LoudSoundReductionError { get; set; }
     [JsonPropertyName("hearing_metadata")] public HearingMetadata? HearingMetadata { get; set; }
     [JsonPropertyName("hearing_metadata_pending")] public bool HearingMetadataPending { get; set; }
     [JsonPropertyName("hearing_metadata_error")] public string? HearingMetadataError { get; set; }
     [JsonPropertyName("hardware_check")] public HardwareCheckState? HardwareCheck { get; set; }
     [JsonIgnore] public bool IsValid => Model is not null && Firmware is not null && DeviceControls is not null &&
-        DeviceControlsRequested is not null && DeviceControlsPending is not null && NearbyFinder is not null &&
+        DeviceControlsRequested is not null && DeviceControlsPending is not null &&
         DeviceControls.Count <= 32 && DeviceControlsRequested.Count <= 32 && DeviceControlsPending.Count <= 32 &&
-        NearbyFinder.Rssi is null or (>= -126 and <= 20) &&
-        NearbyFinder.Trend is "unknown" or "stronger" or "steady" or "weaker" &&
-        (!NearbyFinder.Active || NearbyFinder.AvailableIdentity) &&
+        Eq is not { IsValid: false } && EqPending is not { IsValid: false } &&
+        NearbyFinder is { IsValid: true } && CaseFinder is { IsValid: true } &&
+        CaseKeepAwakeRemainingMs is null or <= 86_400_000 &&
         Audio is not { IsValid: false } && Performance is not { IsValid: false } && MotionStatus is not { Primary: > 2 } &&
         Transparency is not { IsValid: false } &&
         HearingAidSettings is not { IsValid: false } && HardwareDiagnostics is not { IsValid: false } &&
@@ -390,7 +410,21 @@ public sealed class DongleState
     [JsonIgnore] public bool HasOutputVolume => Present && !Ambiguous && Selected && Connected &&
         UsbAudioAvailable && Session != 0 && Generation != 0 && PairToken != 0 &&
         Serial is { Length: > 0 } && OutputVolume is { Percent: <= 100 };
+    // The relay can own the buds for a phone. A pause or missing readback
+    // does not establish a new route.
+    [JsonIgnore] internal bool? PcPlaybackOwned => this switch
+    {
+        { Health.AudioOwned: true, Streaming: true, UsbPlayback: true } => true,
+        { Health.AudioOwned: false } => false,
+        { Health.AudioOwned: true, Streaming: true, UsbPlayback: false, PhoneConnected: true, MicrophoneActive: false,
+            Health.Audio: { Input: 2, Streaming: true, MicrophoneActive: false } } => false,
+        _ => null
+    };
     [JsonPropertyName("paired_device_id")] public string? PairedDeviceId { get; set; }
+    // The local preference store accepts only a selected pair with explicit routing support.
+    [JsonIgnore] public string? PreferencePair => Present && !Ambiguous && Selected && Session != 0 &&
+        (Capabilities & 0x0200) != 0 && PairedDeviceId is { Length: 12 } pair &&
+        !pair.Equals("ffffffffffff", StringComparison.OrdinalIgnoreCase) ? pair.ToLowerInvariant() : null;
     [JsonPropertyName("present")] public bool Present { get; set; }
     [JsonPropertyName("ambiguous")] public bool Ambiguous { get; set; }
     [JsonPropertyName("session")] public ulong Session { get; set; }
@@ -407,6 +441,7 @@ public sealed class DongleState
     [JsonPropertyName("anc")] public byte Anc { get; set; }
     [JsonPropertyName("battery")] public Battery Battery { get; set; } = new();
     [JsonPropertyName("battery_age_ms")] public uint?[] BatteryAgeMs { get; set; } = [null, null, null];
+    [JsonPropertyName("battery_age_as_of_ms")] public ulong? BatteryAgeAsOfMs { get; set; }
     [JsonPropertyName("battery_present")] public byte BatteryPresent { get; set; }
     [JsonPropertyName("battery_case_source")] public byte BatteryCaseSource { get; set; }
     [JsonPropertyName("codec")] public byte Codec { get; set; }
@@ -438,6 +473,7 @@ public sealed class DongleState
 
 public sealed class Snapshot
 {
+    [JsonIgnore] internal ulong SessionEpoch { get; set; }
     [JsonIgnore] internal bool VolumeOnly { get; set; }
     [JsonPropertyName("dongle")] public DongleState Dongle { get; set; } = new();
     [JsonPropertyName("device_id")] public string DeviceId { get; set; } = "";
@@ -592,10 +628,12 @@ public static class Feature
     public const byte AllowOff = 0x34;                // 52
 }
 
-/// The raw control id for Adaptive-Audio noise strength (value 0..=100).
+/// Raw control identifiers for device settings.
 public static class ControlId
 {
     public const byte AdaptiveNoiseStrength = 0x2E; // 46
+    public const byte GainSwipe = 0x2F;
+    public const byte En352Protection = 0x37;
 }
 
 // ---------------------------------------------------------------------------
@@ -720,6 +758,15 @@ public sealed class SetPlaybackGameModeCmd
     [JsonPropertyName("enabled")] public bool Enabled { get; init; }
 }
 
+public sealed class SetDongleEqCmd
+{
+    [JsonPropertyName("cmd")] public string Cmd => "set_dongle_eq";
+    [JsonPropertyName("device_id")] public required string DeviceId { get; init; }
+    [JsonPropertyName("pair_token")] public required ulong PairToken { get; init; }
+    [JsonPropertyName("expected")] public required Equalizer Expected { get; init; }
+    [JsonPropertyName("requested")] public required Equalizer Requested { get; init; }
+}
+
 public sealed class SetDongleAudioProfileCmd
 {
     [JsonPropertyName("cmd")] public string Cmd => "set_dongle_audio_profile";
@@ -834,6 +881,30 @@ public sealed record ConversationPolicy
     }
 }
 
+internal enum StemAction { Previous, Hearing, Conversation }
+
+internal sealed record StemAssignment(string Value, StemAction Left, StemAction Right)
+{
+    public static readonly StemAssignment Native = new("native", StemAction.Previous, StemAction.Previous);
+    public static readonly StemAssignment Default = new("hearing_aid_left", StemAction.Hearing, StemAction.Conversation);
+    private static readonly StemAssignment[] Choices =
+    [
+        Native, Default,
+        new("hearing_aid_right", StemAction.Conversation, StemAction.Hearing),
+        new("previous_hearing", StemAction.Previous, StemAction.Hearing),
+        new("previous_conversation", StemAction.Previous, StemAction.Conversation),
+        new("hearing_previous", StemAction.Hearing, StemAction.Previous),
+        new("hearing_hearing", StemAction.Hearing, StemAction.Hearing),
+        new("conversation_previous", StemAction.Conversation, StemAction.Previous),
+        new("conversation_conversation", StemAction.Conversation, StemAction.Conversation),
+    ];
+
+    public static StemAssignment? Parse(string? value) => Choices.FirstOrDefault(c => c.Value == value);
+    public bool Uses(StemAction action) => Left == action || Right == action;
+    public StemAssignment WithSide(bool left, StemAction action) =>
+        Choices.Single(c => c.Left == (left ? action : Left) && c.Right == (left ? Right : action));
+}
+
 public sealed class CompanionPreference
 {
     [JsonPropertyName("key")] public string Key { get; init; } = "";
@@ -846,7 +917,8 @@ public sealed class CompanionPreference
     public static bool ValidValue(string key, JsonElement value)
     {
         if (key is "host_auto_pause" or "connection_popup_enabled" or "cache_disconnected_battery" or
-            "call_takeover_enabled" or "call_return_enabled") return value.ValueKind is JsonValueKind.True or JsonValueKind.False;
+            "call_takeover_enabled" or "call_return_enabled" or "case_keep_awake")
+            return value.ValueKind is JsonValueKind.True or JsonValueKind.False;
         if (key == "conversation_policy") return ExactObject(value, "mode", "first", "second", "pause_media") &&
             value.Deserialize<ConversationPolicy>(Wire.Json) is { IsValid: true };
         if (key == "desired_hold_actions")
@@ -859,6 +931,7 @@ public sealed class CompanionPreference
         return key switch
         {
             "theme" => text is "system" or "light" or "dark",
+            "stem_shortcuts" => StemAssignment.Parse(text) is not null,
             "desired_microphone_side" => text is "unset" or "auto" or "right" or "left",
             "desired_ear_detection" or "desired_case_sounds" or "desired_allow_off" => text is "unset" or "on" or "off",
             "desired_swipe_duration" => text is "unset" or "0" or "1" or "2",
@@ -887,7 +960,7 @@ public sealed class CompanionPreferences
     [JsonPropertyName("peer_prefs")] public bool PeerPrefs { get; init; }
     [JsonPropertyName("peer_calls")] public bool PeerCalls { get; init; }
     [JsonPropertyName("error")] public string? Error { get; init; }
-    [JsonIgnore] public bool IsValid => Records is { Length: <= 15 } && Records.All(record => record is { IsValid: true }) &&
+    [JsonIgnore] public bool IsValid => Records is { Length: <= 17 } && Records.All(record => record is { IsValid: true }) &&
         Records.Select(record => record.Key).Distinct(StringComparer.Ordinal).Count() == Records.Length && Error is null or { Length: <= 512 };
     public bool Matches(string deviceId) => DeviceId is { Length: > 0 } &&
         string.Equals(DeviceId.Replace(":", ""), deviceId.Replace(":", ""), StringComparison.OrdinalIgnoreCase);
@@ -920,10 +993,15 @@ public sealed class ToggleMuteCmd
     [JsonPropertyName("cmd")] public string Cmd => "toggle_mute";
 }
 
-public sealed class SetHeartRateCmd
+public sealed class HeartRateCmd
 {
-    [JsonPropertyName("cmd")] public string Cmd => "set_heart_rate";
-    [JsonPropertyName("on")] public bool On { get; init; }
+    [JsonPropertyName("cmd")] public string Cmd => "heart_rate";
+    [JsonPropertyName("session")] public ulong Session { get; init; }
+    [JsonPropertyName("generation")] public uint Generation { get; init; }
+    [JsonPropertyName("pair_token")] public ulong PairToken { get; init; }
+    [JsonPropertyName("request_id")] public ulong RequestId { get; init; }
+    [JsonPropertyName("action")] public required string Action { get; init; }
+    [JsonPropertyName("sent_at_ms")] public ulong SentAtMs => (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 }
 
 public sealed class SetHeadTrackingCmd
@@ -942,6 +1020,13 @@ public sealed class StopNearbyFinderCmd
 {
     [JsonPropertyName("cmd")] public string Cmd => "stop_nearby_finder";
     [JsonPropertyName("device_id")] public required string DeviceId { get; init; }
+}
+
+public sealed class DongleLoudSoundReductionCmd
+{
+    [JsonPropertyName("cmd")] public string Cmd => "dongle_loud_sound_reduction";
+    [JsonPropertyName("pair_token")] public required ulong PairToken { get; init; }
+    [JsonPropertyName("on")] public bool? On { get; init; }
 }
 
 public sealed class GetLoudSoundReductionCmd
@@ -1018,6 +1103,15 @@ public sealed record HearingTestModeProbeResult
 public sealed class GetHearingAidCmd
 {
     [JsonPropertyName("cmd")] public string Cmd => "get_hearing_aid";
+}
+
+public sealed class EditDongleFittingCmd
+{
+    [JsonPropertyName("cmd")] public string Cmd => "edit_dongle_fitting";
+    [JsonPropertyName("request_id")] public ulong RequestId { get; init; }
+    [JsonPropertyName("expected")] public required HearingAidSettings Expected { get; init; }
+    [JsonPropertyName("expected_boost_request")] public bool? ExpectedBoostRequest { get; init; }
+    [JsonPropertyName("settings")] public required HearingAidSettings Settings { get; init; }
 }
 
 public sealed class SetHearingAidCmd
@@ -1116,6 +1210,18 @@ public abstract record DaemonEvent
     public sealed record PairedLid(string DeviceId, bool LidOpen, ulong Sequence) : DaemonEvent;
     public sealed record CommandResult(string Command, ulong RequestId, bool Ok, string Message) : DaemonEvent;
     public sealed record ReceiverReport(ulong RequestId, ulong Session, uint Generation, DongleReport Report) : DaemonEvent;
+    public sealed record HeartRate(
+        [property: JsonRequired, JsonPropertyName("session")] ulong Session,
+        [property: JsonRequired, JsonPropertyName("generation")] uint Generation,
+        [property: JsonRequired, JsonPropertyName("pair_token")] ulong PairToken,
+        [property: JsonRequired, JsonPropertyName("request_id")] ulong RequestId,
+        [property: JsonRequired, JsonPropertyName("active")] bool Active,
+        [property: JsonRequired, JsonPropertyName("bpm")] byte? Bpm,
+        [property: JsonRequired, JsonPropertyName("age_ms")] uint AgeMs,
+        [property: JsonRequired, JsonPropertyName("as_of_ms")] ulong AsOfMs) : DaemonEvent
+    {
+        public override string ToString() => nameof(HeartRate);
+    }
     public sealed record HearingTestModeProbe(ulong RequestId, string DeviceId, bool EnableCheck, HearingTestModeProbeResult Result) : DaemonEvent;
     public sealed record HeadTracking(ulong TimestampMs, short Horizontal, short Vertical, MotionReport? Motion = null) : DaemonEvent
     {
@@ -1255,6 +1361,12 @@ public static class Wire
                         !root.TryGetProperty("result", out var probeResult) || probeResult.ValueKind != JsonValueKind.Object ||
                         probeResult.Deserialize<HearingTestModeProbeResult>(Json) is not { IsValid: true } parsedProbe) return null;
                     return new DaemonEvent.HearingTestModeProbe(probeId, probeDevice, enableCheck.GetBoolean(), parsedProbe);
+
+                case "heart_rate":
+                    var reading = root.Deserialize<DaemonEvent.HeartRate>(Json);
+                    if (reading is not { Session: > 0, Generation: > 0, PairToken: > 0, RequestId: > 0, AsOfMs: > 0, AgeMs: < 2500 } ||
+                        (reading.Bpm is null ? reading.AgeMs != 0 : !reading.Active || reading.Bpm is < 30 or > 220)) return null;
+                    return reading;
 
                 case "dongle_report":
                     if (!root.TryGetProperty("request_id", out var reportId) || reportId.ValueKind != JsonValueKind.Number ||

@@ -9,9 +9,12 @@ Windows 11 x64, WinUI 3 and the USB AirPods Dongle.
 ## Users and purpose
 
 NTPods helps people pair AirPods with a Pico 2 W, choose an audio profile,
-adjust their AirPods and update the buds and charging case. People listening
-in surround can calibrate their head tracking and place virtual speakers.
-[Model support](docs/WINDOWS-MODEL-SUPPORT.md) varies by feature.
+adjust [listening and hearing settings](docs/WINDOWS-FEATURES.md) and check
+earbud and case updates. People using Pro 3 with Steam Streaming Speakers
+can calibrate head tracking and place virtual speakers. The experimental
+[heart rate view](docs/WINDOWS-FEATURES.md#heart-rate) requires an explicit
+start each time. Check [model support](docs/WINDOWS-MODEL-SUPPORT.md)
+and [hardware coverage](docs/WINDOWS-VALIDATION.md) separately.
 
 ## Capabilities and constraints
 

@@ -44,6 +44,12 @@ internal static class SelectedDeviceChecks
             "The popup and cache honor the pair's settings without sharing artwork between boards.");
         check(tray.AncCommand(3) is DongleHealthCmd { Session: 8, Generation: 3, Command: SetAncCmd { Mode: 3 } },
             "Tray noise controls target the current dongle session.");
+        dongle.Health.AncUnconfirmed = true;
+        var unconfirmed = new TrayPresentation(native, now);
+        check(tray.NoiseMode == 2 && unconfirmed.NoiseMode is null && !unconfirmed.Tooltip().Contains("Anc_NoiseCancellation") &&
+            unconfirmed.AncCommand(3) is DongleHealthCmd,
+            "After a timeout the tray hides the last mode until confirmed and still allows a retry.");
+        dongle.Health.AncUnconfirmed = false;
         dongle.OutputVolume = new() { Percent = 40, Muted = false };
         var drag = new Snapshot { VolumeOnly = true };
         drag.Dongle.OutputVolume = new() { Percent = 50, Muted = false };
@@ -76,10 +82,12 @@ internal static class SelectedDeviceChecks
         check(SelectedDevicePresentation.ConnectCommand(native) is { Session: 9, Generation: 4, Opcode: 1 },
             "An explicit header Connect carries the current selected dongle session and generation.");
         dongle.Pending = true;
+        check(SelectedDevicePresentation.SupportsDongleConnect(dongle), "Keep a supported Connect action visible while busy.");
         check(SelectedDevicePresentation.ConnectCommand(native) is null, "Pending dongle work cannot be superseded by header Connect.");
         dongle.Pending = false; dongle.Health.TransparencyPending = true;
         check(SelectedDevicePresentation.ConnectCommand(native) is null, "Connect respects the existing settings workflow guard.");
         dongle.Health.TransparencyPending = false; dongle.Ambiguous = true;
+        check(!SelectedDevicePresentation.SupportsDongleConnect(dongle), "Hide Connect until a single board is selected.");
         var ambiguous = SelectedDevicePresentation.Project(native, now);
         check(!ambiguous.Connected && !ambiguous.AudioOutputReady && ambiguous.Battery.Left is null && ambiguous.Model == "" && ambiguous.DevName == "" &&
             SelectedDevicePresentation.ConnectCommand(native) is null, "An ambiguous board selection exposes neither another pair nor a Connect action.");
@@ -91,5 +99,42 @@ internal static class SelectedDeviceChecks
         selected = SelectedDevicePresentation.Project(native, now);
         check(!selected.AudioOutputReady && !BatteryPresentation.IsLive(selected) && SelectedDevicePresentation.ConnectCommand(native) is null,
             "USB removal makes every cached observation stale and blocks commands.");
+
+        var usb = new Snapshot { Dongle = new() {
+            Selected = true, Present = true, Connected = true, ControlsReady = true, Capabilities = 16,
+            Session = 1, Generation = 1, Serial = "BOARD-A", PairedDeviceId = "AABBCCDDEEFF", Codec = 3,
+            Health = new() { Available = true, Audio = new() { GameModeRequested = true, GameModeState = "confirmed" } }
+        } };
+        var identity = new DeviceViewIdentity();
+        void Present() => identity.Update(SelectedDevicePresentation.Project(usb, now));
+        Present();
+        usb.Dongle.Generation++;
+        usb.Dongle.Health.Model = "A3063";
+        Present();
+        check(!identity.SwitchedDevice, "Model discovery and control recovery keep the same USB subpage open.");
+        usb.Dongle.Serial = "BOARD-B";
+        Present();
+        check(identity.SwitchedDevice, "A new board retires the old subpage even when the native device ID stays empty.");
+        usb.Dongle.PairedDeviceId = "001122334455";
+        Present();
+        check(identity.SwitchedDevice, "New AirPods on the same board retire the previous pair's navigation.");
+        Present();
+        check(!identity.SwitchedDevice, "Only the first snapshot of a new pair resets the page.");
+
+        string Playback() => SelectedDevicePresentation.PlaybackSummary(DongleHealthPresentation.Project(usb));
+        check(Playback() == "AAC-ELD · Playback_GameMode", "Confirmed Game Mode must keep the active codec visible.");
+        usb.Dongle.Health.Audio = new() { GameModeRequested = true, GameModeState = "pending" };
+        check(Playback() == "AAC-ELD", "A pending request does not advertise Game Mode as active.");
+        usb.Dongle.Connected = false;
+        check(Playback() == "", "Disconnect clears the playback summary.");
+        usb.Dongle.Connected = true;
+        var controls = DongleHealthPresentation.Project(usb);
+        check(SelectedDevicePresentation.MicrophoneSummary(controls) == "", "An unreported microphone side is not Automatic.");
+        controls.DeviceControls[1] = 1;
+        check(SelectedDevicePresentation.MicrophoneSummary(controls) == "DeviceControls.Right", "Microphone Mode shows the reported side.");
+        controls.DeviceControlsPending[1] = 2;
+        check(SelectedDevicePresentation.MicrophoneSummary(controls) == "DeviceControls.Left", "The row follows the pending microphone selection.");
+        controls.DeviceControls[1] = 99;
+        check(SelectedDevicePresentation.MicrophoneSummary(controls) == "", "Unknown microphone reports are never guessed.");
     }
 }

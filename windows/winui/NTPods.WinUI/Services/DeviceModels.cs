@@ -48,7 +48,7 @@ internal static class DeviceModels
     public static bool SupportsControl(Snapshot s, byte id) => Find(s.Model) is { Known: true } profile
         ? profile.Controls.Contains(id) && (id != Feature.AllowOff || AllowOffOption(s)) &&
             (id != 0x35 || FirmwareMajor(s.Firmware) >= 8)
-        : id is 0x01 or 0x0A or 0x16 or 0x17 or 0x18 or 0x1A or 0x1B or 0x1F or 0x23 or 0x24 or 0x31 or 0x3B or 0x40 &&
+        : id is 0x01 or 0x0A or 0x16 or 0x17 or 0x18 or 0x1A or 0x1F or 0x23 or 0x24 or 0x31 or 0x3B or 0x40 &&
             s.DeviceControls.ContainsKey(id);
 
     public static bool OffAvailable(Snapshot s)

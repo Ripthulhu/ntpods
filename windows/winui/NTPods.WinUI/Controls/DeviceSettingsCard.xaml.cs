@@ -41,6 +41,7 @@ public sealed partial class DeviceSettingsCard : UserControl
     private bool _liveReady;
     private readonly DispatcherTimer _playbackTimeout = new() { Interval = TimeSpan.FromSeconds(5) };
     private StackPanel? _leftHoldGroup, _rightHoldGroup;
+    private bool _incompleteHold;
     private bool _protectionDetached;
 
     public void MoveRows(StackPanel destination, params byte[] ids)
@@ -64,13 +65,21 @@ public sealed partial class DeviceSettingsCard : UserControl
         _protectionDetached = true;
         return LoudSoundReductionRow;
     }
-    public void ReadHearingProtection() => ReadLoudSoundReduction();
+    public void ReadHearingProtection()
+    {
+        if (SendCommand is null) ReadLoudSoundReduction();
+        else if (DongleHealthPresentation.CanReadDongleReduction(_snapshot))
+            Send(new DongleLoudSoundReductionCmd { PairToken = _snapshot.Dongle.PairToken });
+    }
+
+    private void LoudSoundReductionRead_Click(object sender, RoutedEventArgs e) => ReadHearingProtection();
     public void PlaceNoiseCycle(StackPanel destination, bool headphone) => MoveRows(headphone ? StemPanel : destination, 0x1A);
 
     public void ShowHoldSide(bool right)
     {
-        if (_leftHoldGroup is not null) _leftHoldGroup.Visibility = right ? Visibility.Collapsed : Visibility.Visible;
-        if (_rightHoldGroup is not null) _rightHoldGroup.Visibility = right ? Visibility.Visible : Visibility.Collapsed;
+        var sides = LiveDeviceChoices.HoldSides(DisplayControl(0x16), right);
+        if (_leftHoldGroup is not null) _leftHoldGroup.Visibility = sides.Left ? Visibility.Visible : Visibility.Collapsed;
+        if (_rightHoldGroup is not null) _rightHoldGroup.Visibility = sides.Right ? Visibility.Visible : Visibility.Collapsed;
     }
 
     public DeviceSettingsCard()
@@ -107,6 +116,7 @@ public sealed partial class DeviceSettingsCard : UserControl
         {
             _liveDebounce.Stop(); _controlTimeout.Stop(); _liveReady = false;
             foreach (var edit in _liveControls.Values) edit.Cancel();
+            _incompleteHold = false;
             _bitrateEdit.Cancel(); _linkEdit.Cancel();
         };
         AddToggle(PlaybackPanel, 0x0A, "EarDetection");
@@ -130,6 +140,7 @@ public sealed partial class DeviceSettingsCard : UserControl
         AddToggle(ComfortPanel, 0x31, "CaseSounds");
         AddVolume(0x40, "CaseVolume", 0);
         AddToggle(ComfortPanel, 0x3B, "OptimizedCharging");
+        AddToggle(ComfortPanel, ControlId.En352Protection, "En352Protection");
         _applying = false;
         Update(_snapshot);
     }
@@ -153,7 +164,8 @@ public sealed partial class DeviceSettingsCard : UserControl
     private static void SetStatus(FrameworkElement control, FrameworkElement row, Snapshot snapshot, byte id, bool dirty = false)
     {
         string status = dirty ? Localize.Get("DeviceSetting.Unsent") :
-            !DeviceSettingStatus.Available(snapshot, id) || snapshot.DeviceControlsPending.ContainsKey(id)
+            !DeviceSettingStatus.Available(snapshot, id) || snapshot.DeviceControlsPending.ContainsKey(id) ||
+                id == ControlId.En352Protection && snapshot.DeviceControlsRequested.ContainsKey(id)
                 ? DeviceSettingStatus.Text(snapshot, id) : "";
         AutomationProperties.SetHelpText(control, status);
         ToolTipService.SetToolTip(row, string.IsNullOrEmpty(status) ? null : status);
@@ -272,8 +284,10 @@ public sealed partial class DeviceSettingsCard : UserControl
         void Changed(object sender, SelectionChangedEventArgs e)
         {
             if (_applying || !CanEditControl(_snapshot, id)) return;
-            if (LiveDeviceChoices.Hold(left.SelectedIndex, right.SelectedIndex) is uint actions)
-                QueueControl(id, actions);
+            var actions = LiveDeviceChoices.Hold(left.SelectedIndex, right.SelectedIndex);
+            _incompleteHold = actions is null;
+            if (actions is uint pair) QueueControl(id, pair);
+            else ControlEdit(id).Edit(null);
         }
         left.SelectionChanged += Changed;
         right.SelectionChanged += Changed;
@@ -284,8 +298,12 @@ public sealed partial class DeviceSettingsCard : UserControl
             left.IsEnabled = right.IsEnabled = enabled;
             ((ComboBoxItem)left.Items[0]).Visibility = DeviceModels.Listening(s) ? Visibility.Visible : Visibility.Collapsed;
             ((ComboBoxItem)right.Items[0]).Visibility = DeviceModels.Listening(s) ? Visibility.Visible : Visibility.Collapsed;
-            left.SelectedIndex = LiveDeviceChoices.HoldIndex(value, right: false);
-            right.SelectedIndex = LiveDeviceChoices.HoldIndex(value, right: true);
+            if (_deviceChanged || !enabled || value.HasValue) _incompleteHold = false;
+            if (!_incompleteHold)
+            {
+                left.SelectedIndex = LiveDeviceChoices.HoldIndex(value, right: false);
+                right.SelectedIndex = LiveDeviceChoices.HoldIndex(value, right: true);
+            }
             SetStatus(left, panel, s, id, ControlEdit(id).Desired is not null);
             SetStatus(right, panel, s, id, ControlEdit(id).Desired is not null);
         });
@@ -331,7 +349,7 @@ public sealed partial class DeviceSettingsCard : UserControl
         var hint = Label("CycleHint", helper: true);
         panel.Children.Add(hint);
         AddRow(StemPanel, panel, id);
-        bool? allowOff = null;
+        uint? previousModes = null;
         uint? firstChoice = null;
         foreach (var box in options)
         {
@@ -344,7 +362,7 @@ public sealed partial class DeviceSettingsCard : UserControl
             uint mask = 0;
             for (int i = 0; i < options.Length; i++)
                 if (options[i].Visibility == Visibility.Visible && options[i].IsChecked == true) mask |= 1u << i;
-            if (LiveDeviceChoices.NoiseCycle(mask) is uint valid)
+            if (LiveDeviceChoices.NoiseCycle(mask, LiveDeviceChoices.SupportedNoiseCycle(_snapshot)) is uint valid)
             {
                 firstChoice = null;
                 QueueControl(id, valid);
@@ -362,16 +380,15 @@ public sealed partial class DeviceSettingsCard : UserControl
             bool enabled = CanEditControl(s, id);
             title.Text = Localize.Get(DeviceModels.Headphone(s) ? "DeviceControls.ButtonNoiseCycle" : "DeviceControls.NoiseCycle");
             hint.Text = Localize.Get(DeviceModels.AllowOffOption(s) ? "DeviceControls.CycleHint" : "DeviceControls.LegacyCycleHint");
-            bool offEnabled = DeviceSettingStatus.AllowOffEnabled(s);
-            if (allowOff.HasValue && offEnabled != allowOff) { ControlEdit(id).Cancel(); firstChoice = null; }
-            allowOff = offEnabled;
-            options[0].Visibility = offEnabled ? Visibility.Visible : Visibility.Collapsed;
-            options[3].Visibility = DeviceModels.Adaptive(s) ? Visibility.Visible : Visibility.Collapsed;
+            uint visible = LiveDeviceChoices.SupportedNoiseCycle(s);
+            if (previousModes.HasValue && previousModes != visible) { ControlEdit(id).Cancel(); firstChoice = null; }
+            previousModes = visible;
+            options[0].Visibility = (visible & 1) != 0 ? Visibility.Visible : Visibility.Collapsed;
+            options[3].Visibility = (visible & 8) != 0 ? Visibility.Visible : Visibility.Collapsed;
             var value = DisplayControl(id);
             // Only keep an incomplete choice while building a previously unreported cycle.
             if (_deviceChanged || !enabled || value.HasValue) firstChoice = null;
             value ??= firstChoice;
-            uint visible = 6u | (offEnabled ? 1u : 0u) | (DeviceModels.Adaptive(s) ? 8u : 0u);
             EnableChoices(enabled, value.GetValueOrDefault() & visible);
             for (int i = 0; i < options.Length; i++)
             {
@@ -413,7 +430,8 @@ public sealed partial class DeviceSettingsCard : UserControl
         _liveOwner = owner;
         foreach (var (id, edit) in _liveControls)
         {
-            uint? reportedValue = s.DeviceControls.TryGetValue(id, out uint actual) ? DeviceSettingStatus.CurrentValue(id, actual) :
+            uint? reportedValue = id == ControlId.En352Protection ? DeviceSettingStatus.DisplayValue(s, id) :
+                s.DeviceControls.TryGetValue(id, out uint actual) ? DeviceSettingStatus.CurrentValue(id, actual) :
                 s.DeviceControlsRequested.TryGetValue(id, out uint sent) ? sent : null;
             edit.Update(owner, CanEditControl(s, id), reportedValue is uint value ? new(value) : null,
                 s.DeviceControlsPending.TryGetValue(id, out uint pending) ? new(pending) : null, s.DeviceSettingsError);
@@ -467,14 +485,22 @@ public sealed partial class DeviceSettingsCard : UserControl
             ErrorBar.Message = s.DeviceSettingsError ?? "";
             UpdatePlayback(s);
             StemExpander.Header = Localize.Get(headphone ? "DeviceControls.Buttons" : "DeviceControls.Stem");
-            bool reduction = SendCommand is null && DeviceModels.Find(s.Model).LoudSoundReduction;
+            bool usbReduction = SendCommand is not null;
+            bool reduction = DongleHealthPresentation.ShowLoudSoundReduction(s, usbReduction);
+            bool readReduction = usbReduction && !s.LoudSoundReduction.HasValue;
+            LoudSoundReductionRead.Visibility = readReduction ? Visibility.Visible : Visibility.Collapsed;
+            LoudSoundReductionRead.IsEnabled = readReduction && DongleHealthPresentation.CanReadDongleReduction(s);
+            LoudSoundReductionSwitch.Visibility = readReduction ? Visibility.Collapsed : Visibility.Visible;
             LoudSoundReductionRow.Visibility = reduction ? Visibility.Visible : Visibility.Collapsed;
             LoudSoundReductionSwitch.IsOn = s.LoudSoundReduction == true;
-            LoudSoundReductionSwitch.IsEnabled = DeviceModels.CanChangeLoudSoundReduction(s);
+            LoudSoundReductionSwitch.IsEnabled = DeviceModels.CanChangeLoudSoundReduction(s) &&
+                (!usbReduction || s.Dongle.Health.LoudSoundReductionWritable && DongleHealthPresentation.CanReadDongleReduction(s));
             string reductionHelp = !s.Connected ? Localize.Get("DeviceSetting.Disconnected") :
                 s.LinkStale ? Localize.Get("DeviceSetting.Stale") :
                 s.LoudSoundReductionPending ? Localize.Get("DeviceSetting.Pending") :
+                usbReduction && s.LoudSoundReduction.HasValue && !s.Dongle.Health.LoudSoundReductionWritable ? Localize.Get("Accommodations.ReadOnly") :
                 s.LoudSoundReduction.HasValue ? "" : Localize.Get("DeviceSetting.Unknown");
+            AutomationProperties.SetHelpText(LoudSoundReductionRead, reductionHelp);
             AutomationProperties.SetHelpText(LoudSoundReductionSwitch, reductionHelp);
             ToolTipService.SetToolTip(LoudSoundReductionRow, string.IsNullOrEmpty(reductionHelp) ? null : reductionHelp);
             LoudSoundReductionError.Text = s.LoudSoundReductionError ?? "";
@@ -754,7 +780,9 @@ public sealed partial class DeviceSettingsCard : UserControl
         LoudSoundReductionSwitch.IsOn = _snapshot.LoudSoundReduction == true;
         _applying = false;
         if (DeviceModels.CanChangeLoudSoundReduction(_snapshot) &&
-            Send(new SetLoudSoundReductionCmd { On = requested }) == true)
+            Send(SendCommand is null
+                ? new SetLoudSoundReductionCmd { On = requested }
+                : new DongleLoudSoundReductionCmd { PairToken = _snapshot.Dongle.PairToken, On = requested }))
             LoudSoundReductionSwitch.IsEnabled = false;
     }
 
@@ -795,6 +823,11 @@ public sealed partial class DeviceSettingsCard : UserControl
         foreach (var (id, edit) in _liveControls)
         {
             if (!CanEditControl(_snapshot, id) || edit.Take() is not { } value) continue;
+            if (id == 0x1A && LiveDeviceChoices.NoiseCycle(value.Value, LiveDeviceChoices.SupportedNoiseCycle(_snapshot)) is null)
+            {
+                edit.Cancel();
+                continue;
+            }
             if (Send(new SetDeviceControlCmd { Id = id, Value = value.Value, DeviceId = _snapshot.DeviceId }))
             {
                 if (!_controlTimeout.IsEnabled) _controlTimeout.Start();

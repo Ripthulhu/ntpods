@@ -101,12 +101,15 @@ jobs:
           title="NTPods USB dongle nightly (build $GITHUB_RUN_NUMBER)"
           notes="$RUNNER_TEMP/dongle-release.md"
           guide="$GITHUB_SERVER_URL/$GH_REPO/blob/$GITHUB_SHA/docs/PICO-DONGLE.md"
+          features="$GITHUB_SERVER_URL/$GH_REPO/blob/$GITHUB_SHA/docs/WINDOWS-FEATURES.md"
           {
             echo "# NTPods for the AirPods Dongle"
             echo
-            echo 'If PC music resumes before the AirPods confirm the switch back from a phone, NTPods checks again after half a second. This helps the Dynamic Island show the return and avoid a false handoff alert.'
+            echo 'NTPods now offers a three-band equalizer and Loud Sound Reduction on supported AirPods with matching dongle firmware. It checks the selected pair before sending changes and waits for a fresh report to confirm them.'
             echo
-            echo 'Volume and mute stay disabled until the dongle identifies the connected pair. If Windows can no longer read the output level, NTPods discards pending volume and mute changes.'
+            echo "On AirPods Pro 2 and Pro 3, you can assign [triple presses]($features#triple-press) separately for each stem and [save or compare a hearing profile]($features#hearing-profile-backup). On Pro 3 running 9B47, [Find nearby]($features#find-nearby) can also show the matching case."
+            echo
+            echo "The experimental [heart rate view]($features#heart-rate) for Pro 3 starts only when you turn it on. It stops when you leave the page and saves no history. Live readings, EQ and Loud Sound Reduction still need USB hardware checks."
             echo
             echo 'Extract `NTPods-Dongle-Windows-x64.zip` and open `ntpods-winui.exe` on Windows 11 x64. Windows supplies the USB drivers.'
             echo

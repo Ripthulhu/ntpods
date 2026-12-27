@@ -12,7 +12,8 @@ internal sealed class TrayPresentation(Snapshot source, ulong receivedMs)
     public Snapshot Controls { get; } = DongleHealthPresentation.Project(source);
     public string Name => SelectedDevicePresentation.DisplayName(Device,
         Device.DeviceId.Length > 0 && Device.DeviceId == AppSettings.LastDeviceId ? AppSettings.LastModel : "");
-    public byte? NoiseMode => Device.Connected && Controls.Connected && !Controls.LinkStale ? Controls.Anc : null;
+    public byte? NoiseMode => Device.Connected && Controls.Connected && !Controls.LinkStale && !Controls.AncUnconfirmed
+        ? Controls.Anc : null;
     public byte? Badge => BatteryPresentation.DisplayedEarbudReading(Device);
 
     // The tray has a mute action, but neither it nor the island displays the slider level.

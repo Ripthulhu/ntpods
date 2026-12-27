@@ -1,11 +1,11 @@
 {
   "version": 1,
   "repository": "https://github.com/Ripthulhu/airpods-dongle",
-  "spec_sha256": "2b517237d741ec8ca113330b1fbcebb7b1a1c63a403d4d3091a6fab9145766e1",
+  "spec_sha256": "8ad88458354b46baa70f21ba4b66d238f3ff07189173dee8a59d0a96e7e07eb9",
   "generator_sha256": "3376ca3c92711058ba647995d8ff3331cc0d01aacbe6249bdcf4434534a5295b",
   "files": {
-    "windows/daemon/src/dongle_control_protocol.rs": "4781e407ac16cf167dc22f0e870757043b02386a5d153ecd717ad5b846ae2c4e",
-    "windows/daemon/tests/fixtures/dongle-protocol-vectors.json": "8a98c7cb890aba5fb58415ca5abd5e5dd1b00bb60093fbbf087d1469805f6960",
+    "windows/daemon/src/dongle_control_protocol.rs": "410ff36d869d7267c28fce849acb1d9eaea20415fe89fae31ac56ff4c93a0150",
+    "windows/daemon/tests/fixtures/dongle-protocol-vectors.json": "b8ec318e1a8a65fafcc743a6149fa637f86eb6a709f3c87bb76ec2d684b87870",
     "tools/check_dongle_protocol.py": "dd70e492bf2eb9530d7c932caf2a524899dc1127023698fb292710d1ce05b708"
   }
 }

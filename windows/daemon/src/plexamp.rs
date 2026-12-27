@@ -11,7 +11,7 @@ use windows::Win32::Foundation::BOOL;
 use windows::Win32::Media::Audio::{
     AudioSessionDisconnectReason, AudioSessionState, AudioSessionStateActive,
     AudioSessionStateExpired, AudioSessionStateInactive, IAudioSessionControl2,
-    IAudioSessionEvents, IAudioSessionEvents_Impl, IAudioSessionManager2,
+    IAudioSessionEvents, IAudioSessionEvents_Impl, IAudioSessionManager2, IMMDevice,
 };
 use windows::Win32::System::Com::CLSCTX_ALL;
 use windows_sys::Win32::Foundation::CloseHandle;
@@ -128,9 +128,8 @@ impl Drop for Paused {
     }
 }
 
-fn plexamp_audio(address: Option<u64>) -> Option<IAudioSessionControl2> {
+fn plexamp_audio(device: IMMDevice) -> Option<IAudioSessionControl2> {
     unsafe {
-        let device = crate::volume::output_device_for(address).ok()?;
         let manager = device
             .Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)
             .ok()?;
@@ -295,8 +294,8 @@ fn timeline(xml: &str) -> Option<Timeline> {
     })
 }
 
-pub fn pause(address: Option<u64>) -> Option<Paused> {
-    let audio = plexamp_audio(address)?;
+pub fn pause(device: IMMDevice) -> Option<Paused> {
+    let audio = plexamp_audio(device)?;
     let player = player(&request("/resources", None)?)?;
     let before = timeline(&request("/player/timeline/poll?wait=0", Some(&player))?)?;
     if before.state != "playing" {

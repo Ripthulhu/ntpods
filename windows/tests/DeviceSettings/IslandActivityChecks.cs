@@ -176,5 +176,25 @@ internal static class IslandActivityChecks
         check(Read(4900, 3) == null, "A stale control session cannot announce.");
         board.ControlsReady = true;
         check(Read(5000, 3) == null, "Reopening control silently establishes state.");
+        board.Generation++;
+        board.Capabilities |= 0x4000;
+        check(Read(5100, 3) == null, "A session can begin in temporary Transparency.");
+        board.Capabilities = 0x43;
+        check(Read(5200, 3) == null && Read(5300, 2) == null &&
+            Read(5400, 4) == IslandMessageIcon.Adaptive,
+            "The restored mode establishes the baseline after speech. The next change still announces.");
+        board.Capabilities |= 0x4000;
+        check(Read(5500, 3) == null && Read(6000, 4) == null && Read(6500, 3) == null,
+            "The original listening mode can return between phrases during a single conversation.");
+        board.Capabilities = 0x43;
+        check(Read(7000, 3) == null && Read(7500, 4) == null &&
+            Read(8000, 3) == IslandMessageIcon.Transparency,
+            "Only the final restore ends suppression of temporary Transparency.");
+        check(Read(8100, 2) == IslandMessageIcon.NoiseCancellation, "Establish a new listening mode.");
+        board.Capabilities |= 0x4000;
+        check(Read(8200, 3) == null && Read(8300, 2) == null, "A restore can precede the end of ducking.");
+        board.Capabilities = 0x43;
+        check(Read(8400, 2) == null && Read(8500, 3) == IslandMessageIcon.Transparency,
+            "A repeated baseline when ducking ends releases the temporary mode guard.");
     }
 }

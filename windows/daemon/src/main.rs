@@ -1733,7 +1733,7 @@ fn record_heart_rate(state: &mut Snapshot, bpm: u16, now_ms: u64) {
 fn expire_heart_rate(state: &mut Snapshot, now_ms: u64) -> bool {
     if state
         .heart_rate_timestamp_ms
-        .is_some_and(|t| now_ms.saturating_sub(t) >= 10_000)
+        .is_some_and(|t| t > now_ms || now_ms - t >= 10_000)
     {
         clear_heart_rate(state)
     } else {
@@ -3458,7 +3458,11 @@ fn apply_dongle_command(ctx: &Ctx, cmd: Command) {
     {
         return;
     }
-    companion_prefs::apply_local(ctx, &cmd);
+    if matches!(cmd, Command::GetState) {
+        ctx.push_state();
+    } else {
+        companion_prefs::apply_local(ctx, &cmd);
+    }
 }
 
 fn apply_command(ctx: &Ctx, cmd: Command) {
@@ -3679,7 +3683,9 @@ fn apply_prepared_command(
     };
     match cmd {
         Command::SelectDongle { .. } | Command::DongleControl { .. } | Command::DongleHealth { .. } => unreachable!(),
+        Command::DongleLoudSoundReduction { .. } => {},
         Command::SetDongleAudioProfile { .. }
+        | Command::SetDongleEq { .. }
         | Command::SetDongleVolume { .. }
         | Command::SetDongleReconnectPolicy { .. }
         | Command::GetDonglePerformance | Command::ReadDongleReport { .. } => {},
@@ -3915,7 +3921,9 @@ fn apply_prepared_command(
             set_head_tracking(ctx, on);
         }
         // These require command-pipe ownership and are handled by ipc_server.
-        Command::StartNearbyFinder { .. } | Command::StopNearbyFinder { .. } => {}
+        Command::StartNearbyFinder { .. }
+        | Command::StopNearbyFinder { .. }
+        | Command::HeartRate { .. } => {}
         Command::ProbeHearingTestMode { .. } => {}
         Command::GetHearingAid => hearing_request(ctx, None),
         Command::GetHeadphoneAccommodations { device_id } => accommodations_request(ctx, &device_id, None),
@@ -3957,6 +3965,7 @@ fn apply_prepared_command(
                 settings: None,
             }),
         ),
+        Command::EditDongleFitting { .. } => return,
         Command::SetHearingAid {
             request_id,
             on,
@@ -5643,8 +5652,9 @@ fn run_receiver(ctx: Ctx) {
                             }
                         }
                         if let Some(status) = aap::parse_conversational_awareness(data) {
-                            // Preserve call volume during capture and undo any active duck.
-                            if ctx.mic_on.load(Ordering::Acquire)
+                            // Stage 10 must discard a paused player even during capture.
+                            if status != 10
+                                && ctx.mic_on.load(Ordering::Acquire)
                                 && ctx.capture_active.load(Ordering::Acquire)
                             {
                                 ctx.conv_duck.lock().unwrap().restore();
@@ -6253,7 +6263,8 @@ fn main() {
         auto_pause: Arc::new(Mutex::new(media::AutoPausePolicy::new(auto_pause))),
         driver_cell: Arc::new(Mutex::new(None)),
         shared_driver: Arc::new(driver::Shared::default()),
-        hr_db: hrdb::HrDb::open(log),
+        // USB heart rate is live only. Keep the history database closed.
+        hr_db: hrdb::HrDb::default(),
         mic_on: Arc::new(AtomicBool::new(false)),
         hq_mic_quiet: Arc::new(AtomicBool::new(true)),
         capture_active: Arc::new(AtomicBool::new(false)),
@@ -7850,6 +7861,8 @@ mod tests {
         assert_eq!(state.heart_rate_timestamp_ms, Some(9_000));
         assert!(super::expire_heart_rate(&mut state, 19_000));
         assert!(state.heart_rate.is_none() && state.heart_rate_timestamp_ms.is_none());
+        super::record_heart_rate(&mut state, 75, 20_000);
+        assert!(super::expire_heart_rate(&mut state, 19_999));
         assert!(state.heart_rate_enabled);
     }
 

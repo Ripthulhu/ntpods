@@ -11,7 +11,8 @@ internal static class DeviceSettingStatus
         uint value = id == 0x16 ? raw & 0xFFFF : raw;
         bool valid = id switch
         {
-            0x0A or 0x1B or 0x20 or 0x25 or 0x26 or 0x28 or 0x31 or 0x34 or 0x35 or 0x36 or 0x3B => value is 1 or 2,
+            0x0A or 0x1B or 0x20 or 0x25 or 0x26 or 0x28 or ControlId.GainSwipe or 0x31 or 0x34 or 0x35 or 0x36
+                or ControlId.En352Protection or 0x3B => value is 1 or 2,
             0x01 or 0x17 or 0x18 or 0x23 => value <= 2,
             0x0D => value is >= 1 and <= 4,
             0x16 => (value & 0xFF) is 1 or 5 && ((value >> 8) & 0xFF) is 1 or 5,
@@ -44,19 +45,23 @@ internal static class DeviceSettingStatus
         (s.DeviceControls.ContainsKey(id) ? KnownValue(s, id) :
             id == Feature.AllowOff && s.Model is "A3063" or "A3064" or "A3065" ||
             DeviceModels.Find(s.Model).Known && (id is 0x01 or 0x0A or 0x1A or 0x23 or 0x31 or 0x40 ||
-                id == 0x16 && s.DeviceControlsRequested.TryGetValue(id, out var saved) && CurrentValue(id, saved).HasValue));
+                id == 0x16 && (!s.DeviceControlsRequested.TryGetValue(id, out var saved) || CurrentValue(id, saved).HasValue)));
 
     public static uint ToggleValue(byte id, bool on) => id == 0x0A ? (on ? 2u : 1u) : (on ? 1u : 2u);
 
     public static bool AllowOffEnabled(Snapshot s) =>
         s.Connected && !s.LinkStale && DeviceModels.OffAvailable(s);
 
+    private static bool RetainedToggle(Snapshot s, byte id) =>
+        id is Feature.ConversationalAwareness or ControlId.GainSwipe or ControlId.En352Protection &&
+        s.DeviceControlsRequested.TryGetValue(id, out var value) && CurrentValue(id, value).HasValue;
+
     public static uint? DisplayValue(Snapshot s, byte id) =>
         s.DeviceControls.TryGetValue(id, out var raw) && CurrentValue(id, raw) is null ? null :
         s.DeviceControlsPending.TryGetValue(id, out var requested) ? requested :
         id == Feature.AllowOff && s.AllowOffRequested is bool allowOff ? (allowOff ? 1u : 2u) :
         id == ControlId.AdaptiveNoiseStrength && s.AdaptiveStrengthRequested is uint sent ? sent :
-        id == Feature.ConversationalAwareness && s.DeviceControlsRequested.TryGetValue(id, out var awareness) ? awareness :
+        RetainedToggle(s, id) ? s.DeviceControlsRequested[id] :
         s.DeviceControls.TryGetValue(id, out var confirmed) ? CurrentValue(id, confirmed) :
         s.DeviceControlsRequested.TryGetValue(id, out var choice) ? choice : null;
 
@@ -67,7 +72,7 @@ internal static class DeviceSettingStatus
         s.DeviceControlsPending.ContainsKey(id) ? "DeviceSetting.Pending" :
         id == Feature.AllowOff && s.AllowOffRequested is not null ? "DeviceSetting.Sent" :
         id == ControlId.AdaptiveNoiseStrength && s.AdaptiveStrengthRequested is not null ? "DeviceSetting.Sent" :
-        id == Feature.ConversationalAwareness && s.DeviceControlsRequested.ContainsKey(id) ? "DeviceSetting.Sent" :
+        RetainedToggle(s, id) ? "DeviceSetting.Sent" :
         s.DeviceControls.ContainsKey(id) ? "DeviceSetting.Confirmed" :
         s.DeviceControlsRequested.ContainsKey(id) ? "DeviceSetting.Sent" : "DeviceSetting.Unknown");
 }

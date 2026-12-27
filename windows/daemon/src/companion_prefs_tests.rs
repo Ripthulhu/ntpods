@@ -1,6 +1,40 @@
 use super::*;
 
 #[test]
+fn dongle_selection_restores_host_policy_even_after_startup_and_drops_it_without_identity() {
+    let fixture = Fixture::new();
+    let address = 0x001122334455;
+    let mut store = fixture.load();
+    store.local(address, "host_auto_pause", json!(false)).unwrap();
+    store.local(address, "conversation_policy", json!(ConversationPolicy::from_legacy(48))).unwrap();
+    let ctx = Ctx::for_test();
+    *ctx.companion_preferences.lock().unwrap() = fixture.load();
+    initialize(&ctx);
+    let update = |id: &str, generation, changed, pause, limit| {
+        let next = ntpods_ipc::DongleState {
+            present: true, selected: true, session: 8, generation, capabilities: 512,
+            paired_device_id: Some(id.into()), ..Default::default()
+        };
+        let (mut state, pair_changed) = lock_for_dongle_update(&ctx, &next);
+        state.dongle = next;
+        assert_eq!(pair_changed, changed);
+        assert_eq!(state.auto_pause, pause);
+        assert_eq!(state.conversation_volume, limit);
+        drop(state);
+        if pair_changed {
+            publish(&ctx);
+        }
+        assert_eq!(ctx.auto_pause.lock().unwrap().permission(true).is_some(), pause);
+    };
+    update("001122334455", 1, true, false, 48);
+    update("001122334455", 2, false, false, 48);
+    update("001122334456", 3, true, true, 25);
+    update("001122334455", 4, true, false, 48);
+    update("ffffffffffff", 5, true, true, 25);
+    assert_eq!(fixture.load().saved.devices.len(), 2);
+}
+
+#[test]
 fn local_settings_follow_the_selected_dongle_and_ignore_retired_phone_commands() {
     use std::sync::atomic::Ordering;
     let fixture = Fixture::new();
@@ -30,6 +64,104 @@ fn local_settings_follow_the_selected_dongle_and_ignore_retired_phone_commands()
     ctx.state.lock().unwrap().dongle.ambiguous = true;
     assert!(selected_address(&ctx).is_none());
     assert_eq!(value(&ctx, "cache_disconnected_battery"), None);
+}
+
+#[test]
+fn case_finder_deadline_is_local_to_this_opt_in_and_the_selected_pair() {
+    let fixture = Fixture::new();
+    let ctx = Ctx::for_test();
+    *ctx.companion_preferences.lock().unwrap() = fixture.load();
+    let id = "001122334455";
+    let address = 0x001122334455;
+    let edit = |device: Option<&str>, enabled: bool| {
+        assert!(apply_local(&ctx, &Command::CompanionSetPreference {
+            key: "case_keep_awake".into(), value: json!(enabled),
+            device_id: device.map(str::to_owned), request_id: 1,
+        }));
+    };
+    ctx.state.lock().unwrap().dongle = ntpods_ipc::DongleState {
+        present: true, selected: true, session: 8, pair_token: 4, capabilities: 512,
+        paired_device_id: Some(id.into()), ..Default::default()
+    };
+    edit(Some(id), true);
+    ctx.state.lock().unwrap().dongle.health.case_keep_awake_supported = true;
+    edit(None, true);
+    edit(Some("001122334456"), true);
+    assert!(fixture.load().get(address, "case_keep_awake").is_none());
+    edit(Some(id), true);
+    let rev = fixture.load().get(address, "case_keep_awake").unwrap().rev.clone();
+    let save = |which, version| ctx.companion_preferences.lock().unwrap()
+        .save_case_deadline(which, version, [123, 456]);
+    assert!(!save(address + 1, &rev));
+    assert!(!save(address, "previous"));
+    assert!(save(address, &rev));
+    assert_eq!(fixture.load().case_deadline(address), Some([123, 456]));
+    assert_eq!(fixture.load().case_deadline(address + 1), None);
+    ctx.state.lock().unwrap().dongle.health.case_keep_awake_supported = false;
+    edit(Some(id), false);
+    assert_eq!(fixture.load().case_deadline(address), None);
+    assert!(!save(address, &rev));
+}
+
+#[test]
+fn stem_shortcuts_require_an_explicit_supported_pair_and_persist_without_arming_other_pairs() {
+    let fixture = Fixture::new();
+    let ctx = Ctx::for_test();
+    *ctx.companion_preferences.lock().unwrap() = fixture.load();
+    let id = "001122334455";
+    let address = 0x001122334455;
+    let edit = |device: Option<&str>, choice| {
+        assert!(apply_local(&ctx, &Command::CompanionSetPreference {
+            key: "stem_shortcuts".into(), value: json!(choice),
+            device_id: device.map(str::to_owned), request_id: 1,
+        }));
+    };
+    let saved = || fixture.load().get(address, "stem_shortcuts").map(|r| r.value.clone());
+    ctx.state.lock().unwrap().dongle = ntpods_ipc::DongleState {
+        present: true, selected: true, session: 8, generation: 1, pair_token: 4, capabilities: 568,
+        paired_device_id: Some(id.into()), connected: true, controls_ready: true,
+        health: ntpods_ipc::DongleHealthState {
+            model: "A3063".into(), available: true, hearing_aid_enrolled: Some(true),
+            hearing_aid_enabled: Some(false), media_assist_enabled: Some(false),
+            device_controls: [(0x28, 2)].into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    edit(Some(id), "hearing_aid_left");
+    assert_eq!(saved(), None);
+    ctx.state.lock().unwrap().dongle.health.stem_shortcuts_available = true;
+    for wrong_pair in [None, Some("1122334455"), Some("001122334456")] {
+        edit(wrong_pair, "hearing_aid_left");
+        assert_eq!(saved(), None);
+    }
+    edit(Some(id), "hearing_aid");
+    assert_eq!(saved(), None);
+    for choice in [
+        "hearing_aid_left", "hearing_aid_right", "hearing_hearing", "previous_hearing",
+        "hearing_previous", "conversation_conversation", "previous_conversation", "conversation_previous",
+    ] {
+        edit(Some(id), choice);
+        assert_eq!(saved(), Some(json!(choice)));
+        assert!(fixture.load().get(address + 1, "stem_shortcuts").is_none());
+    }
+    ctx.state.lock().unwrap().dongle.health.hearing_aid_enrolled = Some(false);
+    edit(Some(id), "previous_conversation");
+    edit(Some(id), "hearing_aid_right");
+    assert_eq!(saved(), Some(json!("previous_conversation")));
+    {
+        let mut state = ctx.state.lock().unwrap();
+        state.dongle.health.hearing_aid_enrolled = Some(true);
+        state.dongle.health.device_controls.clear();
+    }
+    edit(Some(id), "previous_hearing");
+    edit(Some(id), "conversation_previous");
+    assert_eq!(saved(), Some(json!("previous_hearing")));
+    ctx.state.lock().unwrap().dongle.connected = false;
+    edit(Some(id), "native");
+    assert_eq!(saved(), Some(json!("native")));
+    edit(Some(id), "hearing_aid_left");
+    assert_eq!(saved(), Some(json!("native")));
 }
 
 struct Fixture {

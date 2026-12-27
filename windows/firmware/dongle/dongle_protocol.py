@@ -156,6 +156,9 @@ FEATURES = {
     'mic_timing': 32,
     'charge_to_full': 33,
     'primary_status': 34,
+    'stem_shortcuts': 35,
+    'case_finder': 36,
+    'heart_rate': 37,
 }
 SETTINGS_LEASE_ACTIONS = {'acquire': 0, 'renew': 1, 'release': 2}
 RECONNECT_POLICIES = {'manual': 0, 'automatic': 1}
@@ -304,6 +307,53 @@ LAYOUTS = {
         'flag_groups': (),
         'constants': {},
     },
+    'case_finder': {
+        'size': 2,
+        'request': True,
+        'fields': {'feature': (0, 1), 'action': (1, 1)},
+        'signed': (),
+        'groups': {'action': {'probe': 0, 'renew': 1, 'stop': 2}},
+        'flag_groups': (),
+        'constants': {'lease_flag': 64, 'lease_milliseconds': 5000, 'old_reading_after_milliseconds': 15000},
+    },
+    'stem_shortcuts': {
+        'size': 14,
+        'request': True,
+        'fields': {'feature': (0, 1), 'action': (1, 1), 'control_session': (2, 4), 'owner': (6, 4), 'ack': (10, 4)},
+        'signed': (),
+        'groups': {'action': {'probe': 0, 'renew': 1, 'stop': 2, 'previous': 3}},
+        'flag_groups': (),
+        'constants': {},
+    },
+    'stem_shortcuts_status': {
+        'size': 18,
+        'request': False,
+        'version': 1,
+        'fields': {'version': (0, 1), 'flags': (1, 1), 'event': (2, 1), 'bud': (3, 1), 'control_session': (4, 4), 'owner': (8, 4), 'sequence': (12, 4), 'age_ms': (16, 2)},
+        'signed': (),
+        'groups': {'flag': {'supported': 1, 'eligible': 2, 'leased': 4, 'mask_sent': 8}, 'event': {'none': 0, 'triple_press': 7}, 'bud': {'none': 0, 'left': 1, 'right': 2}},
+        'flag_groups': ('flag',),
+        'constants': {'lease_ms': 3000, 'max_age_ms': 1500},
+    },
+    'heart_rate': {
+        'size': 10,
+        'request': True,
+        'fields': {'feature': (0, 1), 'action': (1, 1), 'control_session': (2, 4), 'owner': (6, 4)},
+        'signed': (),
+        'groups': {'action': {'probe': 0, 'start': 1, 'renew': 2, 'stop': 3}},
+        'flag_groups': (),
+        'constants': {},
+    },
+    'heart_rate_status': {
+        'size': 20,
+        'request': False,
+        'version': 1,
+        'fields': {'version': (0, 1), 'length': (1, 1), 'flags': (2, 1), 'bpm': (3, 1), 'control_session': (4, 4), 'owner': (8, 4), 'sequence': (12, 4), 'age_milliseconds': (16, 4)},
+        'signed': (),
+        'groups': {'flag': {'supported': 1, 'active': 2, 'valid': 4}},
+        'flag_groups': ('flag',),
+        'constants': {'lease_ms': 2500, 'max_age_ms': 2500, 'min_bpm': 30, 'max_bpm': 220},
+    },
     'motion_status': {
         'size': 32,
         'request': False,
@@ -446,7 +496,7 @@ SETTING_DOMAINS = {
     0x2f: {'kind': 'toggle', 'values': [{'name': 'on', 'value': 1}, {'name': 'off', 'value': 2}]},
 }
 WRITABLE_WITHOUT_REPORT = frozenset({0x01, 0x0a, 0x16, 0x1a, 0x23, 0x31, 0x40})
-WRITABLE_WITH_UNKNOWN_MODEL = frozenset({0x01, 0x0a, 0x0d, 0x16, 0x17, 0x18, 0x1a, 0x1b, 0x1f, 0x23, 0x24, 0x31, 0x3b, 0x40})
+WRITABLE_WITH_UNKNOWN_MODEL = frozenset({0x01, 0x0a, 0x0d, 0x16, 0x17, 0x18, 0x1a, 0x1f, 0x23, 0x24, 0x31, 0x3b, 0x40})
 PROFILES = (
     {'models': (1523, 1722), 'controls': 0x00000203, 'listening': False, 'adaptive': False, 'allow_off_option': False, 'silent_allow_off': False},
     {'models': (2032, 2031), 'controls': 0x00000603, 'listening': False, 'adaptive': False, 'allow_off_option': False, 'silent_allow_off': False},

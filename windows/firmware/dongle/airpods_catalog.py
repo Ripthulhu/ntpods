@@ -116,7 +116,7 @@ def public_build(version1, version3):
             major, minor, patch = map(int, candidate.split('.'))
             if 1 <= major <= 99 and max(minor, patch) <= 255:
                 return candidate
-    if re.fullmatch(r'[0-9]{1,10}', version3):
+    if re.fullmatch(r'[1-9][0-9]{0,9}', version3):
         packed = int(version3)
         major = packed >> 20
         if 1 <= major <= 99 and packed & 15 == 0:
@@ -157,6 +157,10 @@ class Asset:
     sha1: bytes
     sha256: bytes | None
     family: Family = PRO3
+
+    @property
+    def has_archive_metadata(self):
+        return 1 <= self.size <= MAX_PACKAGE - 44 and self.sha256 is not None and len(self.sha256) == 32
 
 
 def _asset(node, family):
@@ -244,7 +248,8 @@ def _check_bundle(archive, asset):
             raise ValueError('incomplete firmware table')
         has_earbud_image = False
         for width, tag, meta, meta_size, offset, length in struct.iter_unpack('>2I16x4I', table_data):
-            if width != 40 or meta + meta_size > size or offset + length > size:
+            if (width != 40 or meta + meta_size > size or offset + length > size or
+                    (length > 0 and offset < table + rows)):
                 raise ValueError('invalid firmware table')
             has_earbud_image |= tag == 0x46544142 and length > 0
         if not has_earbud_image:
@@ -257,7 +262,7 @@ def verified_firmware(asset):
     """Yield the bounded SuperBinary image from the exact Apple archive."""
     cdn = 'updates.cdn-apple.com'
     match = re.fullmatch(rf'https://updates\.cdn-apple\.com(/(?:[A-Za-z0-9_-]+/)+{asset.family.folder}/(?:[0-9a-f]{{40}}|[0-9a-f]{{64}})\.zip)', asset.url)
-    if asset.family not in FAMILIES or not match or not 1 <= asset.size <= MAX_PACKAGE - 44 or not asset.sha256 or len(asset.sha256) != 32:
+    if asset.family not in FAMILIES or not match or not asset.has_archive_metadata:
         raise RuntimeError('Catalog entry lacks a verifiable AirPods archive')
     with tempfile.TemporaryFile() as file:
         if _download(cdn, match[1], asset.size, 180, file) != asset.size:
