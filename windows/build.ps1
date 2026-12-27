@@ -2,19 +2,10 @@
 [CmdletBinding()]
 param(
     [string]$Out = (Join-Path $PSScriptRoot 'build-output'),
-    [ValidateScript({
-        if ($_ -notmatch '\A[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,5}\z') {
-            throw 'Version must contain three numeric parts: major.minor.build.'
-        }
-        $value = [version]$_
-        if ($value.Major -gt 255 -or $value.Minor -gt 255 -or $value.Build -gt 65535) {
-            throw 'Version exceeds the Windows Installer limits: 255.255.65535.'
-        }
-        $true
-    })]
     [string]$Version
 )
 $ErrorActionPreference = 'Stop'
+& (Join-Path $PSScriptRoot 'installer\msi\check-version.ps1') -Version $Version
 function Get-BuildSourceIdentity([string]$Repository) {
     $commit = & git -C $Repository rev-parse HEAD
     if ($LASTEXITCODE) { throw 'Cannot identify the source commit.' }
@@ -38,31 +29,24 @@ function Assert-BuildSourceUnchanged([string]$Repository, $Identity) {
     }
 }
 
+function Run([string]$tool, [string[]]$arguments) {
+    & $tool @arguments
+    if ($LASTEXITCODE) { throw "$tool failed ($LASTEXITCODE)." }
+}
 $repo = Split-Path -Parent $PSScriptRoot
 $sourceIdentity = Get-BuildSourceIdentity $repo
-& python.exe (Join-Path $PSScriptRoot 'tests/test-localization.py')
-if ($LASTEXITCODE) { throw 'Localization checks failed.' }
-& python.exe (Join-Path $PSScriptRoot 'tests/test-aap-extract.py')
-if ($LASTEXITCODE) { throw 'AAP extraction checks failed.' }
-& python.exe (Join-Path $PSScriptRoot 'tests/test-pfc-decode.py')
-if ($LASTEXITCODE) { throw 'PFC decoding checks failed.' }
+Run 'python.exe' @((Join-Path $repo 'tools/check_dongle_protocol.py'))
+Run 'python.exe' @((Join-Path $PSScriptRoot 'tests/test-localization.py'))
+Run 'python.exe' @((Join-Path $PSScriptRoot 'tests/test-aap-extract.py'))
+Run 'python.exe' @((Join-Path $PSScriptRoot 'tests/test-pfc-decode.py'))
 & (Join-Path $PSScriptRoot 'tests\test-build-version.ps1')
 & (Join-Path $PSScriptRoot 'tests\test-build-source.ps1')
 & (Join-Path $PSScriptRoot 'playback\test-buffer.ps1') -SelfTest
 & (Join-Path $PSScriptRoot 'tests\test-bluetooth-host-identity.ps1')
 $Out = [IO.Path]::GetFullPath($Out)
-$uiVersionArguments = @()
-$msiVersionArguments = @{}
-if ($Version) {
-    # AssemblyVersion reserves 65535; keep the full MSI build number in FileVersion.
-    $assemblyVersion = ([version]$Version).ToString(2) + '.0.0'
-    $uiVersionArguments = @("-p:Version=$Version", "-p:FileVersion=$Version.0", "-p:AssemblyVersion=$assemblyVersion")
-    $msiVersionArguments.Version = $Version
-}
-function Run([string]$tool, [string[]]$arguments) {
-    & $tool @arguments
-    if ($LASTEXITCODE) { throw "$tool failed ($LASTEXITCODE)." }
-}
+# AssemblyVersion reserves 65535. Keep the full MSI build number in FileVersion.
+$assemblyVersion = ([version]$Version).ToString(2) + '.0.0'
+$uiVersionArguments = @("-p:Version=$Version", "-p:FileVersion=$Version.0", "-p:AssemblyVersion=$assemblyVersion")
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 $driverBuild = & $vswhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.Component.MSBuild -find 'MSBuild\Current\Bin\amd64\MSBuild.exe' | Select-Object -First 1
 $uiBuild = & $vswhere -latest -products '*' -version '[18.0,19.0)' -requires Microsoft.Component.MSBuild -find 'MSBuild\Current\Bin\MSBuild.exe' | Select-Object -First 1
@@ -96,6 +80,13 @@ try {
     Run (Join-Path $tests 'aap-inf-target.exe') @('windows/drivers/aap/NTPodsAAP.inf')
     Run 'cl.exe' @('/nologo', '/W4', '/WX', '/EHsc', '/std:c++17', "/Fe:$tests\mic-bridge.exe", "/Fo:$tests\mic-bridge.obj", 'windows/drivers/mic/tests/mic_bridge_test.cpp')
     Run (Join-Path $tests 'mic-bridge.exe') @()
+    # Compile the actual add and cleanup callbacks against host-side KMDF stubs.
+    $micDevice = Get-Content -Raw -LiteralPath 'windows/drivers/mic/AudioCodec/Driver/Device.cpp'
+    $callbacks = [regex]::Matches($micDevice, '(?ms)^(?:NTSTATUS|VOID)\s+Codec_Evt(?:BusDeviceAdd|DeviceContextCleanup)\(.*?^}')
+    if ($callbacks.Count -ne 2) { throw 'Cannot locate the microphone device callbacks.' }
+    $callbacks.Value | Set-Content -LiteralPath (Join-Path $tests 'mic-callbacks.inc')
+    Run 'cl.exe' @('/nologo', '/W4', '/WX', '/EHsc', '/std:c++17', "/I$tests", "/Fe:$tests\mic-startup.exe", "/Fo:$tests\mic-startup.obj", 'windows/drivers/mic/tests/mic_startup_test.cpp')
+    Run (Join-Path $tests 'mic-startup.exe') @()
     Run 'cl.exe' @('/nologo', '/W4', '/WX', '/EHsc', '/std:c++17', "/Fe:$tests\render-bridge.exe", "/Fo:$tests\render-bridge.obj", 'windows/drivers/mic/tests/render_bridge_test.cpp')
     Run (Join-Path $tests 'render-bridge.exe') @()
     Run 'cl.exe' @('/nologo', '/W4', '/WX', '/EHsc', '/std:c++17', "/Fe:$tests\render-changes.exe", "/Fo:$tests\render-changes.obj", 'windows/drivers/mic/tests/render_changes_test.cpp')
@@ -124,6 +115,7 @@ try {
     Run 'dotnet' @('run', '--project', 'windows/tests/Startup/Startup.csproj', '--configuration', 'Release')
     Run 'dotnet' @('run', '--project', 'windows/tests/ListeningMode/ListeningMode.csproj', '--configuration', 'Release')
     Run 'dotnet' @('run', '--project', 'windows/tests/DeviceSettings/DeviceSettings.csproj', '--configuration', 'Release')
+    Run 'dotnet' @('run', '--project', 'windows/tests/Firmware', '--configuration', 'Release')
     Run 'dotnet' @('run', '--project', 'windows/tests/SensorUi/SensorUi.csproj', '--configuration', 'Release')
     Run 'dotnet' @('run', '--project', 'windows/tests/ClientSession/ClientSession.csproj', '--configuration', 'Release')
     Run 'dotnet' @('run', '--project', 'windows/tests/IslandMotion/IslandMotion.csproj', '--configuration', 'Release')
@@ -140,10 +132,20 @@ try {
         $env:NTPODS_AAC_ENCODER_TEST_PATH = $oldAacEncoderTestPath
     }
     $oldRustFlags = $env:RUSTFLAGS
+    $oldClangArgs = $env:BINDGEN_EXTRA_CLANG_ARGS
     try {
         $env:RUSTFLAGS = '-C target-feature=+crt-static'
+        & windows/spatial/build.ps1 -Out (Join-Path $Out 'spatial')
         Run $cargo @('build', '--release', '--locked', '--manifest-path', 'windows/daemon/Cargo.toml', '--features', 'experimental-playback')
-    } finally { $env:RUSTFLAGS = $oldRustFlags }
+    } finally {
+        $env:RUSTFLAGS = $oldRustFlags
+        $env:BINDGEN_EXTRA_CLANG_ARGS = $oldClangArgs
+    }
+    $previousSpatialDir = $env:NTPODS_SPATIAL_TEST_DIR
+    try {
+        $env:NTPODS_SPATIAL_TEST_DIR = (Resolve-Path (Join-Path $Out 'spatial')).Path
+        Run $cargo @('test', '--locked', '--manifest-path', 'windows/daemon/Cargo.toml', '--features', 'experimental-playback', '--bin', 'ntpodsd', 'playback::spatial::tests::packaged_spatial_renderer', '--', '--ignored', '--exact')
+    } finally { $env:NTPODS_SPATIAL_TEST_DIR = $previousSpatialDir }
     foreach ($project in 'windows/drivers/aap/NTPodsAAP.vcxproj', 'windows/drivers/mic/AudioCodec/Driver/AudioCodec.sln', 'windows/drivers/audio/NTPodsAudio.vcxproj') {
         Run $driverBuild @($project, '/p:Configuration=Release', '/p:Platform=x64', '/p:WindowsTargetPlatformVersion=10.0.26100.0', '/p:NTPodsExperimentalPlayback=true', '/p:EnableInf2cat=false', '/p:SignMode=Off', '/m', '/nr:false', '/v:minimal')
     }
@@ -184,9 +186,9 @@ try {
     Run "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'windows/installer/test-audio-driver.ps1')
     & windows/installer/test-fix-driver.ps1
     Run "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'windows/installer/test-fix-driver.ps1')
-    & windows/installer/make-dist.ps1 -Out (Join-Path $Out 'dist') -DaemonExe windows/daemon/target/release/ntpodsd.exe -WinUIDir $ui.Directory.FullName -DriverPackages $packages
+    & windows/installer/make-dist.ps1 -Out (Join-Path $Out 'dist') -DaemonExe windows/daemon/target/release/ntpodsd.exe -WinUIDir $ui.Directory.FullName -DriverPackages $packages -SpatialDir (Join-Path $Out 'spatial')
     $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
-    & windows/installer/msi/build-msi.ps1 -Dist (Join-Path $Out 'dist') -Out (Join-Path $Out 'NTPods-experimental.msi') @msiVersionArguments
+    & windows/installer/msi/build-msi.ps1 -Dist (Join-Path $Out 'dist') -Out (Join-Path $Out 'NTPods-experimental.msi') -Version $Version
     & windows/installer/msi/test-startup.ps1 -Msi (Join-Path $Out 'NTPods-experimental.msi')
     $manifest = [ordered]@{
         baseline = '188e45df20259b616ce155be812086259d1a2488'
@@ -196,7 +198,7 @@ try {
         dotnet = (& dotnet --version)
         sdkWdk = '10.0.26100.0'
         signing = 'unsigned-development-package'
-        msi = @{ path = 'NTPods-experimental.msi'; sha256 = (Get-FileHash -LiteralPath (Join-Path $Out 'NTPods-experimental.msi') -Algorithm SHA256).Hash }
+        msi = @{ path = 'NTPods-experimental.msi'; version = $Version; sha256 = (Get-FileHash -LiteralPath (Join-Path $Out 'NTPods-experimental.msi') -Algorithm SHA256).Hash }
         sources = $sourceIdentity.sources
         files = @(Get-ChildItem (Join-Path $Out 'dist') -Recurse -File | ForEach-Object { @{ path = $_.FullName.Substring($Out.Length + 1); sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash } })
     }

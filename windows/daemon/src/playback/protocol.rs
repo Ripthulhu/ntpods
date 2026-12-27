@@ -57,6 +57,11 @@ impl std::fmt::Display for Rejection {
 
 impl std::error::Error for Rejection {}
 
+pub(super) fn rejected(error: &io::Error, signal: u8) -> bool {
+    error.get_ref().and_then(|error| error.downcast_ref::<Rejection>())
+        .is_some_and(|rejection| rejection.signal == signal)
+}
+
 pub fn request_not_supported(error: &io::Error, signal: u8) -> bool {
     error
         .get_ref()
@@ -237,6 +242,7 @@ pub fn peer_response(
     state: StreamState,
     capabilities: &[u8],
     delay_reporting: bool,
+    can_start: impl FnOnce() -> io::Result<bool>,
 ) -> io::Result<Option<(Vec<u8>, PeerAction)>> {
     if packet.len() < 2 || packet[0] & 0x0c != 0 || packet[1] & 0xc0 != 0 {
         return Err(invalid("Invalid or fragmented AVDTP packet"));
@@ -308,7 +314,7 @@ pub fn peer_response(
             reply.extend_from_slice(capabilities);
             PeerAction::None
         }
-        START if state == StreamState::Open => PeerAction::Start,
+        START if state == StreamState::Open && can_start()? => PeerAction::Start,
         SUSPEND if state == StreamState::Streaming => PeerAction::Suspend,
         CLOSE if matches!(state, StreamState::Open | StreamState::Streaming) => PeerAction::Close,
         ABORT => PeerAction::Close,
@@ -384,7 +390,34 @@ mod tests {
         packet: &[u8],
         state: StreamState,
     ) -> io::Result<Option<(Vec<u8>, PeerAction)>> {
-        super::peer_response(packet, state, &configuration(1)[2..], false)
+        super::peer_response(packet, state, &configuration(1)[2..], false, || Ok(true))
+    }
+
+    #[test]
+    fn only_a_valid_start_on_an_open_stream_queries_permission() {
+        for (packet, state, expected) in [
+            (
+                vec![0x70, START, 8],
+                StreamState::Open,
+                Some(vec![0x73, START, 8, 0x12]),
+            ),
+            (
+                vec![0x70, START, 4],
+                StreamState::Streaming,
+                Some(vec![0x73, START, 4, 0x31]),
+            ),
+            (vec![0x72, START], StreamState::Open, None),
+        ] {
+            let response = super::peer_response(&packet, state, &[], false, || {
+                panic!("unexpected START check")
+            })
+            .unwrap();
+            assert_eq!(response, expected.map(|reply| (reply, PeerAction::None)));
+        }
+        let failed = super::peer_response(&[0x70, START, 4], StreamState::Open, &[], false, || {
+            Err(io::Error::from(io::ErrorKind::ConnectionReset))
+        });
+        assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
     }
 
     #[test]
@@ -425,14 +458,23 @@ mod tests {
         );
     }
 
+    fn no_start() -> io::Result<bool> {
+        panic!("Capability and delay handling must not query START permission")
+    }
+
     #[test]
     fn peer_reads_selected_codec_capabilities() {
         let caps = [1, 0, 7, 8, 0, 2, 0x80, 0, 0x84, 3, 0xe8, 0];
         for signal in [GET_CAPABILITIES, GET_ALL_CAPABILITIES, GET_CONFIGURATION] {
-            let (reply, action) =
-                super::peer_response(&[0x20, signal, 4], StreamState::Open, &caps, false)
-                    .unwrap()
-                    .unwrap();
+            let (reply, action) = super::peer_response(
+                &[0x20, signal, 4],
+                StreamState::Open,
+                &caps,
+                false,
+                no_start,
+            )
+            .unwrap()
+            .unwrap();
             let mut expected = caps.to_vec();
             if signal == GET_ALL_CAPABILITIES {
                 expected.extend_from_slice(&[DELAY_REPORTING, 0]);
@@ -452,8 +494,14 @@ mod tests {
             for delay in [0u16, 1, 1500, u16::MAX] {
                 let [high, low] = delay.to_be_bytes();
                 assert_eq!(
-                    super::peer_response(&[0xa0, DELAY_REPORT, 4, high, low], state, &[], true)
-                        .unwrap(),
+                    super::peer_response(
+                        &[0xa0, DELAY_REPORT, 4, high, low],
+                        state,
+                        &[],
+                        true,
+                        no_start
+                    )
+                    .unwrap(),
                     Some((vec![0xa2, DELAY_REPORT], PeerAction::DelayReport(delay)))
                 );
             }
@@ -497,7 +545,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                super::peer_response(&packet, state, &[], negotiated).unwrap(),
+                super::peer_response(&packet, state, &[], negotiated, no_start).unwrap(),
                 Some((vec![0xa3, DELAY_REPORT, error], PeerAction::None))
             );
         }
@@ -505,11 +553,19 @@ mod tests {
             &[0xa4, DELAY_REPORT, 4, 5, 0xdc],
             StreamState::Open,
             &[],
-            true
+            true,
+            no_start
         )
         .is_err());
         assert_eq!(
-            super::peer_response(&[0xa2, DELAY_REPORT], StreamState::Open, &[], true).unwrap(),
+            super::peer_response(
+                &[0xa2, DELAY_REPORT],
+                StreamState::Open,
+                &[],
+                true,
+                no_start
+            )
+            .unwrap(),
             None
         );
     }
@@ -529,10 +585,15 @@ mod tests {
             caps.extend_from_slice(&[DELAY_REPORTING, 0]);
             assert!(supports_delay_reporting(&caps).unwrap());
             for signal in [GET_CAPABILITIES, GET_ALL_CAPABILITIES, GET_CONFIGURATION] {
-                let (reply, _) =
-                    super::peer_response(&[0x40, signal, 4], StreamState::Configured, &caps, true)
-                        .unwrap()
-                        .unwrap();
+                let (reply, _) = super::peer_response(
+                    &[0x40, signal, 4],
+                    StreamState::Configured,
+                    &caps,
+                    true,
+                    no_start,
+                )
+                .unwrap()
+                .unwrap();
                 assert_eq!(
                     &reply[2..],
                     if signal == GET_CAPABILITIES {
@@ -578,6 +639,17 @@ mod tests {
             bad[index] = 0;
             assert!(!supports_apple_eld(&bad[2..]).unwrap_or(false));
         }
+    }
+
+    #[test]
+    fn return_start_only_parks_on_an_explicit_matching_rejection() {
+        for packet in [&[0x31, START][..], &[0x33, START, 4, 0x31]] {
+            let err = response(packet, 3, START).unwrap_err();
+            assert!(rejected(&err, START));
+            assert!(!rejected(&err, SUSPEND));
+        }
+        assert!(!rejected(&response(&[0x33, START, 0x31], 3, START).unwrap_err(), START));
+        assert!(!rejected(&io::Error::from(io::ErrorKind::TimedOut), START));
     }
 
     #[test]

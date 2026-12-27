@@ -103,6 +103,9 @@ LpEvtDeviceAdd(
     WdfDeviceInitSetDeviceType(DeviceInit, FILE_DEVICE_BLUETOOTH);
     WdfDeviceInitSetExclusive(DeviceInit, TRUE);
 
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&deviceAttrs, LP_PACKET_CONTEXT);
+    WdfDeviceInitSetRequestAttributes(DeviceInit, &deviceAttrs);
+
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&deviceAttrs, DEVICE_CONTEXT);
     deviceAttrs.EvtCleanupCallback = LpEvtDeviceContextCleanup;
     deviceAttrs.ExecutionLevel = WdfExecutionLevelPassive;
@@ -131,6 +134,8 @@ LpEvtDeviceAdd(
 
     status = WdfWaitLockCreate(&deviceAttrs, &ctx->OperationLock);
     if (!NT_SUCCESS(status)) return status;
+    status = WdfWaitLockCreate(&deviceAttrs, &ctx->AapSendLock);
+    if (!NT_SUCCESS(status)) return status;
     status = WdfWaitLockCreate(&deviceAttrs, &ctx->AapReceiveLock);
     if (!NT_SUCCESS(status)) return status;
     status = WdfWaitLockCreate(&deviceAttrs, &ctx->AttReceiveLock);
@@ -156,6 +161,9 @@ LpEvtDeviceAdd(
     queueConfig.EvtIoDeviceControl = LpEvtIoDeviceControl;
     queueConfig.EvtIoStop = LpEvtIoStop;
     status = WdfIoQueueCreate(device, &queueConfig, WDF_NO_OBJECT_ATTRIBUTES, &ctx->ControlQueue);
+    if (!NT_SUCCESS(status)) return status;
+    // Keep ordered AAP writes independent of a slow ATT open or playback negotiation.
+    status = WdfIoQueueCreate(device, &queueConfig, WDF_NO_OBJECT_ATTRIBUTES, &ctx->AapSendQueue);
     if (!NT_SUCCESS(status)) return status;
 
     // Cached status must remain readable while a control BRB is pending.

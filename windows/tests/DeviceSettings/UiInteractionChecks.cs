@@ -2,6 +2,7 @@ using NTPods.WinUI.Controls;
 using NTPods.WinUI.Ipc;
 using NTPods.WinUI.Popup;
 using NTPods.WinUI.Services;
+using NTPods.WinUI.Tray;
 
 internal static class UiInteractionChecks
 {
@@ -75,8 +76,22 @@ internal static class UiInteractionChecks
             "An explicit unknown model retains its identity while using the shared in-ear artwork fallback.");
         check(DeviceArt.CaseImage(DeviceArt.ResolveModel("", "", "")) == DeviceArt.CaseImage("A2698"),
             "A first-time unknown device uses the same bundled artwork fallback.");
+        check(DeviceArt.SettingsLeftImage(nearby) == DeviceArt.SettingsLeftImage(model) &&
+            DeviceArt.SettingsRightImage(unknown) == DeviceArt.SettingsRightImage("A2698") &&
+            DeviceArt.SettingsCaseImage(unknown) == DeviceArt.SettingsCaseImage("A2698"),
+            "Apple settings artwork must retain the same cached-model and unknown-model fallback rules.");
 
         var volume = new VolumeEditState();
+        volume.Update(30, true);
+        volume.BeginInteraction();
+        volume.Request(42);
+        volume.RetireRoute();
+        volume.Update(25, true);
+        volume.RetireRoute();
+        check(!volume.Request(80) && volume.Requested is null && volume.Displayed == 25,
+            "A refused write followed by a connection change must not continue a drag on the new endpoint.");
+        volume.EndInteraction();
+        check(volume.Request(26) && volume.Displayed == 26, "After release a new gesture must work.");
         volume.Update(20, true);
         volume.BeginInteraction();
         volume.Request(40);
@@ -92,6 +107,20 @@ internal static class UiInteractionChecks
         check(volume.Requested is null && volume.Displayed == 70, "The final report releases the local edit.");
         volume.Update(65, true);
         check(volume.Displayed == 65, "Volume changes elsewhere must appear after the edit settles.");
+        volume.BeginInteraction();
+        volume.Request(70);
+        volume.Update(69, true);
+        check(volume.Displayed == 70, "Rounding must not interrupt a drag.");
+        volume.EndInteraction();
+        check(volume.Displayed == 69 && volume.Requested is null, "A rounded readback settles the gesture.");
+        volume.Request(70);
+        volume.Update(69, true);
+        check(volume.Requested is null, "A repeated rounded readback also settles a keyboard edit.");
+        volume.Update(55, true);
+        check(volume.Displayed == 55, "A stem edit follows a rounded volume reply immediately.");
+        volume.Request(70);
+        volume.Update(65, true);
+        check(volume.Displayed == 65 && volume.Requested is null, "A changed endpoint level supersedes an unconfirmed edit.");
         volume.Request(80);
         volume.Update(65, true);
         check(volume.Displayed == 80, "Keyboard and automation edits also survive delayed reports.");
@@ -108,6 +137,20 @@ internal static class UiInteractionChecks
         check(volume.Displayed == 30 && volume.Requested is null && !volume.Interacting,
             "Disconnect must discard the gesture instead of replaying it after reconnect.");
 
+        volume.Update(30, true, owned: true);
+        check(!volume.Request(90), "Reconnect must not carry a drag across the offline interval.");
+        volume.EndInteraction();
+        volume.BeginInteraction();
+        volume.Request(80);
+        volume.Update(30, true, owned: null);
+        check(volume.Displayed == 80, "Unknown ownership alone must not interrupt a drag.");
+        volume.Update(30, true, owned: false);
+        check(!volume.Request(90) && volume.Displayed == 30, "A handoff retires the drag even if the endpoint level is unchanged.");
+        volume.EndInteraction();
+        check(volume.Request(40), "A new gesture may explicitly adjust the idle PC endpoint.");
+        volume.Update(30, true, owned: true);
+        check(volume.Requested is null && volume.Displayed == 30, "Returning PC audio must not revive the idle edit.");
+
         var normal = TrayMenuLayout.Fit(1900, 1030, 260, 440, 0, 0, 1920, 1040);
         check(normal == (1660, 590, 260, 440), "A normal tray menu retains its position above the tray.");
         var tall = TrayMenuLayout.Fit(1900, 1000, 780, 1500, 0, 0, 1920, 1040);
@@ -116,6 +159,62 @@ internal static class UiInteractionChecks
         check(leftMonitor == (-260, 390, 260, 440), "A monitor with negative coordinates must use its own work area.");
         var narrow = TrayMenuLayout.Fit(-1800, -150, 260, 500, -1920, -200, 200, 300);
         check(narrow == (-1920, -200, 200, 300), "Oversized menus must stay inside both work-area axes.");
-        Console.WriteLine("Volume edit and tray viewport checks passed.");
+        CheckTrayIcon(check);
+        CheckTrayStatus(check);
+        Console.WriteLine("Volume edit, tray icon, status and viewport checks passed.");
+    }
+
+    private static void CheckTrayStatus(Action<bool, string> check)
+    {
+        var state = new Snapshot {
+            Connected = true, AudioOutputReady = true, Anc = 2,
+            DeviceId = "001122334455", Model = "A3063",
+            Battery = new Battery { Left = 91, Right = 73, Case = 10 },
+        };
+        var tray = new TrayPresentation(state);
+        check(tray.Name == DeviceModels.Find(state.Model).Name && tray.Badge == 73 &&
+            tray.NoiseMode == 2 && tray.Tooltip().Contains("Anc_NoiseCancellation"),
+            "The tray shares model names, the lowest bud level and the confirmed mode.");
+        state.AncUnconfirmed = true;
+        check(tray.NoiseMode is null && !tray.Tooltip().Contains("Anc_NoiseCancellation"),
+            "An unconfirmed mode cannot appear as selected in the menu or tooltip.");
+        state.AncUnconfirmed = false;
+        state.LinkStale = true;
+        check(tray.NoiseMode is null && tray.Badge is null, "A stale link cannot advertise a live mode or badge.");
+        state.LinkStale = false;
+        state.DevName = new string('A', 38) + "🎧" + new string('B', 100);
+        string tip = tray.Tooltip();
+        check(tip.Length <= 127 && tip.Contains(new string('A', 38) + "…"),
+            "Long names must fit the tray tooltip without splitting a surrogate pair.");
+    }
+
+    private static void CheckTrayIcon(Action<bool, string> check)
+    {
+        using var ico = new BinaryReader(typeof(UiInteractionChecks).Assembly.GetManifestResourceStream("app.ico")!);
+        check(ico.ReadUInt16() == 0 && ico.ReadUInt16() == 1, "The executable and tray share a Windows icon.");
+        int count = ico.ReadUInt16();
+        var frames = new List<int>();
+        for (int i = 0; i < count; ++i)
+        {
+            ico.BaseStream.Position = 6 + i * 16;
+            int width = ico.ReadByte();
+            check(ico.ReadByte() == width, "The application icon must use square frames.");
+            frames.Add(width == 0 ? 256 : width);
+        }
+        check(frames.Contains(256), "Keep a high-resolution icon for the Windows shell.");
+        foreach (int pixels in new[] { 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 80, 128, 256 })
+        {
+            check(TrayIconLayout.SourcePixels(pixels) == frames.Where(frame => frame >= pixels).Min(),
+                "The tray must use an exact or larger frame at fractional display scales.");
+            foreach (float width in new[] { 30f, 104f, 170f })
+            {
+                var ink = new System.Drawing.RectangleF(9, 20, width, 70);
+                var (scale, x, y) = TrayIconLayout.Fit(pixels, ink);
+                check(scale > 0 && ink.Width * scale < pixels && ink.Height * scale < pixels &&
+                    Math.Abs((ink.Left + ink.Right) * scale + 2 * x - pixels) < 0.001f &&
+                    Math.Abs((ink.Top + ink.Bottom) * scale + 2 * y - pixels) < 0.001f,
+                    "One to three battery digits must fit and stay centered despite font bearings.");
+            }
+        }
     }
 }

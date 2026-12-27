@@ -1,6 +1,7 @@
 # A restricted MSI session cannot install files, run scripts or change this PC.
-param([Parameter(Mandatory)][string]$Msi)
+param([Parameter(Mandatory)][string]$Msi, [string]$Version, [switch]$VersionOnly)
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '..\app-transaction.ps1')
 $installer = New-Object -ComObject WindowsInstaller.Installer
 $path = (Resolve-Path -LiteralPath $Msi).Path
 $session = $null
@@ -24,7 +25,58 @@ function Set-Property([string]$name, [string]$value) {
 function Invoke-SafeAction([string]$action) {
     if ($session.DoAction($action) -ne 1) { throw "MSI test action failed: $action" }
 }
+function Assert-SpatialComponents {
+    $dirs = @(Read-Table 'SELECT `Directory`, `Directory_Parent`, `DefaultDir` FROM `Directory`' 3 |
+        Where-Object { $_[1] -eq 'INSTALLFOLDER' -and (($_[2] -split ':')[0] -split '\|')[-1] -eq 'spatial' })
+    if ($dirs.Count -ne 1) { throw 'MSI must install spatial beside ntpodsd.exe.' }
+    $components = @{}
+    foreach ($row in @(Read-Table 'SELECT `Component`, `Directory_`, `Attributes` FROM `Component`' 3)) {
+        if ($row[1] -ne $dirs[0][0]) { continue }
+        if ([int]$row[2] -band 16) { throw 'Spatial components must be removed on uninstall.' }
+        $components[$row[0]] = $false
+    }
+    foreach ($row in @(Read-Table 'SELECT `Feature_`, `Component_` FROM `FeatureComponents`' 2)) {
+        if ($row[0] -eq 'Main' -and $components.ContainsKey($row[1])) { $components[$row[1]] = $true }
+    }
+    $files = @(foreach ($row in @(Read-Table 'SELECT `Component_`, `FileName`, `FileSize` FROM `File`' 3)) {
+        if (-not $components.ContainsKey($row[0])) { continue }
+        if (-not $components[$row[0]] -or [int]$row[2] -lt 1) { throw "Missing or optional MSI spatial file: $($row[1])" }
+        ($row[1] -split '\|')[-1]
+    })
+    if (-not $files -or (Compare-Object @(Get-NTPodsSpatialFiles) $files -CaseSensitive)) {
+        throw 'MSI must own the complete spatial runtime, profiles and notices under its Main feature.'
+    }
+}
 try {
+    Assert-SpatialComponents
+    if ($VersionOnly -or $PSBoundParameters.ContainsKey('Version')) {
+        # Inspect the compiled database before opening a costing session.
+        & (Join-Path $PSScriptRoot 'check-version.ps1') -Version $Version
+        $properties = @{}
+        foreach ($row in (Read-Table 'SELECT `Property`, `Value` FROM `Property`' 2)) {
+            $properties[$row[0]] = $row[1]
+        }
+        $upgradeCode = '{6F0B2D57-4C1E-4E8B-9C2F-6E7A1D3B5A90}'
+        if ($properties.ProductVersion -cne $Version -or $properties.UpgradeCode -ne $upgradeCode) {
+            throw "Expected native NTPods MSI $Version. Found $($properties.ProductVersion) with upgrade code $($properties.UpgradeCode)."
+        }
+        $upgrades = @(Read-Table 'SELECT `UpgradeCode`, `VersionMin`, `VersionMax`, `Attributes`, `ActionProperty` FROM `Upgrade`' 5 |
+            Where-Object { $_[0] -eq $upgradeCode })
+        # WiX sets MigrateFeatures for older products and OnlyDetect for newer ones.
+        $older = @($upgrades | Where-Object { $_[4] -eq 'WIX_UPGRADE_DETECTED' -and !$_[1] -and $_[2] -eq $Version -and $_[3] -eq '1' })
+        $newer = @($upgrades | Where-Object { $_[4] -eq 'WIX_DOWNGRADE_DETECTED' -and $_[1] -eq $Version -and !$_[2] -and $_[3] -eq '2' })
+        $block = @(Read-Table 'SELECT `Condition` FROM `LaunchCondition`' 1 | Where-Object { $_[0] -eq 'NOT WIX_DOWNGRADE_DETECTED' })
+        if ($upgrades.Count -ne 2 -or $older.Count -ne 1 -or $newer.Count -ne 1 -or $block.Count -ne 1) {
+            throw 'The compiled MSI must upgrade older native versions and block downgrades.'
+        }
+        $ui = @(Read-Table 'SELECT `FileName`, `Version` FROM `File`' 2 |
+            Where-Object { ($_[0] -split '\|')[-1] -in 'ntpods-winui.exe', 'ntpods-winui.dll' })
+        if ($ui.Count -ne 2 -or $ui[0][1] -cne "$Version.0" -or $ui[1][1] -cne "$Version.0") {
+            throw "The MSI must contain the WinUI application and library at version $Version.0."
+        }
+        Write-Host "Verified MSI $Version, WinUI file versions, native upgrade range and downgrade prevention."
+        if ($VersionOnly) { return }
+    }
     foreach ($choice in @(
         @{ AddLocal = 'Main,Drivers'; Zip = ''; Owned = ''; Expected = $true },
         @{ AddLocal = 'Main,Drivers,MicAcx'; Zip = ''; Owned = ''; Expected = $true },

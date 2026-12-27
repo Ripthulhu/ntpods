@@ -19,6 +19,9 @@ static void request_checks()
             ? Kind::Write : Kind::BadSize;
         assert(MicValidateRequest(0x22a000, length, 0) == expected);
         assert(MicValidateRequest(0x22a000, length, 1) == Kind::BadSize);
+        const auto tagged = expected == Kind::Write ? Kind::WriteForCapture : Kind::BadSize;
+        assert(MicValidateRequest(0x22a00c, length + 4, 0) == tagged);
+        assert(MicValidateRequest(0x22a00c, length + 4, 1) == Kind::BadSize);
     }
     assert(MicValidateRequest(0x22a000, std::numeric_limits<size_t>::max(), 0) == Kind::BadSize);
     assert(MicValidateRequest(0x22a000, size_t(1) << 32, 0) == Kind::BadSize);
@@ -29,7 +32,65 @@ static void request_checks()
     assert(MicValidateRequest(0x22a008, 0, 0) == Kind::Flush);
     assert(MicValidateRequest(0x22a008, 2, 0) == Kind::BadSize);
     assert(MicValidateRequest(0x22a008, 0, 4) == Kind::BadSize);
-    assert(MicValidateRequest(0x22a00c, 0, 0) == Kind::Unknown);
+    for (size_t length = 0; length < 4; ++length)
+        assert(MicValidateRequest(0x22a00c, length, 0) == Kind::BadSize);
+    assert(MicValidateRequest(0x22a00c, std::numeric_limits<size_t>::max(), 0) == Kind::BadSize);
+    assert(MicValidateRequest(0x22a010, 0, 0) == Kind::Unknown);
+}
+
+static void capture_restart_checks()
+{
+    MicCapture capture = {};
+    unsigned status[4] = {};
+    unsigned char pcm[] = {1, 2, 3, 4};
+    assert(MicCaptureWrite(&capture, pcm, sizeof(pcm), 480, false));
+    assert(!capture.Ring.Count);
+    MicCaptureChange(&capture, true);
+    assert(capture.Generation && capture.Streams == 1);
+    int owner = 0, replacement = 0;
+    for (size_t capacity = 4; capacity <= sizeof(status); ++capacity) {
+        assert(MicValidateRequest(0x226004, 0, capacity) == MicRequestKind::Status);
+        std::fill_n(status, 4, 0xffffffffu);
+        assert(!MicCaptureStatus(&capture, 17, status, capacity, nullptr, &owner));
+        assert(!MicCaptureStatus(&capture, 17, status, capacity, &replacement, &owner));
+        assert(!MicCaptureStatus(&capture, 17, status, capacity, nullptr, nullptr));
+        assert(std::all_of(status, status + 4, [](auto word) { return word == 0xffffffffu; }));
+        const auto bytes = MicCaptureStatus(&capture, 17, status, capacity, &owner, &owner);
+        assert(bytes == (capacity < 8 ? 4u : capacity < 12 ? 8u : 12u));
+        assert(status[0] == 17 && status[3] == 0xffffffffu);
+        assert(status[1] == (capacity >= 8 ? 1u : 0xffffffffu));
+        assert(status[2] == (capacity >= 12 ? capture.Generation : 0xffffffffu));
+    }
+
+    // Both client transitions can fall between consecutive daemon polls.
+    unsigned char old[4 + sizeof(pcm)];
+    memcpy(old, &status[2], 4);
+    memcpy(old + 4, pcm, sizeof(pcm));
+    assert(MicCaptureWrite(&capture, old, sizeof(old), 480, true));
+    assert(capture.Ring.Count == sizeof(pcm));
+    MicCaptureChange(&capture, false);
+    assert(!capture.Streams && !capture.Ring.Count);
+    assert(MicCaptureWrite(&capture, old, sizeof(old), 480, true));
+    assert(!capture.Ring.Count);
+    MicCaptureChange(&capture, true);
+    assert(capture.Streams == status[1] && capture.Generation != status[2]);
+    unsigned char fresh[] = {0, 0, 0, 0, 7, 8};
+    memcpy(fresh, &capture.Generation, 4);
+    assert(MicCaptureWrite(&capture, fresh, sizeof(fresh), 480, true));
+    assert(MicCaptureWrite(&capture, old, sizeof(old), 480, true));
+    assert(MicCaptureWrite(&capture, pcm, sizeof(pcm), 480, false));
+    unsigned char out[8] = {};
+    assert(MicRingTake(&capture.Ring, out, sizeof(out)) == 6);
+    assert(out[0] == 7 && out[1] == 8 && memcmp(out + 2, pcm, sizeof(pcm)) == 0);
+
+    // A flush silences the current session without invalidating its next write.
+    MicRingFlush(&capture.Ring);
+    assert(MicCaptureWrite(&capture, fresh, sizeof(fresh), 480, true));
+    assert(capture.Ring.Count == 2);
+    MicCaptureChange(&capture, false);
+    capture.Generation = 0xffffffffu;
+    MicCaptureChange(&capture, true);
+    assert(capture.Generation == 1);
 }
 
 static void sid_checks()
@@ -200,9 +261,10 @@ static void capture_period_checks()
 int main()
 {
     request_checks();
+    capture_restart_checks();
     sid_checks();
     buffer_checks();
     timing_checks();
     capture_period_checks();
-    std::puts("mic bridge: request bounds, SID isolation, wrap/trim/flush, capture periods and timing checks passed");
+    std::puts("mic bridge: request bounds, SID isolation, capture restarts, wrap/trim/flush, capture periods and timing checks passed");
 }

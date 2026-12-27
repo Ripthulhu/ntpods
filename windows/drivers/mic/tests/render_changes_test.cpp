@@ -10,6 +10,7 @@ using VOID = void;
 using PVOID = void*;
 constexpr NTSTATUS STATUS_SUCCESS = 0, STATUS_PENDING = 0x103;
 constexpr NTSTATUS STATUS_DELETE_PENDING = -1, STATUS_DEVICE_BUSY = -2, STATUS_CANCELLED = -3;
+constexpr NTSTATUS STATUS_INVALID_PARAMETER = -4, STATUS_REVISION_MISMATCH = -5, STATUS_DEVICE_NOT_READY = -6;
 #define NT_SUCCESS(status) ((status) >= 0)
 
 struct Request {
@@ -64,6 +65,55 @@ static VOID RtlCopyMemory(PVOID destination, const void* source, size_t length)
 }
 
 #include "../Common/RenderChanges.h"
+#include "../Common/RenderRate.h"
+
+static void checkRateRequests()
+{
+    RenderProvider provider = {};
+    RenderProviderOnline(&provider, true);
+    RenderProviderOpen(&provider, true);
+    assert(RenderProviderReady(&provider, 1));
+    provider.Streams = 1;
+    const unsigned generation = provider.Ring.Generation;
+    RenderClock clock = {};
+    constexpr auto now = 10000000ull;
+    RenderClockReset(&clock, now);
+    const auto apply = [&](NTPODS_PLAYBACK_RATE_SET input, unsigned long long last) {
+        return RenderApplyRate(&provider, &clock, input, last, now);
+    };
+    const NTPODS_PLAYBACK_RATE_SET slow = {1, generation, -1000};
+    assert(apply({2, generation, 0}, now) == STATUS_INVALID_PARAMETER);
+    assert(apply({1, generation, 1001}, now) == STATUS_INVALID_PARAMETER);
+    assert(apply({1, generation, -1001}, now) == STATUS_INVALID_PARAMETER);
+    assert(apply(slow, 0) == STATUS_DEVICE_NOT_READY);
+    assert(apply(slow, now + 1) == STATUS_DEVICE_NOT_READY);
+    assert(apply(slow, now - 2500001) == STATUS_DEVICE_NOT_READY);
+    provider.Streams = 0;
+    assert(apply(slow, now) == STATUS_DEVICE_NOT_READY);
+    provider.Streams = 2;
+    assert(apply(slow, now) == STATUS_DEVICE_NOT_READY);
+    provider.Streams = 1;
+    assert(apply(slow, now - 2500000) == STATUS_SUCCESS);
+    assert(clock.RatePpm == -1000);
+    assert(apply({1, generation - 1, 0}, now) == STATUS_REVISION_MISMATCH);
+    assert(apply({1, generation, 1000}, 0) == STATUS_DEVICE_NOT_READY);
+    assert(clock.RatePpm == -1000);
+    assert(apply({1, generation, 0}, 0) == STATUS_SUCCESS);
+    assert(clock.RatePpm == 0);
+    assert(RenderClockSet(&clock, now, 11, 5));
+    assert(apply(slow, now) == STATUS_DEVICE_BUSY);
+    assert(clock.Phase == RenderClockArmed);
+    RenderClockCommit(&clock, now, 480);
+    assert(apply(slow, now) == STATUS_DEVICE_BUSY);
+    assert(clock.Phase == RenderClockActive);
+    assert(RenderClockSet(&clock, now, 10, 0));
+    assert(apply({1, generation, 1000}, now) == STATUS_SUCCESS);
+    RenderProviderOpen(&provider, false);
+    RenderClockReset(&clock, now);
+    assert(apply(slow, now) == STATUS_REVISION_MISMATCH);
+    assert(apply({1, provider.Ring.Generation, 1}, now) == STATUS_DEVICE_NOT_READY);
+    assert(clock.RatePpm == 0);
+}
 
 static void cancel(Queue& queue)
 {
@@ -74,6 +124,7 @@ static void cancel(Queue& queue)
 
 int main()
 {
+    checkRateRequests();
     Queue queue;
     RenderChanges changes = {&queue, 1};
 
@@ -111,6 +162,16 @@ int main()
     RenderChangesComplete(owned, changes.Sequence);
     assert(delivered.completed && delivered.status == STATUS_SUCCESS);
 
+    // A second change can arrive between dropping the render and packet locks.
+    Request packet;
+    const ULONG observed = changes.Sequence;
+    assert(RenderChangesWait(&changes, &packet, observed) == STATUS_PENDING);
+    const auto notification = RenderChangesPacket(&changes);
+    assert(notification.Request == &packet && packet.owned && !packet.completed);
+    assert(!RenderChangesPacket(&changes).Request);
+    RenderChangesComplete(notification.Request, notification.Sequence);
+    assert(packet.completed && packet.output == observed + 1 && changes.Sequence == observed + 2);
+
     changes.Sequence = std::numeric_limits<ULONG>::max();
     Request wrapped;
     assert(RenderChangesWait(&changes, &wrapped, changes.Sequence) == STATUS_PENDING);
@@ -132,5 +193,5 @@ int main()
     Request rejected;
     assert(RenderChangesWait(&changes, &rejected, changes.Sequence) == STATUS_DELETE_PENDING);
     assert(rejected.owned && !queue.pending);
-    std::puts("render notification checks passed");
+    std::puts("render notification and rate request checks passed");
 }

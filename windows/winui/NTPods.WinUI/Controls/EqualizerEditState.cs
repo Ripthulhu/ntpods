@@ -4,34 +4,26 @@ namespace NTPods.WinUI.Controls;
 
 internal sealed class EqualizerEditState
 {
-    private string _deviceId = "";
-    public bool Dirty { get; private set; }
-    public Equalizer? Requested { get; private set; }
-
-    public void Edit() => Dirty = true;
-
-    public void Begin(Equalizer requested)
+    public static readonly Equalizer Recommended = new() { Mode = 1, Low = 50, Mid = 50, High = 50 };
+    private readonly LiveSettingEdit<Equalizer> _live = new();
+    public bool Dirty => _live.Desired is not null;
+    public Equalizer? Requested => _live.Requested;
+    public Equalizer? Displayed => _live.Displayed;
+    public Equalizer Bands => Displayed ?? Recommended;
+    public bool CanEditBands { get; private set; }
+    public void Edit(Equalizer value)
     {
-        Dirty = false;
-        Requested = requested;
+        if (value.Mode == 2 && !CanEditBands) return;
+        _live.Edit(value.IsValid ? value : null);
     }
-
-    public void Update(Snapshot snapshot, bool available)
+    public Equalizer? Take() => _live.Take();
+    public void Update(Snapshot snapshot, bool available, ulong clientEpoch = 0)
     {
-        bool changedDevice = snapshot.DeviceId != _deviceId;
-        _deviceId = snapshot.DeviceId;
-        if (!available || changedDevice)
-        {
-            Dirty = false;
-            Requested = null;
-            return;
-        }
-
-        // Once the daemon replies, its pending/confirmed state owns the request.
-        if (snapshot.EqPending is not null || snapshot.Eq == Requested ||
-            !string.IsNullOrWhiteSpace(snapshot.DeviceSettingsError))
-            Requested = null;
+        // Every band edit writes all three bands. Only the preset is safe before the first report.
+        CanEditBands = available && snapshot.Eq is { IsValid: true };
+        _live.Update(LiveSettingScope.For(snapshot, clientEpoch), available,
+            snapshot.Eq, snapshot.EqPending, snapshot.DeviceSettingsError);
     }
-
-    public void EndRequest() => Requested = null;
+    public void EndRequest() => _live.EndRequest();
+    public void Cancel() => _live.Cancel();
 }

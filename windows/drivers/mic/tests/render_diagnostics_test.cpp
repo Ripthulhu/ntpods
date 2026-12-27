@@ -74,5 +74,15 @@ int main()
     assert(!RenderDiagnosticNonzero(samples, 7, 8));
     assert(!RenderDiagnosticNonzero(samples, 16, 16));
     assert(!RenderDiagnosticNonzero(samples, RENDER_PACKET_MAX_BYTES + 8, 8));
+    for (unsigned stride = 24; stride <= 32; stride += 8) {
+        unsigned char surround[64] = {};
+        const unsigned length = 2 * stride;
+        surround[length - 1] = 0x80;
+        assert(!RenderDiagnosticNonzero(surround, length, stride));
+        surround[length - 4] = 1;
+        assert(RenderDiagnosticNonzero(surround, length, stride));
+        assert(!RenderDiagnosticNonzero(surround, length - 1, stride));
+        assert(!RenderDiagnosticNonzero(surround, RENDER_PACKET_MAX_BYTES + stride, stride));
+    }
     puts("render diagnostics tests passed");
 }

@@ -30,6 +30,7 @@ impl SampleFormat {
 pub struct StartupPriming {
     frames: usize,
     remaining: usize,
+    credit_silence: Option<SampleFormat>,
     frame_bytes: usize,
     sample_bytes: usize,
     queued: VecDeque<u8>,
@@ -51,6 +52,7 @@ impl StartupPriming {
         Ok(Self {
             frames,
             remaining: 0,
+            credit_silence: None,
             frame_bytes: samples * sample_bytes,
             sample_bytes,
             queued: VecDeque::with_capacity(if frames == 0 { 0 } else { capacity }),
@@ -63,13 +65,58 @@ impl StartupPriming {
         self.remaining = self.frames;
     }
 
+    /// Two 10 ms access units before the first signal. Unlike the ring reserve,
+    /// every frame added here stays queued throughout a continuous stream.
+    pub fn start_low_latency_eld(&mut self, format: SampleFormat) {
+        self.start();
+        debug_assert_eq!(self.frame_bytes, 480 * format.frame_bytes());
+        self.remaining = self.remaining.min(2 * 480);
+        self.credit_silence = Some(format);
+    }
+
     pub fn reset(&mut self) {
         self.queued.make_contiguous().fill(0);
         self.queued.clear();
         self.remaining = 0;
+        self.credit_silence = None;
     }
 
-    pub fn process(&mut self, source: Vec<u8>) -> io::Result<Vec<u8>> {
+    pub fn next_frame(
+        &mut self,
+        pcm: &mut FrameAssembler,
+        incoming: Option<Vec<u8>>,
+        draining: bool,
+    ) -> io::Result<Option<Vec<u8>>> {
+        if self.frame_bytes != pcm.frame_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "PCM format changed",
+            ));
+        }
+        if let Some(frame) = incoming {
+            return self.process(frame).map(Some);
+        }
+        if self.remaining == 0 && self.queued.is_empty() {
+            return Ok(if draining { pcm.finish() } else { None });
+        }
+        // The 100 ms primer ends 704 samples into an AAC-LC frame. A short
+        // driver read can supply the rest. Only a stopped producer permits padding.
+        let available = self.remaining * self.sample_bytes + self.queued.len() + pcm.used;
+        if !draining && available < self.frame_bytes {
+            return Ok(None);
+        }
+        self.queued.extend(&pcm.bytes[..pcm.used]);
+        pcm.used = 0;
+        // A live primer can fill a deadline before the first driver sample.
+        // After stop, silence alone must not prolong the stream.
+        Ok(if draining {
+            self.drain()
+        } else {
+            Some(self.output())
+        })
+    }
+
+    fn process(&mut self, source: Vec<u8>) -> io::Result<Vec<u8>> {
         if source.len() != self.frame_bytes {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -78,6 +125,17 @@ impl StartupPriming {
         }
         if self.remaining == 0 && self.queued.is_empty() {
             return Ok(source);
+        }
+        // A whole leading frame of exact digital silence already serves as
+        // one primer. Never skip a quiet sample or any gap after the onset.
+        if let Some(format) = self.credit_silence {
+            if self.remaining >= 480 && self.queued.is_empty()
+                && !super::swipe_idle::signal(format, &source)
+            {
+                self.remaining -= 480;
+                return Ok(source);
+            }
+            self.credit_silence = None;
         }
         if self.queued.len() + source.len() > self.capacity {
             return Err(io::Error::other("Startup PCM queue exceeded its bound"));
@@ -91,7 +149,11 @@ impl StartupPriming {
         !self.queued.is_empty()
     }
 
-    pub fn drain(&mut self) -> Option<Vec<u8>> {
+    pub fn buffered_samples(&self) -> usize {
+        self.queued.len() / self.sample_bytes
+    }
+
+    fn drain(&mut self) -> Option<Vec<u8>> {
         self.has_pending().then(|| self.output())
     }
 
@@ -116,6 +178,13 @@ fn frame_bytes(samples: usize) -> io::Result<usize> {
             "Unsupported PCM frame size",
         )),
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReadStatus {
+    Current,
+    Stopped,
+    Replaced,
 }
 
 pub struct FrameAssembler {
@@ -144,18 +213,36 @@ impl FrameAssembler {
         (self.frame_bytes - self.used).min(self.format.read_bytes())
     }
 
+    #[cfg(test)]
     pub fn read_available(
         &mut self,
-        mut read: impl FnMut(usize) -> io::Result<Vec<u8>>,
-        mut current: impl FnMut() -> io::Result<bool>,
+        read: impl FnMut(usize) -> io::Result<Vec<u8>>,
+        status: impl FnMut() -> io::Result<ReadStatus>,
+    ) -> io::Result<Option<Vec<u8>>> {
+        self.read_processed(read, status, Ok)
+    }
+
+    pub fn read_processed<T>(
+        &mut self,
+        mut read: impl FnMut(usize) -> io::Result<T>,
+        mut status: impl FnMut() -> io::Result<ReadStatus>,
+        mut process: impl FnMut(T) -> io::Result<Vec<u8>>,
     ) -> io::Result<Option<Vec<u8>>> {
         // Drain one due frame without sleeping between already available pieces.
         for _ in 0..self.frame_bytes.div_ceil(self.format.read_bytes()) {
             let data = read(self.read_limit())?;
-            if !current()? {
-                self.reset();
-                return Ok(None);
+            match status()? {
+                ReadStatus::Current => {}
+                // Discard the unverified read, even if a legacy driver supplied
+                // bytes. A clean stop may still drain earlier verified pieces.
+                ReadStatus::Stopped => return Ok(None),
+                ReadStatus::Replaced => {
+                    self.reset();
+                    return Ok(None);
+                }
             }
+            // Stateful effects must never retain samples from a replaced producer.
+            let data = process(data)?;
             if data.is_empty() {
                 break;
             }
@@ -176,7 +263,17 @@ impl FrameAssembler {
             ));
         }
         let end = self.used + bytes.len();
-        self.bytes[self.used..end].copy_from_slice(bytes);
+        let block = &mut self.bytes[self.used..end];
+        block.copy_from_slice(bytes);
+        if self.format == SampleFormat::Float32 {
+            // A bad sample from one channel must not terminate both channels'
+            // encoder stream. Keep all finite bits, including subnormals and -0.
+            for sample in block.chunks_exact_mut(4) {
+                if !f32::from_le_bytes(sample.try_into().unwrap()).is_finite() {
+                    sample.fill(0);
+                }
+            }
+        }
         self.used = end;
         if self.used != self.frame_bytes {
             return Ok(None);
@@ -193,6 +290,10 @@ impl FrameAssembler {
 
     pub fn has_partial(&self) -> bool {
         self.used != 0
+    }
+
+    pub fn buffered_samples(&self) -> usize {
+        self.used / self.format.frame_bytes()
     }
 
     pub fn finish(&mut self) -> Option<Vec<u8>> {
@@ -237,6 +338,10 @@ impl FrameClock {
         self.samples_sent += self.samples_per_frame;
     }
 
+    pub fn has_advanced(&self) -> bool {
+        self.samples_sent != 0
+    }
+
     pub fn use_driver_clock(&mut self, virtual_hns: u64, reserve: Duration) {
         self.driver_origin = Some(virtual_hns + (reserve.as_nanos() / 100) as u64);
     }
@@ -279,6 +384,169 @@ impl FrameClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_primer_counts_only_leading_silence_and_keeps_the_whole_signal() {
+        for format in [SampleFormat::S16, SampleFormat::Float32] {
+            let size = 480 * format.frame_bytes();
+            let mut primer = StartupPriming::new(Duration::from_millis(100), 480, format).unwrap();
+            for leading in [0, 1, 2, 4] {
+                primer.start_low_latency_eld(format);
+                let mut pcm = FrameAssembler::new_with_format(480, format).unwrap();
+                let mut silence = vec![0; size];
+                if format == SampleFormat::Float32 {
+                    silence[3] = 0x80; // negative zero
+                }
+                for _ in 0..leading {
+                    assert_eq!(primer.process(silence.clone()).unwrap(), silence);
+                }
+                let mut signal = vec![0; size * 50];
+                signal[0] = 1; // smallest positive sample in either format
+                signal[size * 49] = 1;
+                let mut actual = Vec::new();
+                for frame in signal.chunks_exact(size) {
+                    actual.extend(primer.process(frame.to_vec()).unwrap());
+                }
+                let extra = 2usize.saturating_sub(leading);
+                assert_eq!(primer.buffered_samples(), extra * 480);
+                while let Some(tail) = primer.next_frame(&mut pcm, None, true).unwrap() {
+                    actual.extend(tail);
+                }
+                assert_eq!(actual[..extra * size], vec![0; extra * size]);
+                assert_eq!(actual[extra * size..], signal);
+            }
+            primer.start();
+            primer.process(vec![0; size]).unwrap();
+            assert_eq!(primer.buffered_samples(), 480);
+            assert_eq!(primer.remaining, 4320);
+        }
+    }
+
+    #[test]
+    fn empty_startup_reads_use_only_complete_silent_frames_until_audio_arrives() {
+        for format in [SampleFormat::S16, SampleFormat::Float32] {
+            for samples in [480, 1_024] {
+                let width = format.frame_bytes();
+                let mut pcm = FrameAssembler::new_with_format(samples, format).unwrap();
+                let mut primer =
+                    StartupPriming::new(Duration::from_millis(100), samples, format).unwrap();
+                primer.start();
+                for _ in 0..4_800 / samples {
+                    let frame = primer.next_frame(&mut pcm, None, false).unwrap().unwrap();
+                    assert_eq!(frame, vec![0; samples * width]);
+                    assert!(!primer.has_pending());
+                }
+                assert_eq!(primer.next_frame(&mut pcm, None, false).unwrap(), None);
+                let prefix = 4_800 % samples;
+                let source = vec![7; (samples - prefix) * width];
+                let frame = pcm.push(&source).unwrap();
+                let onset = primer.next_frame(&mut pcm, frame, false).unwrap().unwrap();
+                assert!(onset[..prefix * width].iter().all(|&b| b == 0));
+                assert_eq!(&onset[prefix * width..], source);
+                assert_eq!(primer.next_frame(&mut pcm, None, true).unwrap(), None);
+
+                primer.start();
+                assert_eq!(primer.next_frame(&mut pcm, None, true).unwrap(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn live_aac_joins_short_reads_without_padding_or_repeating_a_transient() {
+        let mut pcm = FrameAssembler::new_with_format(1024, SampleFormat::Float32).unwrap();
+        let mut primer =
+            StartupPriming::new(Duration::from_millis(100), 1024, SampleFormat::Float32).unwrap();
+        primer.start();
+        let mut source = vec![0; (1024 + 320) * 8];
+        source[320 * 8..320 * 8 + 4].copy_from_slice(&0.75f32.to_le_bytes());
+        source[1024 * 8 - 4..1024 * 8].copy_from_slice(&(-1e-7f32).to_le_bytes());
+        source[1024 * 8..1024 * 8 + 4].copy_from_slice(&1e-7f32.to_le_bytes());
+        let mut frame = pcm.push(&source[..1024 * 8]).unwrap();
+        let mut output = Vec::new();
+        for _ in 0..5 {
+            let next = primer.next_frame(&mut pcm, frame.take(), false).unwrap();
+            output.extend(next.unwrap());
+        }
+        assert_eq!(primer.buffered_samples(), 704);
+        let partial = &source[1024 * 8..source.len() - 8];
+        assert!(pcm.push(partial).unwrap().is_none());
+        assert_eq!(primer.next_frame(&mut pcm, None, false).unwrap(), None);
+        assert_eq!(primer.buffered_samples(), 704);
+        assert_eq!(pcm.buffered_samples(), 319);
+        assert!(pcm.push(&source[source.len() - 8..]).unwrap().is_none());
+        output.extend(primer.next_frame(&mut pcm, None, false).unwrap().unwrap());
+        assert!(output[..4800 * 8].iter().all(|&b| b == 0));
+        assert_eq!(&output[4800 * 8..], source);
+        assert_eq!((primer.buffered_samples(), pcm.buffered_samples()), (0, 0));
+        assert_eq!(primer.next_frame(&mut pcm, None, true).unwrap(), None);
+    }
+
+    #[test]
+    fn stopped_source_pads_only_the_combined_tail() {
+        for format in [SampleFormat::S16, SampleFormat::Float32] {
+            for samples in [480, 1024] {
+                let width = format.frame_bytes();
+                for ms in [0, 7, 20, 100] {
+                    let duration = Duration::from_millis(ms);
+                    for count in [17, samples + 319, samples + 320, samples + 321, 11025] {
+                        let mut pcm = FrameAssembler::new_with_format(samples, format).unwrap();
+                        let mut primer = StartupPriming::new(duration, samples, format).unwrap();
+                        primer.start();
+                        let mut output = Vec::new();
+                        let source: Vec<_> = (0..count * width).map(|i| (i % 115) as u8).collect();
+                        let mut pending = &source[..];
+                        while !pending.is_empty() {
+                            let size = pending.len().min(pcm.read_limit());
+                            let frame = pcm.push(&pending[..size]).unwrap();
+                            pending = &pending[size..];
+                            if let Some(next) = primer.next_frame(&mut pcm, frame, false).unwrap() {
+                                output.extend(next);
+                            }
+                        }
+                        while let Some(frame) = primer.next_frame(&mut pcm, None, true).unwrap() {
+                            output.extend(frame);
+                            assert!(output.len() <= (4800 + count + samples) * width);
+                        }
+                        let mut expected = vec![0; ms as usize * 48 * width];
+                        expected.extend(source);
+                        let frame_bytes = samples * width;
+                        expected.resize(expected.len().div_ceil(frame_bytes) * frame_bytes, 0);
+                        assert_eq!(output, expected);
+                        assert!(!pcm.has_partial() && !primer.has_pending());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bad_float_samples_are_silent_only_in_the_affected_channel() {
+        let valid = [
+            0x80000000u32,
+            1,
+            0x80000001,
+            1e-7f32.to_bits(),
+            f32::MAX.to_bits(),
+        ];
+        let invalid = [0x7f800000u32, 0xff800000, 0x7fc00000, 0xff800001];
+        for samples in [480, 1024] {
+            let mut pcm = FrameAssembler::new_with_format(samples, SampleFormat::Float32).unwrap();
+            let mut expected = Vec::new();
+            let mut frame = None;
+            for i in 0..samples {
+                let channel = i % 2;
+                let mut pair = [[0; 4]; 2];
+                pair[channel] = valid[i % valid.len()].to_le_bytes();
+                expected.extend(pair.concat());
+                pair[1 - channel] = invalid[i % invalid.len()].to_le_bytes();
+                frame = pcm.push(&pair.concat()).unwrap();
+            }
+            assert_eq!(frame.unwrap(), expected);
+        }
+        let mut legacy = FrameAssembler::new(480).unwrap();
+        let source = [0, 0, 0x80, 0x7f].repeat(480);
+        assert_eq!(legacy.push(&source).unwrap().unwrap(), source);
+    }
 
     #[test]
     fn startup_priming_preserves_source_order_and_stereo_alignment() {
@@ -427,6 +695,19 @@ mod tests {
     }
 
     #[test]
+    fn invalidated_reads_never_reach_the_renderer() {
+        for state in [ReadStatus::Stopped, ReadStatus::Replaced] {
+            let mut pcm = FrameAssembler::new_with_format(1024, SampleFormat::Float32).unwrap();
+            let result = pcm.read_processed(
+                |limit| Ok((0x63f, vec![1u8; limit * 4])),
+                || Ok(state),
+                |_| panic!("rendered after producer change"),
+            ).unwrap();
+            assert!(result.is_none() && !pcm.has_partial());
+        }
+    }
+
+    #[test]
     fn float_frames_preserve_quiet_samples_and_respect_the_read_limit() {
         for samples in [480, 1_024] {
             let mut pcm = FrameAssembler::new_with_format(samples, SampleFormat::Float32).unwrap();
@@ -443,7 +724,7 @@ mod tests {
                         offset += limit;
                         Ok(next)
                     },
-                    || Ok(true),
+                    || Ok(ReadStatus::Current),
                 )
                 .unwrap()
                 .unwrap();
@@ -460,11 +741,11 @@ mod tests {
             assert!(pcm.push(&[0; 4]).is_err());
             assert!(pcm.push(&[0; 8]).unwrap().is_none());
             assert!(pcm
-                .read_available(|limit| Ok(vec![7; limit]), || Ok(false))
+                .read_available(|limit| Ok(vec![7; limit]), || Ok(ReadStatus::Replaced))
                 .unwrap()
                 .is_none());
             let recovered = pcm
-                .read_available(|limit| Ok(vec![0; limit]), || Ok(true))
+                .read_available(|limit| Ok(vec![0; limit]), || Ok(ReadStatus::Current))
                 .unwrap()
                 .unwrap();
             assert_eq!(recovered, vec![0; samples * 8]);
@@ -602,7 +883,7 @@ mod tests {
                     },
                     || {
                         checks += 1;
-                        Ok(true)
+                        Ok(ReadStatus::Current)
                     },
                 )
                 .unwrap()
@@ -624,7 +905,7 @@ mod tests {
                         empty_reads += 1;
                         Ok(Vec::new())
                     },
-                    || Ok(true),
+                    || Ok(ReadStatus::Current),
                 )
                 .unwrap()
                 .is_none());
@@ -642,13 +923,13 @@ mod tests {
                     reads += 1;
                     Ok(vec![5; 4])
                 },
-                || Ok(true),
+                || Ok(ReadStatus::Current),
             )
             .unwrap()
             .is_none());
         assert_eq!(reads, 3);
         let frame = pcm
-            .read_available(|limit| Ok(vec![9; limit]), || Ok(true))
+            .read_available(|limit| Ok(vec![9; limit]), || Ok(ReadStatus::Current))
             .unwrap()
             .unwrap();
         assert_eq!(&frame[..12], &[5; 12]);
@@ -665,14 +946,18 @@ mod tests {
                     |limit| Ok(vec![3; limit]),
                     || {
                         checks += 1;
-                        Ok(checks != changed_at)
+                        Ok(if checks == changed_at {
+                            ReadStatus::Replaced
+                        } else {
+                            ReadStatus::Current
+                        })
                     },
                 )
                 .unwrap()
                 .is_none());
             assert_eq!(checks, changed_at);
             let frame = pcm
-                .read_available(|limit| Ok(vec![8; limit]), || Ok(true))
+                .read_available(|limit| Ok(vec![8; limit]), || Ok(ReadStatus::Current))
                 .unwrap()
                 .unwrap();
             assert_eq!(frame, vec![8; 4096]);
@@ -694,7 +979,9 @@ mod tests {
                 || Err(io::Error::other("status failed")),
             )
             .is_err());
-        assert!(pcm.read_available(|_| Ok(vec![1; 3]), || Ok(true)).is_err());
+        assert!(pcm
+            .read_available(|_| Ok(vec![1; 3]), || Ok(ReadStatus::Current))
+            .is_err());
     }
 
     #[test]

@@ -24,6 +24,11 @@ load drivers. See [THIRD_PARTY.md](../THIRD_PARTY.md) for licensing issues.
 - .NET SDK 10.0.401 (`global.json`), Rust 1.95.0 (`rust-toolchain.toml`), Git Bash
   and Python 3 (standard library only).
 - WiX 5.0.2 and `WixToolset.UI.wixext/5.0.2`, `WixToolset.Util.wixext/5.0.2`.
+- LLVM with x64 `libclang.dll` for the native spatial renderer. If LLVM is
+  outside PATH, set `LIBCLANG_PATH` to its bin directory. The first build
+  retrieves the Steam Audio SDK and checks the [SADIE II profiles](../windows/spatial/HRTF-CREDITS.md)
+  against pinned digests. It reuses matching local files. The packaged DLL
+  test runs on synthetic samples without opening a playback device.
 
 The hosted Windows runner may retain a newer installed SDK patch instead of
 downgrading to 26100.4188. The build still targets the `10.0.26100.0` directory.
@@ -34,11 +39,13 @@ test certificate, or NTPods driver is needed to compile.
 ```powershell
 dotnet tool install --global wix --version 5.0.2
 wix extension add -g WixToolset.UI.wixext/5.0.2 WixToolset.Util.wixext/5.0.2
-.\windows\build.ps1
+.\windows\build.ps1 -Version 0.3.0
 ```
 
-Pass `-Version X.Y.Z` when creating a release. Without it, the app and MSI use
-their source defaults; CI supplies its nightly or tag version as described below.
+Every package needs an explicit `-Version X.Y.Z`. Use `0.3.0` to reproduce the
+local preview. It upgrades the previous native `0.2.x` nightlies. For another
+upgrade, choose a version higher than the installed one. The build checks the
+WinUI file versions, the compiled MSI product version and the upgrade rules.
 
 The script verifies FFmpeg and FDK-AAC, uses locked Rust/NuGet dependencies, runs
 unit tests and encoder round trips, builds all three drivers and both encoder workers
@@ -83,10 +90,10 @@ To prepare the same downloads from a clean local build, run
 The latter fetches and verifies the matching FFmpeg source and BtbN build recipes;
 see [source archive notes](FFMPEG-SOURCES.md) for their scope.
 
-Nightlies reserve versions `0.2.<github.run_number>` so each new run can upgrade
-the previous build. A rerun retains its original run number. Versioned release
-tags use `windows-vX.Y.Z`; start at `windows-v0.3.0` or higher so the MSI version
-sorts after every `0.2.x` nightly. These are experimental builds regardless of
+Nightlies use `0.3.<github.run_number>` so each new run can upgrade the local
+preview and the previous nightly. A rerun retains its original run number.
+Versioned release tags start at `windows-v0.4.0` so they sort after every
+`0.3.x` nightly. These are experimental builds regardless of
 whether they came from a branch or a version tag.
 
 ## Development installation

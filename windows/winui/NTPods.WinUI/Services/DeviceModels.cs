@@ -47,8 +47,11 @@ internal static class DeviceModels
         (profile.Family == "airpods_pro_3" || FirmwareMajor(s.Firmware) >= 7 || s.DeviceControls.ContainsKey(Feature.AllowOff));
     public static bool SupportsControl(Snapshot s, byte id) => Find(s.Model) is { Known: true } profile
         ? profile.Controls.Contains(id) && (id != Feature.AllowOff || AllowOffOption(s)) &&
+            (id != ControlId.SmartRoutingMode || s.DeviceId is { Length: 12 } pair && pair.All(Uri.IsHexDigit) &&
+                pair.Any(c => c != '0') && pair.Any(c => c is not ('f' or 'F'))) &&
+            (id != ControlId.AdaptiveNoiseStrength || Adaptive(s)) &&
             (id != 0x35 || FirmwareMajor(s.Firmware) >= 8)
-        : id is 0x01 or 0x0A or 0x16 or 0x17 or 0x18 or 0x1A or 0x1B or 0x1F or 0x23 or 0x24 or 0x31 or 0x3B or 0x40 &&
+        : id is 0x01 or 0x0A or 0x16 or 0x17 or 0x18 or 0x1A or 0x1F or 0x23 or 0x24 or 0x31 or 0x3B or 0x40 &&
             s.DeviceControls.ContainsKey(id);
 
     public static bool OffAvailable(Snapshot s)
@@ -85,9 +88,10 @@ internal static class DeviceModels
 
     public static bool HighQualityMic(Snapshot s) => Find(s.Model).HighQualityMic && FirmwareMajor(s.Firmware) >= 8;
     public static bool CustomEq(Snapshot s) => Find(s.Model).CustomEq && FirmwareMajor(s.Firmware) >= 9;
-    public static bool HeadTracking(Snapshot s) => Find(s.Model).HeadTracking && FirmwareMajor(s.Firmware) > 0;
+    public static bool HeadTracking(Snapshot s) => Find(s.Model).HeadTracking &&
+        (s.Model.Trim().ToUpperInvariant() is "A2564" or "A2565" || FirmwareMajor(s.Firmware) > 0);
     public static bool CanChangeLoudSoundReduction(Snapshot s) => Find(s.Model).LoudSoundReduction &&
-        s.Connected && !s.LinkStale && s.LoudSoundReduction.HasValue && !s.LoudSoundReductionPending;
+        s.Connected && !s.LinkStale && s.LoudSoundReduction.HasValue && s.LoudSoundReductionWritable && !s.LoudSoundReductionPending;
     public static bool ShouldReadLoudSoundReduction(Snapshot s, bool alreadyRequested, bool force) =>
         Find(s.Model).LoudSoundReduction && s.Connected && !s.LinkStale && !s.LoudSoundReductionPending &&
         (force || !alreadyRequested && !s.LoudSoundReduction.HasValue);

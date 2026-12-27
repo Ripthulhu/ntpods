@@ -1,4 +1,7 @@
+using Microsoft.Data.Sqlite;
 using NTPods.WinUI.Controls;
+using NTPods.WinUI.Ipc;
+using NTPods.WinUI.Services;
 
 static void Check(bool condition, string message)
 {
@@ -27,3 +30,54 @@ Check(data.Points(100).Count == 3 && data.Points(100)[1].Bpm == 75, "Small data 
 data.SetSamples([]);
 Check(data.Points(100).Count == 0 && data.Minimum == 0 && data.Nearest(1, false, now) == -1, "Clearing history must clear cached points and selection.");
 Console.WriteLine("Heart-rate graph caching, exact readings and timestamp selection checks passed.");
+
+var live = new HeartRateLiveState();
+var at = DateTimeOffset.FromUnixTimeMilliseconds(1_700_000_000_000);
+var snapshot = new Snapshot
+{
+    DeviceId = "0011223344AA", Connected = true, HeartRateEnabled = true, HeartRate = 72,
+    HeartRateTimestampMs = (ulong)at.ToUnixTimeMilliseconds()
+};
+live.Update(snapshot, at);
+snapshot.HeartRate = 95;
+live.Update(snapshot, at);
+Check(live.Current(at) == 72 && live.Samples.Single().Bpm == 72, "Duplicate timestamps cannot change the displayed BPM.");
+snapshot.HeartRateTimestampMs -= 20_000;
+live.Update(snapshot, at);
+Check(live.Current(at) == 72, "An old packet cannot clear a newer reading.");
+Check(live.Current(at.AddMilliseconds(9999)) == 72 && live.Current(at.AddSeconds(10)) is null,
+    "The live display must expire at the daemon's ten-second cutoff.");
+live.Update(snapshot, at.AddSeconds(-20));
+Check(live.Samples.Single() == (at.UtcDateTime.AddSeconds(-20), 95), "A clock correction must release future samples.");
+snapshot.DeviceId = "0011223344BB";
+snapshot.HeartRate = 75;
+live.Update(snapshot, at.AddSeconds(-20));
+Check(live.Samples.Single().Bpm == 75 && live.DeviceId == snapshot.DeviceId, "A new pair cannot inherit the last reading.");
+snapshot.Connected = false;
+live.Update(snapshot, at);
+Check(live.Enabled && live.Samples.Count == 0 && live.Current(at) is null, "A disconnect clears readings but preserves the opt-in.");
+
+using var database = new SqliteConnection("Data Source=:memory:");
+database.Open();
+using (var cmd = database.CreateCommand())
+{
+    cmd.CommandText = """
+        CREATE TABLE sessions(id INTEGER PRIMARY KEY, device TEXT, started_at INTEGER, ended_at INTEGER);
+        CREATE TABLE samples(id INTEGER PRIMARY KEY, session_id INTEGER, ts INTEGER, bpm INTEGER, confidence INTEGER);
+        INSERT INTO sessions VALUES (1,'00:11:22:33:44:aa',1000,NULL),(2,'00:11:22:33:44:bb',4000,6000);
+        INSERT INTO samples VALUES (1,1,1000,70,160),(2,1,3000,80,160),(3,2,4000,90,160);
+        """;
+    cmd.ExecuteNonQuery();
+}
+var first = HeartRateHistory.Address("0011223344AA")!;
+var second = HeartRateHistory.Address(snapshot.DeviceId)!;
+Check(HeartRateHistory.Address("") is null && HeartRateHistory.Address("000000000000") is null &&
+    HeartRateHistory.Address("not-a-device") is null, "Missing or malformed IDs must not load stored history.");
+var session = HeartRateHistory.Sessions(database, first, default, limit: 1).Single();
+Check(session is { Id: 1, Count: 2, Avg: 75 } && (session.End - session.Start).TotalSeconds == 2,
+    "Filter by pair before the limit and use the last reading for open sessions.");
+Check(HeartRateHistory.Samples(database, second, session.Id, default).Count == 0,
+    "A previous pair's selected session must not load for the new pair.");
+Check(HeartRateHistory.Samples(database, first, session.Id, default).Select(x => x.Bpm).SequenceEqual(new ushort[] { 70, 80 }),
+    "The selected pair's original readings must remain available.");
+Console.WriteLine("Heart-rate freshness, clock correction and per-pair history checks passed.");

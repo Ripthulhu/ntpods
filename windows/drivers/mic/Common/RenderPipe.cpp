@@ -1,9 +1,7 @@
 #include "RenderPipe.h"
 #if NTPODS_EXPERIMENTAL_PLAYBACK
-#include "RenderProvider.h"
-#include "RenderClock.h"
-#include "RenderChanges.h"
 #include "MicPipe.h"
+#include "RenderPackets.h"
 #include <ntstrsafe.h>
 
 static_assert(IOCTL_NTPODS_PLAYBACK_READ_PCM == 0x00226400u, "playback PCM ABI");
@@ -15,24 +13,38 @@ static_assert(IOCTL_NTPODS_PLAYBACK_SET_CLOCK == 0x0022a40cu, "playback set cloc
 static_assert(IOCTL_NTPODS_PLAYBACK_QUERY_CLOCK == 0x00226410u, "playback query clock ABI");
 static_assert(sizeof(NTPODS_PLAYBACK_CLOCK_SET) == 16, "playback clock set size");
 static_assert(sizeof(NTPODS_PLAYBACK_CLOCK_SNAPSHOT) == 64, "playback clock snapshot size");
+static_assert(offsetof(NTPODS_PLAYBACK_CLOCK_SNAPSHOT, RealTimeHns) == 16 &&
+    offsetof(NTPODS_PLAYBACK_CLOCK_SNAPSHOT, VirtualTimeHns) == 24, "playback clock time offsets");
 static_assert(IOCTL_NTPODS_PLAYBACK_WAIT_CHANGE == 0x00226414u, "playback notification ABI");
 static_assert(sizeof(NTPODS_PLAYBACK_WAIT_CHANGE) == 8, "playback notification size");
 static_assert(IOCTL_NTPODS_PLAYBACK_DIAGNOSTICS == 0x00226418u, "playback diagnostics ABI");
+static_assert(IOCTL_NTPODS_PLAYBACK_READ_CURRENT == 0x0022641cu, "playback generation read ABI");
+static_assert(sizeof(NTPODS_PLAYBACK_READ_CURRENT) == 8, "playback generation read size");
+static_assert(IOCTL_NTPODS_PLAYBACK_READ_MULTICHANNEL_CURRENT == 0x00226420u, "multichannel read ABI");
+static_assert(sizeof(NTPODS_PLAYBACK_READ_MULTICHANNEL_CURRENT) == 12, "multichannel read size");
+static_assert(IOCTL_NTPODS_PLAYBACK_SET_RATE == 0x0022a424u, "playback set rate ABI");
+static_assert(IOCTL_NTPODS_PLAYBACK_SYNC_VOLUME == 0x0022a428u, "playback volume sync ABI");
 
 struct RENDER_CONTEXT {
     RenderProvider State;
     RenderClock Clock;
     RenderChanges Changes;
     RenderDiagnostics Diagnostics;
+    RenderVolumeSync VolumeSync;
     ULONGLONG QpcFrequency;
+    ULONGLONG LastSourcePacketHns;
     KSPIN_LOCK Lock;
     WDFDEVICE Control;
     WDFFILEOBJECT Reader;
     ACXJACK Jack;
+    ACXEVENT VolumeEvent;
     ULONGLONG Address;
 };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(RENDER_CONTEXT, RenderContext);
-struct RENDER_CONTROL_CONTEXT { WDFDEVICE Parent; };
+struct RENDER_CONTROL_CONTEXT {
+    WDFDEVICE Parent;
+    RenderStereoRead StereoRead;
+};
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(RENDER_CONTROL_CONTEXT, RenderControlContext);
 struct RENDER_FILE_CONTEXT { BOOLEAN PowerHeld; };
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(RENDER_FILE_CONTEXT, RenderFileContext);
@@ -48,6 +60,8 @@ static ULONGLONG RenderRealTime(RENDER_CONTEXT* context)
 // the offset also keeps an existing WASAPI stream continuous across re-prime.
 static VOID RenderResetClock(RENDER_CONTEXT* context)
 {
+    context->LastSourcePacketHns = 0;
+    RenderVolumeSyncResetStream(&context->VolumeSync);
     RenderClockReset(&context->Clock, RenderRealTime(context));
     RenderDiagnosticReset(&context->Diagnostics, context->State.Ring.Generation);
 }
@@ -82,16 +96,20 @@ static VOID RenderNotify(RENDER_CONTEXT* context)
     }
 }
 
-VOID RenderPipeSetJack(WDFDEVICE Device, ACXJACK Jack)
+VOID RenderPipeSetEndpoint(WDFDEVICE Device, ACXJACK Jack, ACXEVENT VolumeEvent)
 {
     auto context = RenderContext(Device);
     if (Jack) WdfObjectReference(Jack);
+    if (VolumeEvent) WdfObjectReference(VolumeEvent);
     KIRQL irql;
     KeAcquireSpinLock(&context->Lock, &irql);
     ACXJACK old = context->Jack;
+    ACXEVENT oldEvent = context->VolumeEvent;
     context->Jack = Jack;
+    context->VolumeEvent = VolumeEvent;
     KeReleaseSpinLock(&context->Lock, irql);
     if (old) WdfObjectDereference(old);
+    if (oldEvent) WdfObjectDereference(oldEvent);
 }
 
 BOOLEAN RenderPipeConnected(WDFDEVICE Device)
@@ -150,43 +168,57 @@ VOID RenderPipeStopped(WDFDEVICE Device)
     RenderChangesComplete(request, sequence);
 }
 
-VOID RenderPipeWrite(WDFDEVICE Device, const void* Data, ULONG Length, ULONG SourceFrameBytes)
+RenderNotification RenderPipeWrite(WDFDEVICE Device, const void* Data, ULONG Length, ULONG SourceFrameBytes,
+    ULONG ChannelMask, ULONG VolumeFlags, BOOLEAN Missing, ULONG SubmittedBytes, BOOLEAN Nonzero)
 {
     auto context = RenderContext(Device);
     KIRQL irql;
     KeAcquireSpinLock(&context->Lock, &irql);
-    WDFREQUEST request = nullptr;
-    if (context->State.Online && context->State.Open && context->State.Ready && context->State.Streams &&
-        RenderRingWrite(&context->State.Ring, Data, Length, SourceFrameBytes)) {
-        RenderClockCommit(&context->Clock, RenderRealTime(context), Length / SourceFrameBytes);
-        request = RenderChangesAdvance(&context->Changes);
+    RenderNotification notification = {};
+    const auto dropped = context->State.Ring.DroppedFrames;
+    if (RenderProviderWrite(&context->State, Data, Length, SourceFrameBytes, ChannelMask)) {
+        // A provider reset must not split a packet from its clock and diagnostics.
+        const auto now = RenderRealTime(context);
+        if (!Missing && SubmittedBytes) context->LastSourcePacketHns = now;
+        if (!Missing && SubmittedBytes && Nonzero &&
+            VolumeFlags == (RenderDiagnosticInitialized | RenderDiagnosticSubscribed))
+            context->VolumeSync.LastAudioHns = now;
+        RenderDiagnosticPacket(&context->Diagnostics, now, VolumeFlags,
+            Missing != FALSE, SubmittedBytes, Nonzero != FALSE);
+        RenderClockCommit(&context->Clock, now, Length / SourceFrameBytes);
+        if (Missing || SubmittedBytes != Length || dropped != context->State.Ring.DroppedFrames) {
+            context->Clock.RecoverableHns = 0;
+            context->Clock.SlowdownAcknowledged = false;
+        }
+        notification = RenderChangesPacket(&context->Changes);
     }
-    const auto sequence = context->Changes.Sequence;
     KeReleaseSpinLock(&context->Lock, irql);
-    RenderChangesComplete(request, sequence);
+    return notification;
 }
 
-VOID RenderPipeRecordVolume(WDFDEVICE Device, const RenderVolumeState* State)
+unsigned RenderPipeRecordVolume(WDFDEVICE Device, RenderVolumeState* State, bool HostLevel, const int* RemoteLevel)
 {
     // Volume callbacks take their lock before this one; no path takes them in reverse.
     auto context = RenderContext(Device);
     KIRQL irql;
     KeAcquireSpinLock(&context->Lock, &irql);
-    RenderDiagnosticVolume(&context->Diagnostics, State, RenderRealTime(context));
+    const auto now = RenderRealTime(context);
+    const unsigned changed = RenderVolumeSyncWrite(&context->VolumeSync, context->Diagnostics,
+        *State, HostLevel, now, RemoteLevel);
+    RenderDiagnosticVolume(&context->Diagnostics, State, now);
     KeReleaseSpinLock(&context->Lock, irql);
+    return changed;
 }
 
-VOID RenderPipeRecordPacket(WDFDEVICE Device, ULONG VolumeFlags, BOOLEAN Missing,
-    ULONG SubmittedBytes, BOOLEAN Nonzero)
+bool RenderPipeTakeVolumeSync(WDFDEVICE Device, int* Level)
 {
     auto context = RenderContext(Device);
     KIRQL irql;
     KeAcquireSpinLock(&context->Lock, &irql);
-    if (context->State.Online && context->State.Open && context->State.Ready && context->State.Streams) {
-        RenderDiagnosticPacket(&context->Diagnostics, RenderRealTime(context), VolumeFlags,
-            Missing != FALSE, SubmittedBytes, Nonzero != FALSE);
-    }
+    const bool notify = RenderVolumeSyncTake(&context->VolumeSync, context->State,
+        context->Diagnostics, RenderRealTime(context), Level);
     KeReleaseSpinLock(&context->Lock, irql);
+    return notify;
 }
 
 ULONGLONG RenderPipeAudioTime(WDFDEVICE Device, ULONGLONG RealTimeHns)
@@ -199,12 +231,20 @@ ULONGLONG RenderPipeAudioTime(WDFDEVICE Device, ULONGLONG RealTimeHns)
     return time;
 }
 
-LONGLONG RenderPipeTimerDelay(WDFDEVICE Device, ULONGLONG VirtualDueHns, ULONGLONG* GlitchHns)
+LONGLONG RenderPipeTimerDelay(WDFDEVICE Device, ULONGLONG VirtualDueHns, ULONGLONG* GlitchHns,
+    ULONGLONG PeriodHns, bool Completed)
 {
     auto context = RenderContext(Device);
     KIRQL irql;
     KeAcquireSpinLock(&context->Lock, &irql);
-    const auto delay = RenderClockTimerDelay(&context->Clock, RenderRealTime(context), VirtualDueHns, GlitchHns);
+    ULONGLONG slip = 0;
+    auto delay = RenderClockTimerDelay(&context->Clock, RenderRealTime(context), VirtualDueHns, &slip);
+    if (PeriodHns) {
+        const auto& state = context->State;
+        const bool healthy = Completed && state.Online && state.Open && state.Ready && state.Streams == 1
+            && RenderRingQueuedFrames(&state.Ring) <= 960;
+        delay = RenderPacketSchedule(&context->Clock, delay, slip, PeriodHns, healthy, GlitchHns);
+    }
     KeReleaseSpinLock(&context->Lock, irql);
     return delay;
 }
@@ -290,25 +330,53 @@ static VOID RenderIoControl(WDFQUEUE Queue, WDFREQUEST Request,
         RenderWaitChange(Queue, Request, InputLength, OutputLength);
         return;
     }
-    const BOOLEAN pcm = Code == IOCTL_NTPODS_PLAYBACK_READ_PCM;
+    const BOOLEAN currentPcm = Code == IOCTL_NTPODS_PLAYBACK_READ_CURRENT;
+    const BOOLEAN multichannel = Code == IOCTL_NTPODS_PLAYBACK_READ_MULTICHANNEL_CURRENT;
+    const BOOLEAN pcm = Code == IOCTL_NTPODS_PLAYBACK_READ_PCM || currentPcm;
     const BOOLEAN statusRequest = Code == IOCTL_NTPODS_PLAYBACK_STATUS;
     const BOOLEAN provider = Code == IOCTL_NTPODS_PLAYBACK_SET_PROVIDER;
     const BOOLEAN setClock = Code == IOCTL_NTPODS_PLAYBACK_SET_CLOCK;
+    const BOOLEAN setRate = Code == IOCTL_NTPODS_PLAYBACK_SET_RATE;
+    const BOOLEAN syncVolume = Code == IOCTL_NTPODS_PLAYBACK_SYNC_VOLUME;
     const BOOLEAN queryClock = Code == IOCTL_NTPODS_PLAYBACK_QUERY_CLOCK;
     const BOOLEAN diagnostics = Code == IOCTL_NTPODS_PLAYBACK_DIAGNOSTICS;
-    if (!pcm && !statusRequest && !provider && !setClock && !queryClock && !diagnostics) {
+    const BOOLEAN inputRequest = provider || setClock || setRate || syncVolume;
+    if (!pcm && !multichannel && !statusRequest && !inputRequest && !queryClock && !diagnostics) {
         WdfRequestComplete(Request, STATUS_INVALID_DEVICE_REQUEST);
         return;
     }
-    const BOOLEAN inputRequest = provider || setClock;
-    const size_t inputSize = setClock ? sizeof(NTPODS_PLAYBACK_CLOCK_SET) : sizeof(NTPODS_PLAYBACK_PROVIDER);
+    const size_t inputSize = syncVolume ? sizeof(NTPODS_PLAYBACK_VOLUME_SYNC)
+        : setRate ? sizeof(NTPODS_PLAYBACK_RATE_SET)
+        : setClock ? sizeof(NTPODS_PLAYBACK_CLOCK_SET) : sizeof(NTPODS_PLAYBACK_PROVIDER);
     const size_t outputSize = diagnostics ? sizeof(RenderDiagnostics)
         : queryClock ? sizeof(NTPODS_PLAYBACK_CLOCK_SNAPSHOT) : sizeof(NTPODS_PLAYBACK_STATUS);
-    if (inputRequest ? (InputLength != inputSize || OutputLength)
-                 : (InputLength || (pcm ? !RenderReadLengthValid(OutputLength)
-                            : OutputLength != outputSize))) {
+    const size_t pcmInputSize = currentPcm ? sizeof(NTPODS_PLAYBACK_READ_CURRENT) : 0;
+    if (multichannel ? InputLength != sizeof(NTPODS_PLAYBACK_READ_MULTICHANNEL_CURRENT)
+            : pcm ? (InputLength != pcmInputSize || !RenderReadLengthValid(OutputLength))
+            : inputRequest ? (InputLength != inputSize || OutputLength)
+                           : (InputLength || OutputLength != outputSize)) {
         WdfRequestComplete(Request, STATUS_INVALID_BUFFER_SIZE);
         return;
+    }
+    // METHOD_BUFFERED aliases the request and PCM output.
+    ULONG generation = 0, maxFrames = 0;
+    if (multichannel) {
+        NTPODS_PLAYBACK_READ_MULTICHANNEL_CURRENT* input = nullptr;
+        const auto result = WdfRequestRetrieveInputBuffer(Request, InputLength, (PVOID*)&input, nullptr);
+        if (!NT_SUCCESS(result)) { WdfRequestComplete(Request, result); return; }
+        if (input->Version != 1) { WdfRequestComplete(Request, STATUS_INVALID_PARAMETER); return; }
+        generation = input->Generation;
+        maxFrames = input->MaxFrames;
+        if (!RenderMultichannelReadValid(OutputLength, maxFrames)) {
+            WdfRequestComplete(Request, STATUS_INVALID_BUFFER_SIZE);
+            return;
+        }
+    } else if (currentPcm) {
+        NTPODS_PLAYBACK_READ_CURRENT* input = nullptr;
+        const auto result = WdfRequestRetrieveInputBuffer(Request, InputLength, (PVOID*)&input, nullptr);
+        if (!NT_SUCCESS(result)) { WdfRequestComplete(Request, result); return; }
+        if (input->Version != 1) { WdfRequestComplete(Request, STATUS_INVALID_PARAMETER); return; }
+        generation = input->Generation;
     }
     PVOID buffer = nullptr;
     NTSTATUS status = inputRequest
@@ -316,9 +384,11 @@ static VOID RenderIoControl(WDFQUEUE Queue, WDFREQUEST Request,
         : WdfRequestRetrieveOutputBuffer(Request, OutputLength, &buffer, nullptr);
     ULONG_PTR bytes = 0;
     bool changed = false;
+    ACXEVENT volumeEvent = nullptr;
     WDFREQUEST notification = nullptr;
     ULONG sequence = 0;
-    auto context = RenderContext(RenderControlContext(WdfIoQueueGetDevice(Queue))->Parent);
+    auto control = RenderControlContext(WdfIoQueueGetDevice(Queue));
+    auto context = RenderContext(control->Parent);
     if (NT_SUCCESS(status)) {
         KIRQL irql;
         KeAcquireSpinLock(&context->Lock, &irql);
@@ -344,6 +414,19 @@ static VOID RenderIoControl(WDFQUEUE Queue, WDFREQUEST Request,
             else if (input->IntervalTenths != 10 && (!context->State.Online || !context->State.Ready || context->State.Streams != 1))
                 status = STATUS_DEVICE_NOT_READY;
             else (void)RenderClockSet(&context->Clock, RenderRealTime(context), input->IntervalTenths, input->DeltaMs);
+        } else if (setRate) {
+            status = RenderApplyRate(&context->State, &context->Clock,
+                *static_cast<const NTPODS_PLAYBACK_RATE_SET*>(buffer),
+                context->LastSourcePacketHns, RenderRealTime(context));
+        } else if (syncVolume) {
+            const auto& input = *static_cast<const NTPODS_PLAYBACK_VOLUME_SYNC*>(buffer);
+            if (!context->VolumeEvent || !RenderVolumeSyncRequest(&context->VolumeSync,
+                    context->State, context->Diagnostics, input, RenderRealTime(context)))
+                status = STATUS_DEVICE_NOT_READY;
+            else if (input.Version == 1) {
+                volumeEvent = context->VolumeEvent;
+                WdfObjectReference(volumeEvent);
+            }
         } else if (queryClock) {
             const auto real = RenderRealTime(context);
             const auto virtualTime = RenderClockNow(&context->Clock, real);
@@ -351,27 +434,37 @@ static VOID RenderIoControl(WDFQUEUE Queue, WDFREQUEST Request,
             const auto nominal = clock.Phase == RenderClockActive
                 ? RenderClockScale(real - clock.StartReal, 48000, 10000000) : clock.NominalFrames;
             const NTPODS_PLAYBACK_CLOCK_SNAPSHOT value = {1, context->State.Ring.Generation,
-                clock.IntervalTenths, clock.Phase, real, virtualTime, clock.RequestedIntervalTenths,
+                RenderClockEffectiveInterval(&clock, real), clock.Phase, real, virtualTime, clock.RequestedIntervalTenths,
                 clock.DeltaMs, clock.ActualFrames, nominal, clock.DeadlineReal};
             RtlCopyMemory(buffer, &value, sizeof(value));
             bytes = sizeof(value);
         } else if (diagnostics) {
             RtlCopyMemory(buffer, &context->Diagnostics, sizeof(context->Diagnostics));
             bytes = sizeof(context->Diagnostics);
+        } else if (multichannel) {
+            bytes = RenderRingTakeMultichannel(&context->State.Ring, buffer, OutputLength,
+                generation, maxFrames);
         } else if (pcm) {
-            bytes = RenderRingTake(&context->State.Ring, buffer, OutputLength);
+            bytes = currentPcm
+                ? RenderRingTakeCurrent(&context->State.Ring, buffer, OutputLength, generation, &control->StereoRead)
+                : RenderRingTake(&context->State.Ring, buffer, OutputLength, &control->StereoRead);
         } else {
             const auto& state = context->State;
             const NTPODS_PLAYBACK_STATUS value = {NTPODS_PLAYBACK_STATUS_VERSION, 48000, 2, 32,
-                state.Online ? state.Streams : 0, state.Ring.Count / RENDER_FRAME_BYTES,
+                state.Online ? state.Streams : 0, RenderRingQueuedFrames(&state.Ring),
                 state.Ring.DroppedFrames, state.Ring.Generation, context->Address,
                 state.Ready ? 1u : 0u, state.Online ? 1u : 0u};
             RtlCopyMemory(buffer, &value, sizeof(value));
             bytes = sizeof(value);
         }
         KeReleaseSpinLock(&context->Lock, irql);
+        if (pcm && bytes) RenderFinishStereoRead(&control->StereoRead, buffer, bytes);
     }
     RenderChangesComplete(notification, sequence);
+    if (volumeEvent) {
+        AcxEventGenerateEvent(volumeEvent);
+        WdfObjectDereference(volumeEvent);
+    }
     if (changed) RenderNotify(context);
     WdfRequestCompleteWithInformation(Request, status, bytes);
 }
@@ -456,6 +549,7 @@ VOID RenderPipeDeleteControlDevice(WDFDEVICE Parent)
     WDFDEVICE control = context->Control;
     context->Control = nullptr;
     context->Reader = nullptr;
+    context->VolumeSync = {};
     RenderProviderOnline(&context->State, false);
     RenderProviderOpen(&context->State, false);
     RenderResetClock(context);

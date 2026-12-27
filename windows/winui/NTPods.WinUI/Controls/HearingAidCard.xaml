@@ -7,91 +7,149 @@
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
     mc:Ignorable="d">
 
-    <Expander x:Name="HearingExpander" Style="{StaticResource GroupExpander}" IsExpanded="False">
-        <Expander.Header>
-            <TextBlock Text="{Binding [HearingAidTitle_Text], Source={StaticResource Loc}}"
-                       FontSize="16" />
-        </Expander.Header>
-        <StackPanel Spacing="16">
-            <TextBlock Text="{Binding [HearingAidSubtitle_Text], Source={StaticResource Loc}}"
-                       Foreground="{ThemeResource AppleSecondaryBrush}" FontSize="13"
-                       TextWrapping="Wrap" />
-            <InfoBar Title="{Binding [HearingAidWarning_Title], Source={StaticResource Loc}}"
-                     Message="{Binding [HearingAidWarning_Message], Source={StaticResource Loc}}"
-                     Severity="Warning" IsOpen="True" IsClosable="False" />
+    <StackPanel Spacing="16">
+        <Border Style="{StaticResource Card}">
+            <StackPanel Spacing="16">
+                <TextBlock Text="{Binding [HearingAidSubtitle_Text], Source={StaticResource Loc}}"
+                           Foreground="{ThemeResource AppleSecondaryBrush}" FontSize="13"
+                           TextWrapping="Wrap" />
+                <Grid ColumnSpacing="12">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="{Binding [Apple_HearingAid], Source={StaticResource Loc}}"
+                               FontSize="14" TextWrapping="Wrap" VerticalAlignment="Center" />
+                    <ToggleSwitch x:Name="EnableSwitch" Grid.Column="1" Style="{StaticResource SettingToggle}"
+                                  AutomationProperties.Name="{Binding [Apple_HearingAid], Source={StaticResource Loc}}"
+                                  Toggled="Enable_Toggled" />
+                </Grid>
 
-            <Button x:Name="ReadButton" HorizontalAlignment="Stretch" Click="Read_Click">
-                <TextBlock Text="{Binding [Transparency_Read], Source={StaticResource Loc}}" TextWrapping="Wrap" />
-            </Button>
+                <Grid x:Name="GainSwipeRow" ColumnSpacing="12" RowSpacing="4" Visibility="Collapsed">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="{Binding [HearingAidGainSwipe_Header], Source={StaticResource Loc}}"
+                               FontSize="14" TextWrapping="Wrap" VerticalAlignment="Center" />
+                    <ToggleSwitch x:Name="GainSwipeSwitch" Grid.Column="1" Style="{StaticResource SettingToggle}"
+                                  AutomationProperties.Name="{Binding [HearingAidGainSwipe_Header], Source={StaticResource Loc}}"
+                                  IsEnabled="False" Toggled="GainSwipe_Toggled" />
+                    <TextBlock Grid.Row="1" Grid.ColumnSpan="2" FontSize="12" TextWrapping="Wrap"
+                               Foreground="{ThemeResource AppleSecondaryBrush}"
+                               Text="{Binding [HearingAidGainSwipe_Description], Source={StaticResource Loc}}" />
+                </Grid>
 
-            <Grid ColumnSpacing="24">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-                <TextBlock Text="{Binding [HearingAidSwitch_Header], Source={StaticResource Loc}}"
-                           FontSize="16" TextWrapping="Wrap" VerticalAlignment="Center" />
-                <ToggleSwitch x:Name="EnableSwitch" Grid.Column="1" Style="{StaticResource SettingToggle}"
-                              AutomationProperties.Name="{Binding [HearingAidSwitch_Header], Source={StaticResource Loc}}"
-                              Toggled="Enable_Toggled" />
-            </Grid>
+                <Grid ColumnSpacing="12">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="{Binding [MediaAssistSwitch_Header], Source={StaticResource Loc}}"
+                               FontSize="14" TextWrapping="Wrap" VerticalAlignment="Center" />
+                    <ToggleSwitch x:Name="MediaSwitch" Grid.Column="1" Style="{StaticResource SettingToggle}"
+                                  AutomationProperties.Name="{Binding [MediaAssistSwitch_Header], Source={StaticResource Loc}}"
+                                  Toggled="Media_Toggled" />
+                </Grid>
 
-            <Grid ColumnSpacing="24">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-                <TextBlock Text="{Binding [MediaAssistSwitch_Header], Source={StaticResource Loc}}"
-                           FontSize="16" TextWrapping="Wrap" VerticalAlignment="Center" />
-                <ToggleSwitch x:Name="MediaSwitch" Grid.Column="1" Style="{StaticResource SettingToggle}"
-                              AutomationProperties.Name="{Binding [MediaAssistSwitch_Header], Source={StaticResource Loc}}"
-                              Toggled="Media_Toggled" />
-            </Grid>
+                <TextBlock x:Name="ErrorText" FontSize="13" TextWrapping="Wrap" Visibility="Collapsed"
+                           Foreground="{ThemeResource SystemFillColorCriticalBrush}" AutomationProperties.LiveSetting="Polite" />
+                <Button x:Name="DisableButton" HorizontalAlignment="Stretch" Visibility="Collapsed" Click="Disable_Click">
+                    <TextBlock Text="{Binding [HearingAid_TurnOff], Source={StaticResource Loc}}" TextWrapping="Wrap" />
+                </Button>
+                <Button x:Name="MediaDisableButton" HorizontalAlignment="Stretch" Visibility="Collapsed" Click="MediaDisable_Click">
+                    <TextBlock Text="{Binding [MediaAssist_TurnOff], Source={StaticResource Loc}}" TextWrapping="Wrap" />
+                </Button>
+            </StackPanel>
+        </Border>
+        <StackPanel>
+            <TextBlock Text="{Binding [Hearing_Adjustments], Source={StaticResource Loc}}" Style="{StaticResource SectionTitle}" />
+            <Border Style="{StaticResource Card}">
+                <StackPanel Spacing="16">
+                    <Slider x:Name="AmpSlider" Minimum="0" Maximum="100" Value="50"
+                            Header="{Binding [HearingAidAmp_Header], Source={StaticResource Loc}}"
+                            AutomationProperties.Name="{Binding [HearingAidAmp_Header], Source={StaticResource Loc}}"
+                            ValueChanged="Settings_Changed" IsEnabled="False" />
 
-            <TextBlock x:Name="ErrorText" FontSize="13" TextWrapping="Wrap" Visibility="Collapsed"
-                       Foreground="{ThemeResource SystemFillColorCriticalBrush}" AutomationProperties.LiveSetting="Polite" />
-            <Button x:Name="DisableButton" HorizontalAlignment="Stretch" Visibility="Collapsed" Click="Disable_Click">
-                <TextBlock Text="{Binding [HearingAid_TurnOff], Source={StaticResource Loc}}" TextWrapping="Wrap" />
-            </Button>
-            <Button x:Name="MediaDisableButton" HorizontalAlignment="Stretch" Visibility="Collapsed" Click="MediaDisable_Click">
-                <TextBlock Text="{Binding [MediaAssist_TurnOff], Source={StaticResource Loc}}" TextWrapping="Wrap" />
-            </Button>
+                    <Slider x:Name="BalanceSlider" Minimum="-100" Maximum="100" Value="0"
+                            Header="{Binding [HearingAidBalance_Header], Source={StaticResource Loc}}"
+                            AutomationProperties.Name="{Binding [HearingAidBalance_Header], Source={StaticResource Loc}}"
+                            ValueChanged="Settings_Changed" IsEnabled="False" />
 
-            <!-- Per-person audiogram (hearing loss, dB HL). Rows built in code-behind. -->
-            <TextBlock Text="{Binding [HearingAidAudiogram_Header], Source={StaticResource Loc}}"
-                       Style="{ThemeResource CaptionTextBlockStyle}"
-                       Foreground="{ThemeResource AppleSecondaryBrush}"
-                       Margin="0,4,0,0" />
-            <Grid x:Name="AudiogramGrid" ColumnSpacing="10" RowSpacing="4" />
-            <Button x:Name="ApplyAudiogramButton" IsEnabled="False" Click="ApplyAudiogram_Click"
-                    Content="{Binding [DeviceControls_Apply], Source={StaticResource Loc}}" />
+                    <Slider x:Name="ToneSlider" Minimum="-100" Maximum="100" Value="0"
+                            Header="{Binding [HearingAidTone_Header], Source={StaticResource Loc}}"
+                            AutomationProperties.Name="{Binding [HearingAidTone_Header], Source={StaticResource Loc}}"
+                            ValueChanged="Settings_Changed" IsEnabled="False" />
 
-            <Slider x:Name="AmpSlider" Minimum="0" Maximum="100" Value="50"
-                    Header="{Binding [HearingAidAmp_Header], Source={StaticResource Loc}}"
-                    AutomationProperties.Name="{Binding [HearingAidAmp_Header], Source={StaticResource Loc}}"
-                    ValueChanged="Settings_Changed" IsEnabled="False" />
-
-            <Slider x:Name="BalanceSlider" Minimum="-100" Maximum="100" Value="0"
-                    Header="{Binding [HearingAidBalance_Header], Source={StaticResource Loc}}"
-                    AutomationProperties.Name="{Binding [HearingAidBalance_Header], Source={StaticResource Loc}}"
-                    ValueChanged="Settings_Changed" IsEnabled="False" />
-
-            <Slider x:Name="ToneSlider" Minimum="-100" Maximum="100" Value="0"
-                    Header="{Binding [HearingAidTone_Header], Source={StaticResource Loc}}"
-                    AutomationProperties.Name="{Binding [HearingAidTone_Header], Source={StaticResource Loc}}"
-                    ValueChanged="Settings_Changed" IsEnabled="False" />
-
-            <Grid ColumnSpacing="24">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-                <TextBlock Text="{Binding [HearingAidConvBoost_Header], Source={StaticResource Loc}}"
-                           FontSize="16" TextWrapping="Wrap" VerticalAlignment="Center" />
-                <ToggleSwitch x:Name="ConvBoostSwitch" Grid.Column="1" Style="{StaticResource SettingToggle}"
-                              AutomationProperties.Name="{Binding [HearingAidConvBoost_Header], Source={StaticResource Loc}}"
-                              IsEnabled="False" Toggled="ConvBoost_Toggled" />
-            </Grid>
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Text="{Binding [Transparency_Boost], Source={StaticResource Loc}}"
+                                   FontSize="14" TextWrapping="Wrap" VerticalAlignment="Center" />
+                        <ToggleSwitch x:Name="ConvBoostSwitch" Grid.Column="1" Style="{StaticResource SettingToggle}"
+                                      AutomationProperties.Name="{Binding [Transparency_Boost], Source={StaticResource Loc}}"
+                                      IsEnabled="False" Toggled="ConvBoost_Toggled" />
+                        <ComboBox x:Name="SplitBoost" Grid.Column="1" Visibility="Collapsed" MaxWidth="144"
+                                  AutomationProperties.Name="{Binding [Transparency_Boost], Source={StaticResource Loc}}"
+                                  SelectionChanged="SplitBoost_Changed">
+                            <ComboBoxItem Content="{Binding [Toggle_On], Source={StaticResource Loc}}" />
+                            <ComboBoxItem Content="{Binding [Toggle_Off], Source={StaticResource Loc}}" />
+                        </ComboBox>
+                    </Grid>
+                </StackPanel>
+            </Border>
         </StackPanel>
-    </Expander>
+        <StackPanel>
+            <TextBlock Text="{Binding [HearingAidAudiogram_Header], Source={StaticResource Loc}}"
+                       Style="{StaticResource SectionTitle}" TextWrapping="Wrap" />
+            <Border Style="{StaticResource Card}">
+                <StackPanel Spacing="16">
+                    <Grid x:Name="AudiogramGrid" ColumnSpacing="10" RowSpacing="4" />
+                    <Button x:Name="ApplyAudiogram" Click="ApplyAudiogram_Click" IsEnabled="False"
+                            Style="{StaticResource QuietButton}" Foreground="{ThemeResource NTPodsAccentBrush}"
+                            HorizontalAlignment="Stretch"
+                            AutomationProperties.Name="{Binding [HearingAid_ApplyAudiogram], Source={StaticResource Loc}}">
+                        <TextBlock Text="{Binding [HearingAid_ApplyAudiogram], Source={StaticResource Loc}}"
+                                   TextWrapping="Wrap" TextAlignment="Center" />
+                    </Button>
+                </StackPanel>
+            </Border>
+        </StackPanel>
+        <StackPanel x:Name="BackupGroup" Visibility="Collapsed">
+            <TextBlock Text="{Binding [HearingBackup_Title], Source={StaticResource Loc}}"
+                       Style="{StaticResource SectionTitle}" TextWrapping="Wrap" />
+            <Border Style="{StaticResource Card}">
+                <StackPanel Spacing="8">
+                    <TextBlock x:Name="BackupScope"
+                               FontSize="12" Foreground="{ThemeResource AppleSecondaryBrush}" TextWrapping="Wrap" />
+                    <Grid ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Button x:Name="SaveBackup" Click="Backup_Click" Style="{StaticResource QuietButton}"
+                                Foreground="{ThemeResource NTPodsAccentBrush}" HorizontalAlignment="Stretch"
+                                AutomationProperties.Name="{Binding [HearingBackup_Save], Source={StaticResource Loc}}">
+                            <TextBlock Text="{Binding [HearingBackup_Save], Source={StaticResource Loc}}"
+                                       TextWrapping="Wrap" TextAlignment="Center" />
+                        </Button>
+                        <Button x:Name="CompareBackup" Grid.Column="1" Click="Backup_Click" Style="{StaticResource QuietButton}"
+                                Foreground="{ThemeResource NTPodsAccentBrush}" HorizontalAlignment="Stretch"
+                                AutomationProperties.Name="{Binding [HearingBackup_Compare], Source={StaticResource Loc}}">
+                            <TextBlock Text="{Binding [HearingBackup_Compare], Source={StaticResource Loc}}"
+                                       TextWrapping="Wrap" TextAlignment="Center" />
+                        </Button>
+                    </Grid>
+                    <TextBlock x:Name="BackupResult" FontSize="13" TextWrapping="Wrap" Visibility="Collapsed"
+                               AutomationProperties.LiveSetting="Polite" />
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </StackPanel>
 </UserControl>

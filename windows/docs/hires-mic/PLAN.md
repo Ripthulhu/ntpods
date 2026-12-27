@@ -20,7 +20,7 @@ units before [`eld.rs`](../../daemon/src/eld.rs) passes them to FFmpeg through
 
 The decoder uses AudioSpecificConfig `F8 E6 30 00` and expects 480-sample mono
 frames. The shim applies the upstream 64 kHz source-clock interpretation, then
-resamples to 48 kHz PCM16 with make-up gain and a soft limiter. The ASC itself
+resamples to 48 kHz PCM16 with peak-controlled gain. The ASC itself
 signals 48 kHz; the 64 kHz interpretation remains a calibration assumption.
 Pitch and long-session drift require recordings, not just successful decoding.
 
@@ -46,7 +46,7 @@ producing static. Stop and recovery flush queued PCM.
 Changing microphone mode can disturb playback. With NTPods playback, recovery
 restarts AVDTP without disabling the AudioSink service or removing the output.
 The Windows playback path uses its separate recovery logic. See
-[microphone protocol](../../../docs/WINDOWS-MIC-PROTOCOL-RESEARCH.md) and
+[microphone protocol](../../../docs/research/WINDOWS-MIC-PROTOCOL-RESEARCH.md) and
 [playback](../../playback/README.md) before changing either path.
 
 ## Build and validation

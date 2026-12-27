@@ -37,18 +37,29 @@ The installer sets `AllowedUserSid` (REG_SZ) under
 The `\\.\NTPodsMic` producer handle permits SYSTEM and that canonical local/domain
 account SID. Missing or invalid configuration permits SYSTEM only. This ACL does
 not restrict recording apps' ordinary access to the Windows microphone endpoint.
-Only one producer handle can be open.
+Only one producer handle can be open. If the driver cannot create the control
+device, Windows receives the setup error before the capture endpoint opens.
 
 | Request | Input | Output |
 | --- | --- | --- |
 | `WRITE_PCM` (`0x0022A000`) | 2–8192 bytes, even length, 48 kHz mono PCM16 | None |
-| `STATUS` (`0x00226004`) | None | 4-byte capture activity counter; at least 8 bytes also returns running capture-stream count |
+| `STATUS` (`0x00226004`) | None | 4-byte activity counter, running stream count at 8 bytes, capture generation at 12 bytes |
 | `FLUSH` (`0x0022A008`) | None | None |
+| `WRITE_PCM_FOR_CAPTURE` (`0x0022A00C`) | 4-byte capture generation followed by the same PCM as `WRITE_PCM` | None |
 
-Invalid sizes are rejected. The status counter advances while an app records,
-allowing the daemon to detect capture demand. `FLUSH` clears queued speech while
-keeping the endpoint present; it emits silence until PCM arrives again. Daemon
-mute and stop transitions must stop writes and flush under the producer lock.
+The driver rejects invalid sizes. The daemon checks the running stream count to
+detect capture demand. `FLUSH` clears queued speech and leaves the endpoint
+open. Reads return silence until PCM arrives again. When muting or stopping,
+the daemon must stop writes and flush under the producer lock.
+
+The daemon requires a 12-byte status reply and tags every PCM write with the
+capture generation observed before decoding. The first capture start and last
+capture stop each advance this counter, skipping zero on wrap. Even if both
+transitions occur between polls, the driver discards writes tagged for the
+previous session and reports success so the producer can keep the uplink open.
+A flush preserves the current generation. If the driver returns only four or
+eight bytes, the daemon leaves the microphone unavailable until the driver is
+updated. `WRITE_PCM` remains available to older producers.
 
 Opening or closing the producer, starting the first capture, and stopping the
 last capture also clear the ring. Reads and writes use at most two bounded
@@ -70,8 +81,9 @@ The timer tracks delay correction in 100 ns units and converts it to PCM byte
 position after subtracting it from elapsed time. Position queries cannot move
 backwards after a delayed callback. Overdue completions are queued through the
 timer rather than called recursively. Packet numbers and start timestamps are
-published together. The first packet starts at RUN; a query before its completion
-returns `STATUS_DEVICE_NOT_READY`. The internal packet counter is 64-bit.
+published together. The first packet starts at RUN. After a start or resume,
+a query before the first new completion returns `STATUS_DEVICE_NOT_READY`.
+The internal 64-bit packet counter continues across pauses.
 
 RT buffers require exactly two nonempty packets aligned to PCM16 samples. Each
 packet is at most 9,600 bytes (100 ms). The same maximum is advertised through
@@ -102,20 +114,36 @@ Normal applications use the Windows output endpoint.
 | Request | Input | Output |
 | --- | --- | --- |
 | `READ_PCM` (`0x00226400`) | None | Buffer: 8–3840 bytes, divisible by 8; returns available 48 kHz stereo IEEE Float32 frames |
+| `READ_CURRENT` (`0x0022641C`) | Two DWORDs for version `1` and the generation from `STATUS` | Same buffer as `READ_PCM`. A changed generation returns zero bytes and leaves the new stream queued. Older drivers only support `READ_PCM`. |
+| `READ_MULTICHANNEL_CURRENT` (`0x00226420`) | Three DWORDs for version `1`, generation and maximum frame count (1–480) | Provide exactly `16 + 32 × maximum frames` bytes. Returns a header and interleaved Float32 frames, or zero bytes if empty or stale. |
 | `STATUS` (`0x00226404`) | None | Exactly 48 bytes |
 | `SET_PROVIDER` (`0x0022A408`) | Two DWORDs: version `1`, ready `0` or `1` | None |
+| `SET_CLOCK` (`0x0022A40C`) | Four DWORDs for version `1`, generation, interval in tenths and adjustment in ms | None |
+| `QUERY_CLOCK` (`0x00226410`) | None | Exactly 64 bytes |
+| `SET_RATE` (`0x0022A424`) | Two DWORDs for version `1` and generation, then a signed 32-bit rate in ppm (−1000 to +1000) | None |
 | `WAIT_CHANGE` (`0x00226414`) | Exactly two DWORDs: version `1`, last observed sequence | Exactly one DWORD: nonzero sequence |
 
 The version-4 status layout is eight DWORDs (version, sample rate, channels, bits
 per sample, running streams, queued frames, dropped frames, generation), followed
 by a 64-bit Bluetooth address and two DWORDs (provider ready, device online).
-The backend checks the address before routing audio. Version 4 specifies Float32,
-48 kHz stereo, with 32 bits per sample. The endpoint accepts Float32 and PCM16;
-PCM16 is converted exactly into the float ring. The backend also accepts the
-older version-3 PCM16 bridge, using four-byte frames and reads up to 1920 bytes.
-It rejects a format change while a provider handle is open.
-The render INF declares the shared-engine Float32 default through
+The backend checks the address before routing audio. Version 4 always describes
+the 48 kHz stereo Float32 output of `READ_PCM` and `READ_CURRENT`. Both reads
+downmix surround input for older clients. The backend also accepts the older
+version-3 PCM16 bridge, using four-byte frames and reads up to 1920 bytes.
+The render INF declares the shared-engine stereo Float32 default through
 [`PKEY_AudioEngine_OEMFormat`](https://learn.microsoft.com/en-us/windows-hardware/drivers/audio/pkey-audioengine-oemformat).
+
+The RAW render pin accepts 48 kHz stereo PCM16 and Float32, plus Float32
+5.1 and 7.1. Each format accepts up to 19,200 input bytes per packet. A full
+stereo PCM16 packet fills the 100 ms ring after exact conversion to Float32.
+
+Each nonempty `READ_MULTICHANNEL_CURRENT` reply starts with four DWORDs
+containing version `1`, generation, channel count and speaker mask.
+Samples follow in ascending speaker-bit order. Supported masks are stereo
+(`0x3`), 5.1 with back speakers (`0x3F`) or side speakers (`0x60F`), and
+7.1 with both pairs (`0x63F`).
+The frame count is `(returned bytes − 16) / (4 × channel count)`.
+All reads consume the same queue. The mask stays fixed within a generation.
 
 Every queue reset advances its generation; the backend must discard pending PCM
 and encoded audio when it changes. The ring holds at most 100 ms and drops oldest
@@ -123,11 +151,32 @@ frames on overflow. Reads complete immediately. Provider closure, the last rende
 pause, power-down and removal clear queued audio. A provider marked unready stops
 accepting PCM without removing an already available endpoint during codec changes.
 
+`SET_RATE` adjusts the shared render clock. Positive values advance virtual time
+faster. A nonzero rate requires one running stream. The driver must have
+completed a packet with ACX data in the current generation within the past
+250 ms. The rate expires after 15 seconds without a refresh. Zero cancels the
+rate even if the producer stalls. A generation change returns the clock to
+normal speed and preserves the accumulated time offset.
+
+`SET_CLOCK` supersedes any fractional rate. An interval of 10 with a zero
+adjustment cancels both. While a finite adjustment is armed or active, the
+driver rejects `SET_RATE`. In `QUERY_CLOCK`, virtual time reflects both controls
+and real time follows QPC. The phase, interval and frame counters track the
+finite adjustment only. The driver caps the phase shift at the requested
+budget. The effective interval can be 10 while an active adjustment waits
+for a PCM completion. At the cap, a late packet must show the expected
+direction of drift and fall no more than 1 ms short of the budget after the
+full PCM span. The ten-second watchdog still applies to stalled streams.
+Older drivers can reject `SET_RATE` without changing
+the clock.
+
 `WAIT_CHANGE` returns immediately for sequence zero or a changed sequence;
 otherwise it waits for PCM, producer start/stop, provider readiness or online
 state changes. It does not consume PCM. The sequence skips zero on wrap. A
 manual WDF queue owns at most one pending wait per exclusive provider handle
-and handles cancellation. Completion occurs outside the render spin lock.
+and handles cancellation. Packet delivery captures the request and its
+sequence together, then completes it after releasing both the render and
+packet spin locks.
 Provider closure and device removal drain pending requests.
 
 The backend cancels and drains its overlapped wait before releasing its buffers
@@ -135,13 +184,14 @@ or handle. Older drivers can reject this optional request without changing the
 status ABI; the backend then retains 1 ms polling. Runtime notification
 failure uses the same fallback.
 
-The authoritative layouts are in [`RenderPipe.h`](Common/RenderPipe.h), with
-provider and buffering rules in `RenderProvider.h` and `RenderRing.h`.
+See [`RenderPipe.h`](Common/RenderPipe.h) for request layouts and
+[`RenderRing.h`](Common/RenderRing.h) for the multichannel reply and queue limits.
 
 ## Checks
 
-The full Windows build runs the bridge, render, notification ownership and
-packet-constraint tests. Backend tests also check cancellation of pending
+The full Windows build checks capture setup failures, cleanup and retry with
+KMDF stubs. It also runs the bridge, render, notification ownership and
+packet-constraint tests. Backend tests check cancellation of pending
 overlapped I/O using a local Windows pipe, without loading a driver.
 A portable microphone check can also run from this driver directory:
 
@@ -151,9 +201,9 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
 /tmp/ntpods-mic-bridge-test
 ```
 
-It exercises production request/SID validation, ring buffering, timing arithmetic,
-delayed callbacks, resume offsets and malformed packet layouts without loading
-the driver. It cannot measure Bluetooth clock drift or capture glitches.
+It exercises production request/SID validation, stale writes across capture
+restarts, ring buffering, timing arithmetic, delayed callbacks, resume offsets
+and malformed packet layouts without loading the driver. It cannot measure Bluetooth clock drift or capture glitches.
 
 Installed checks must cover producer ACLs, concurrent shared-mode recording,
 level changes, pause/resume, producer exit, sleep/removal and Driver Verifier.

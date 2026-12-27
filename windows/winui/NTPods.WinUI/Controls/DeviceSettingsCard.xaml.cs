@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using NTPods.WinUI.Ipc;
 using NTPods.WinUI.Services;
@@ -7,6 +8,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Data;
+using static NTPods.WinUI.Controls.PlaybackReport;
 
 namespace NTPods.WinUI.Controls;
 
@@ -18,51 +20,117 @@ public sealed partial class DeviceSettingsCard : UserControl
     private Snapshot _snapshot = new();
     private string _snapshotDeviceId = "";
     private bool _applying = true;
-    private bool _refreshCoolingDown;
     private bool _deviceChanged;
     private bool _loudSoundReductionRead;
     private readonly PlaybackModeRequest _playbackMode = new();
     private SetPlaybackBitrateCmd? _bitrateRequested;
     private PlaybackLinkSettings? _linkRequested;
-    private bool? _gameModeRequested;
+    private SetPlaybackGameModeCmd? _gameModeRequested;
     private byte? _dongleProfileRequested;
+    private bool _retryRequested;
     private string _dongleBitrateMode = "";
-    private bool _linkDirty;
     private string? _playbackErrorAtRequest;
     private string? _bitrateShownMode;
-    private bool _bitrateDirty;
+    private NumberBox? _focusedPlaybackInput;
     public event Action? PlaybackPendingChanged;
-    public bool PlaybackPending => _dongleProfileRequested is not null || _playbackMode.Requested is not null || _bitrateRequested is not null || _linkRequested is not null || _gameModeRequested is not null;
+    public bool ChargeLimitChanging => ControlEdit(0x3B).Busy || ControlEdit(0x3B).Desired is not null;
+    public bool PlaybackPending => _retryRequested || _dongleProfileRequested is not null || _playbackMode.Requested is not null ||
+        _bitrateRequested is not null || _linkRequested is not null || _gameModeRequested is not null;
     private readonly List<(StackPanel Panel, FrameworkElement Row, Border? Divider, byte Id)> _rows = new();
-    private readonly DispatcherTimer _refreshCooldown = new() { Interval = TimeSpan.FromSeconds(5) };
+    private readonly Dictionary<byte, LiveSettingEdit<LiveControlValue>> _liveControls = new();
+    private readonly LiveSettingEdit<LiveBitrateValue> _bitrateEdit = new();
+    private readonly LiveSettingEdit<PlaybackLinkSettings> _linkEdit = new();
+    private readonly DispatcherTimer _liveDebounce = new() { Interval = TimeSpan.FromMilliseconds(150) };
+    private readonly DispatcherTimer _controlTimeout = new() { Interval = TimeSpan.FromMilliseconds(250) };
+    private string _liveOwner = "";
+    private bool _liveReady;
     private readonly DispatcherTimer _playbackTimeout = new() { Interval = TimeSpan.FromSeconds(5) };
+    private StackPanel? _leftHoldGroup, _rightHoldGroup;
+    private bool _incompleteHold;
+    private bool _protectionDetached;
+
+    // The main page owns the layout. Keep these controls with the same pending edits and handlers.
+    public void PlaceQuickControls(ContentControl gameMode, ContentControl autoPause)
+    {
+        SettingsRows.Children.Remove(PlaybackGameModeRow);
+        SettingsRows.Children.Remove(AutoPauseRow);
+        gameMode.Content = PlaybackGameModeRow;
+        autoPause.Content = AutoPauseRow;
+    }
+
+    public Visibility GameModeVisibility => PlaybackGameModeRow.Visibility;
+
+    public bool HasAdvancedSettings => PlaybackGroup.Visibility == Visibility.Visible ||
+        StemExpander.Visibility == Visibility.Visible || ComfortExpander.Visibility == Visibility.Visible || ErrorBar.IsOpen;
+
+    public void MoveRows(StackPanel destination, params byte[] ids)
+    {
+        foreach (byte id in ids)
+        for (int i = 0; i < _rows.Count; i++)
+        {
+            var row = _rows[i];
+            if (id != row.Id || row.Panel == destination) continue;
+            row.Panel.Children.Remove(row.Row);
+            if (row.Divider is not null) { row.Panel.Children.Remove(row.Divider); destination.Children.Add(row.Divider); }
+            destination.Children.Add(row.Row);
+            _rows[i] = (destination, row.Row, row.Divider, row.Id);
+        }
+    }
+
+    public FrameworkElement TakeHearingProtection()
+    {
+        // The collapsed Expander has no visual parent for this row during construction.
+        LoudSoundReductionPanel.Children.Remove(LoudSoundReductionRow);
+        _protectionDetached = true;
+        return LoudSoundReductionRow;
+    }
+    public void ReadHearingProtection()
+    {
+        if (SendCommand is null) ReadLoudSoundReduction();
+        else if (DongleHealthPresentation.CanReadDongleReduction(_snapshot))
+            Send(new DongleLoudSoundReductionCmd { PairToken = _snapshot.Dongle.PairToken });
+    }
+
+    private void LoudSoundReductionRead_Click(object sender, RoutedEventArgs e) => ReadHearingProtection();
+    public void PlaceNoiseCycle(StackPanel destination, bool headphone) => MoveRows(headphone ? StemPanel : destination, 0x1A);
+
+    public void ShowHoldSide(bool right)
+    {
+        var sides = LiveDeviceChoices.HoldSides(DisplayControl(0x16), right);
+        if (_leftHoldGroup is not null) _leftHoldGroup.Visibility = sides.Left ? Visibility.Visible : Visibility.Collapsed;
+        if (_rightHoldGroup is not null) _rightHoldGroup.Visibility = sides.Right ? Visibility.Visible : Visibility.Collapsed;
+    }
 
     public DeviceSettingsCard()
     {
         InitializeComponent();
+        PlaybackGameTargetPicker.ItemsSource = SetPlaybackGameModeCmd.TargetsMs.ToArray();
         _playbackTimeout.Tick += (_, _) =>
         {
-            _playbackTimeout.Stop();
-            _playbackMode.Cancel();
-            _bitrateRequested = null;
-            _bitrateDirty = false;
-            _linkRequested = null;
-            _gameModeRequested = null;
-            _dongleProfileRequested = null;
-            _linkDirty = false;
+            CancelPlaybackEdits();
             Update(_snapshot);
             Client?.RequestState();
         };
-        Unloaded += (_, _) => { _playbackTimeout.Stop(); _playbackMode.Cancel(); _bitrateRequested = null; _linkRequested = null; _gameModeRequested = null;
-            _dongleProfileRequested = null; _linkDirty = false; };
         ComfortExpander.Expanding += (_, _) => ReadLoudSoundReduction();
-        _refreshCooldown.Tick += (_, _) =>
+        _liveDebounce.Tick += (_, _) => { _liveDebounce.Stop(); _liveReady = true; FlushLive(); };
+        _controlTimeout.Tick += (_, _) =>
         {
-            _refreshCooldown.Stop();
-            _refreshCoolingDown = false;
-            Update(_snapshot);
+            bool expired = false;
+            long now = Environment.TickCount64;
+            foreach (var edit in _liveControls.Values) expired |= edit.Expire(now, 11_000);
+            if (_liveControls.Values.All(edit => edit.Requested is null)) _controlTimeout.Stop();
+            if (expired) { Client?.RequestState(); Update(_snapshot); }
+        };
+        Unloaded += (_, _) =>
+        {
+            _liveDebounce.Stop(); _controlTimeout.Stop(); _liveReady = false;
+            foreach (var edit in _liveControls.Values) edit.Cancel();
+            _incompleteHold = false;
+            CancelPlaybackEdits();
         };
         AddToggle(PlaybackPanel, 0x0A, "EarDetection");
+        AddToggle(PlaybackPanel, ControlId.SmartRoutingMode, "AutomaticallyConnect");
+        AddHint(PlaybackPanel, "AutomaticallyConnectHint", ControlId.SmartRoutingMode);
         AddToggle(PlaybackPanel, 0x35, "SleepDetection");
         AddChoice(PlaybackPanel, 0x01, "MicrophoneSide", [0, 1, 2], ["Automatic", "Right", "Left"]);
         AddHint(PlaybackPanel, "MicrophoneHint", 0x01);
@@ -83,6 +151,7 @@ public sealed partial class DeviceSettingsCard : UserControl
         AddToggle(ComfortPanel, 0x31, "CaseSounds");
         AddVolume(0x40, "CaseVolume", 0);
         AddToggle(ComfortPanel, 0x3B, "OptimizedCharging");
+        AddToggle(ComfortPanel, ControlId.En352Protection, "En352Protection");
         _applying = false;
         Update(_snapshot);
     }
@@ -106,7 +175,8 @@ public sealed partial class DeviceSettingsCard : UserControl
     private static void SetStatus(FrameworkElement control, FrameworkElement row, Snapshot snapshot, byte id, bool dirty = false)
     {
         string status = dirty ? Localize.Get("DeviceSetting.Unsent") :
-            !DeviceSettingStatus.Available(snapshot, id) || snapshot.DeviceControlsPending.ContainsKey(id)
+            !DeviceSettingStatus.Available(snapshot, id) || snapshot.DeviceControlsPending.ContainsKey(id) ||
+                id == ControlId.En352Protection && snapshot.DeviceControlsRequested.ContainsKey(id)
                 ? DeviceSettingStatus.Text(snapshot, id) : "";
         AutomationProperties.SetHelpText(control, status);
         ToolTipService.SetToolTip(row, string.IsNullOrEmpty(status) ? null : status);
@@ -121,70 +191,32 @@ public sealed partial class DeviceSettingsCard : UserControl
 
     private void AddRow(StackPanel panel, FrameworkElement content, byte id)
     {
+        ControlEdit(id);
         var divider = new Border { Style = (Style)Application.Current.Resources["InsetDivider"], Margin = new Thickness(0) };
         panel.Children.Add(divider);
-        content.Margin = new Thickness(0, 14, 0, 14);
+        content.Margin = new Thickness(0, 15, 0, 15);
         panel.Children.Add(content);
         _rows.Add((panel, content, divider, id));
     }
 
     private void AddToggle(StackPanel panel, byte id, string label)
     {
-        bool canChooseWithoutReport = id is 0x0A or 0x31;
         var toggle = new ToggleSwitch { Style = (Style)Application.Current.Resources["SettingToggle"], VerticalAlignment = VerticalAlignment.Center };
         Bind(toggle, AutomationProperties.NameProperty, label);
-        ComboBox? choice = null;
-        if (canChooseWithoutReport)
-        {
-            choice = new ComboBox { MinWidth = 120, PlaceholderText = "—", VerticalAlignment = VerticalAlignment.Center };
-            Bind(choice, AutomationProperties.NameProperty, label);
-            foreach (string key in new[] { "Toggle_On", "Toggle_Off" })
-            {
-                var itemText = new TextBlock();
-                itemText.SetBinding(TextBlock.TextProperty, new Binding { Source = Loc.Instance, Path = new PropertyPath($"[{key}]") });
-                choice.Items.Add(new ComboBoxItem { Content = itemText });
-            }
-        }
         var text = Label(label);
         text.VerticalAlignment = VerticalAlignment.Center;
-        var row = new Grid { ColumnSpacing = 16, MinHeight = 36 };
+        var row = new Grid { ColumnSpacing = 12, MinHeight = 34 };
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.Children.Add(text);
-        if (choice is not null)
-        {
-            var controlSlot = new Grid { Width = 144, HorizontalAlignment = HorizontalAlignment.Right };
-            toggle.HorizontalAlignment = HorizontalAlignment.Right;
-            controlSlot.Children.Add(toggle);
-            controlSlot.Children.Add(choice);
-            Grid.SetColumn(controlSlot, 1);
-            row.Children.Add(controlSlot);
-        }
-        else
-        {
-            Grid.SetColumn(toggle, 1);
-            row.Children.Add(toggle);
-        }
+        Grid.SetColumn(toggle, 1);
+        row.Children.Add(toggle);
         AddRow(panel, row, id);
+        row.Margin = new Thickness(0, 12, 0, 12);
         toggle.Toggled += (_, _) =>
         {
-            if (!_applying && DeviceSettingStatus.CanChange(_snapshot, id))
-                Send(new SetDeviceControlCmd { Id = id, Value = DeviceSettingStatus.ToggleValue(id, toggle.IsOn), DeviceId = _snapshot.DeviceId });
-        };
-        if (choice is not null) choice.SelectionChanged += (_, _) =>
-        {
-            if (!_applying && choice.SelectedIndex >= 0 && !DeviceSettingStatus.Available(_snapshot, id) &&
-                DeviceSettingStatus.CanChoose(_snapshot, id))
-            {
-                if (Send(new SetDeviceControlCmd
-                    { Id = id, Value = DeviceSettingStatus.ToggleValue(id, choice.SelectedIndex == 0), DeviceId = _snapshot.DeviceId }) != true)
-                {
-                    Update(_snapshot);
-                    return;
-                }
-                choice.IsEnabled = false;
-                AutomationProperties.SetHelpText(choice, Localize.Get("DeviceSetting.Pending"));
-            }
+            if (!_applying && CanEditControl(_snapshot, id))
+                QueueControl(id, DeviceSettingStatus.ToggleValue(id, toggle.IsOn));
         };
         _updates.Add(s =>
         {
@@ -193,18 +225,8 @@ public sealed partial class DeviceSettingsCard : UserControl
                 text.Text = Localize.Get(DeviceModels.Headphone(s) ? "DeviceControls.HeadDetection" : "DeviceControls.EarDetection");
                 AutomationProperties.SetName(toggle, text.Text);
             }
-            bool reported = s.DeviceControls.ContainsKey(id);
-            var value = DeviceSettingStatus.DisplayValue(s, id);
-            if (choice is not null)
-            {
-                toggle.Visibility = reported ? Visibility.Visible : Visibility.Collapsed;
-                choice.Visibility = reported ? Visibility.Collapsed : Visibility.Visible;
-                choice.IsEnabled = DeviceSettingStatus.CanChoose(s, id);
-                choice.SelectedIndex = value == DeviceSettingStatus.ToggleValue(id, true) ? 0 :
-                    value == DeviceSettingStatus.ToggleValue(id, false) ? 1 : -1;
-                SetStatus(choice, row, s, id);
-            }
-            toggle.IsEnabled = DeviceSettingStatus.CanChange(s, id);
+            var value = DisplayControl(id);
+            toggle.IsEnabled = CanEditControl(s, id);
             toggle.IsOn = value == DeviceSettingStatus.ToggleValue(id, true);
             SetStatus(toggle, row, s, id);
         });
@@ -224,69 +246,39 @@ public sealed partial class DeviceSettingsCard : UserControl
                 Bind(text, TextBlock.TextProperty, key);
                 choice.Items.Add(new ComboBoxItem { Content = text });
             }
-            panel.Children.Add(Label(label));
-            panel.Children.Add(choice);
+            var group = new StackPanel { Spacing = 8, Children = { Label(label), choice } };
+            panel.Children.Add(group);
+            if (label == "LeftHold") _leftHoldGroup = group; else _rightHoldGroup = group;
             return choice;
         }
         var left = Picker("LeftHold");
         var right = Picker("RightHold");
-        var apply = new Button();
-        Bind(apply, ContentControl.ContentProperty, "Apply");
-        Bind(apply, AutomationProperties.NameProperty, "ApplyHoldActions");
-        panel.Children.Add(apply);
         AddRow(StemPanel, panel, id);
-        bool dirty = false;
-        string? owner = null;
-        uint? baseline = null;
         void Changed(object sender, SelectionChangedEventArgs e)
         {
-            if (_applying || !DeviceSettingStatus.CanChoose(_snapshot, id)) return;
-            if (!dirty)
-            {
-                owner = _snapshot.DeviceId;
-                baseline = DeviceSettingStatus.DisplayValue(_snapshot, id);
-            }
-            dirty = true;
-            apply.IsEnabled = left.SelectedIndex >= 0 && right.SelectedIndex >= 0;
-            SetStatus(apply, panel, _snapshot, id, dirty);
+            if (_applying || !CanEditControl(_snapshot, id)) return;
+            var actions = LiveDeviceChoices.Hold(left.SelectedIndex, right.SelectedIndex);
+            _incompleteHold = actions is null;
+            if (actions is uint pair) QueueControl(id, pair);
+            else ControlEdit(id).Edit(null);
         }
         left.SelectionChanged += Changed;
         right.SelectionChanged += Changed;
-        apply.Click += (_, _) =>
-        {
-            if (!dirty || owner != _snapshot.DeviceId || left.SelectedIndex < 0 || right.SelectedIndex < 0 ||
-                !DeviceSettingStatus.CanChoose(_snapshot, id) || Client is null) return;
-            uint value = ((left.SelectedIndex == 0 ? 1u : 5u) << 8) | (right.SelectedIndex == 0 ? 1u : 5u);
-            if (!Send(new SetDeviceControlCmd { Id = id, Value = value, DeviceId = _snapshot.DeviceId })) return;
-            dirty = false;
-            owner = null;
-            baseline = null;
-            apply.IsEnabled = false;
-            AutomationProperties.SetHelpText(apply, Localize.Get("DeviceSetting.Pending"));
-        };
         _updates.Add(s =>
         {
-            var value = DeviceSettingStatus.DisplayValue(s, id);
-            if (_deviceChanged || !s.Connected || s.LinkStale || dirty && baseline != value)
-            {
-                dirty = false;
-                owner = null;
-                baseline = null;
-            }
-            bool enabled = DeviceSettingStatus.CanChoose(s, id);
-            left.IsEnabled = enabled;
-            right.IsEnabled = enabled;
+            var value = DisplayControl(id);
+            bool enabled = CanEditControl(s, id);
+            left.IsEnabled = right.IsEnabled = enabled;
             ((ComboBoxItem)left.Items[0]).Visibility = DeviceModels.Listening(s) ? Visibility.Visible : Visibility.Collapsed;
             ((ComboBoxItem)right.Items[0]).Visibility = DeviceModels.Listening(s) ? Visibility.Visible : Visibility.Collapsed;
-            if (!dirty)
+            if (_deviceChanged || !enabled || value.HasValue) _incompleteHold = false;
+            if (!_incompleteHold)
             {
-                left.SelectedIndex = value.HasValue ? ((value.Value >> 8) & 0xFF) switch { 1 => 0, 5 => 1, _ => -1 } : -1;
-                right.SelectedIndex = value.HasValue ? (value.Value & 0xFF) switch { 1 => 0, 5 => 1, _ => -1 } : -1;
+                left.SelectedIndex = LiveDeviceChoices.HoldIndex(value, right: false);
+                right.SelectedIndex = LiveDeviceChoices.HoldIndex(value, right: true);
             }
-            apply.IsEnabled = enabled && dirty && left.SelectedIndex >= 0 && right.SelectedIndex >= 0;
-            SetStatus(left, panel, s, id, dirty);
-            SetStatus(right, panel, s, id, dirty);
-            SetStatus(apply, panel, s, id, dirty);
+            SetStatus(left, panel, s, id, ControlEdit(id).Desired is not null);
+            SetStatus(right, panel, s, id, ControlEdit(id).Desired is not null);
         });
     }
 
@@ -306,20 +298,13 @@ public sealed partial class DeviceSettingsCard : UserControl
         AddRow(panel, row, id);
         choice.SelectionChanged += (_, _) =>
         {
-            if (_applying || choice.SelectedIndex < 0 || !DeviceSettingStatus.CanChoose(_snapshot, id)) return;
-            uint value = values[choice.SelectedIndex];
-            if (Send(new SetDeviceControlCmd { Id = id, Value = value, DeviceId = _snapshot.DeviceId }) != true)
-            {
-                Update(_snapshot);
-                return;
-            }
-            choice.IsEnabled = false;
-            AutomationProperties.SetHelpText(choice, Localize.Get("DeviceSetting.Pending"));
+            if (!_applying && choice.SelectedIndex >= 0 && CanEditControl(_snapshot, id))
+                QueueControl(id, values[choice.SelectedIndex]);
         };
         _updates.Add(s =>
         {
-            choice.IsEnabled = DeviceSettingStatus.CanChoose(s, id);
-            var value = DeviceSettingStatus.DisplayValue(s, id);
+            choice.IsEnabled = CanEditControl(s, id);
+            var value = DisplayControl(id);
             choice.SelectedIndex = value.HasValue ? Array.IndexOf(values, value.Value) : -1;
             SetStatus(choice, row, s, id);
         });
@@ -336,16 +321,10 @@ public sealed partial class DeviceSettingsCard : UserControl
         foreach (var box in options) panel.Children.Add(box);
         var hint = Label("CycleHint", helper: true);
         panel.Children.Add(hint);
-        var apply = new Button();
-        Bind(apply, ContentControl.ContentProperty, "Apply");
-        Bind(apply, AutomationProperties.NameProperty, "ApplyNoiseCycle");
-        panel.Children.Add(apply);
         AddRow(StemPanel, panel, id);
-        bool dirty = false;
-        bool allowOff = false;
-        string? owner = null;
-        uint? baseline = null;
-        int SelectedCount() => options.Count(x => x.Visibility == Visibility.Visible && x.IsChecked == true);
+        uint? previousModes = null;
+        uint? firstChoice = null;
+        Unloaded += (_, _) => firstChoice = null;
         foreach (var box in options)
         {
             box.Checked += Changed;
@@ -353,140 +332,106 @@ public sealed partial class DeviceSettingsCard : UserControl
         }
         void Changed(object sender, RoutedEventArgs e)
         {
-            if (_applying || !DeviceSettingStatus.CanChoose(_snapshot, id)) return;
-            if (!dirty)
-            {
-                owner = _snapshot.DeviceId;
-                baseline = DeviceSettingStatus.DisplayValue(_snapshot, id);
-            }
-            dirty = true;
-            apply.IsEnabled = SelectedCount() >= 2;
-            SetStatus(apply, panel, _snapshot, id, dirty);
-        }
-        apply.Click += (_, _) =>
-        {
-            if (!dirty || owner != _snapshot.DeviceId || Client is null ||
-                !DeviceSettingStatus.CanChoose(_snapshot, id) || SelectedCount() < 2) return;
+            if (_applying || !CanEditControl(_snapshot, id)) return;
             uint mask = 0;
             for (int i = 0; i < options.Length; i++)
                 if (options[i].Visibility == Visibility.Visible && options[i].IsChecked == true) mask |= 1u << i;
-            if (!Send(new SetDeviceControlCmd { Id = id, Value = mask, DeviceId = _snapshot.DeviceId })) return;
-            dirty = false;
-            owner = null;
-            baseline = null;
-            apply.IsEnabled = false;
-            AutomationProperties.SetHelpText(apply, Localize.Get("DeviceSetting.Pending"));
-        };
+            if (LiveDeviceChoices.NoiseCycle(mask, LiveDeviceChoices.SupportedNoiseCycle(_snapshot)) is uint valid)
+            {
+                firstChoice = null;
+                QueueControl(id, valid);
+            }
+            else if (DisplayControl(id) is null) firstChoice = mask;
+            EnableChoices(true, mask);
+        }
+        void EnableChoices(bool enabled, uint mask)
+        {
+            for (int i = 0; i < options.Length; i++)
+                options[i].IsEnabled = enabled && (firstChoice.HasValue || LiveDeviceChoices.CanToggleNoiseMode(mask, i));
+        }
         _updates.Add(s =>
         {
-            bool enabled = DeviceSettingStatus.CanChoose(s, id);
-            var value = DeviceSettingStatus.DisplayValue(s, id);
+            bool enabled = CanEditControl(s, id);
             title.Text = Localize.Get(DeviceModels.Headphone(s) ? "DeviceControls.ButtonNoiseCycle" : "DeviceControls.NoiseCycle");
             hint.Text = Localize.Get(DeviceModels.AllowOffOption(s) ? "DeviceControls.CycleHint" : "DeviceControls.LegacyCycleHint");
-            bool offEnabled = DeviceSettingStatus.AllowOffEnabled(s);
-            if (_deviceChanged || !enabled || offEnabled != allowOff || dirty && baseline != value)
-            {
-                dirty = false;
-                owner = null;
-                baseline = null;
-            }
-            allowOff = offEnabled;
-            options[0].Visibility = allowOff ? Visibility.Visible : Visibility.Collapsed;
-            options[3].Visibility = DeviceModels.Adaptive(s) ? Visibility.Visible : Visibility.Collapsed;
+            uint visible = LiveDeviceChoices.SupportedNoiseCycle(s);
+            if (previousModes.HasValue && previousModes != visible) { ControlEdit(id).Cancel(); firstChoice = null; }
+            previousModes = visible;
+            options[0].Visibility = (visible & 1) != 0 ? Visibility.Visible : Visibility.Collapsed;
+            options[3].Visibility = (visible & 8) != 0 ? Visibility.Visible : Visibility.Collapsed;
+            var value = DisplayControl(id);
+            // Only keep an incomplete choice while building a previously unreported cycle.
+            if (_deviceChanged || !enabled || value.HasValue) firstChoice = null;
+            value ??= firstChoice;
+            EnableChoices(enabled, value.GetValueOrDefault() & visible);
             for (int i = 0; i < options.Length; i++)
             {
-                options[i].IsEnabled = enabled;
-                SetStatus(options[i], panel, s, id, dirty);
-                if (!dirty) options[i].IsChecked = value.HasValue ? (value & (1u << i)) != 0 : null;
+                SetStatus(options[i], panel, s, id, ControlEdit(id).Desired is not null);
+                options[i].IsChecked = value.HasValue ? (value & (1u << i)) != 0 : null;
             }
-            apply.IsEnabled = enabled && dirty && SelectedCount() >= 2;
-            SetStatus(apply, panel, s, id, dirty);
         });
     }
 
     private void AddVolume(byte id, string label, uint prefix)
     {
-        var slider = new Slider { Minimum = 0, Maximum = 100, StepFrequency = 1 };
+        var slider = new Slider { Minimum = 0, Maximum = 100, StepFrequency = 1,
+            Style = (Style)Application.Current.Resources["AppleSlider"] };
         Bind(slider, AutomationProperties.NameProperty, label);
         var valueText = Status();
-        var apply = new Button();
-        Bind(apply, ContentControl.ContentProperty, "Apply");
-        Bind(apply, AutomationProperties.NameProperty, $"Apply{label}");
-        var row = new StackPanel { Spacing = 8, Children = { Label(label), slider, valueText, apply } };
+        var row = new StackPanel { Spacing = 8, Children = { Label(label), slider, valueText } };
         AddRow(ComfortPanel, row, id);
-        bool dirty = false;
-        string? owner = null;
-        uint? baseline = null;
         slider.ValueChanged += (_, _) =>
         {
             valueText.Text = $"{slider.Value:0} / 100";
-            if (_applying || !DeviceSettingStatus.CanChoose(_snapshot, id)) return;
-            if (!dirty)
-            {
-                owner = _snapshot.DeviceId;
-                baseline = DeviceSettingStatus.DisplayValue(_snapshot, id);
-            }
-            dirty = true;
-            apply.IsEnabled = true;
-            SetStatus(slider, row, _snapshot, id, dirty);
-        };
-        apply.Click += (_, _) =>
-        {
-            bool initialChoice = id == 0x40 && !DeviceSettingStatus.DisplayValue(_snapshot, id).HasValue;
-            if (Client is null || !DeviceSettingStatus.CanChoose(_snapshot, id) ||
-                !(dirty && owner == _snapshot.DeviceId || initialChoice && !dirty)) return;
-            if (!Send(new SetDeviceControlCmd { Id = id, Value = prefix | (uint)slider.Value, DeviceId = _snapshot.DeviceId })) return;
-            dirty = false;
-            owner = null;
-            baseline = null;
-            apply.IsEnabled = false;
-            AutomationProperties.SetHelpText(apply, Localize.Get("DeviceSetting.Pending"));
+            if (!_applying && CanEditControl(_snapshot, id)) QueueControl(id, prefix | (uint)slider.Value);
         };
         _updates.Add(s =>
         {
-            var value = DeviceSettingStatus.DisplayValue(s, id);
-            if (_deviceChanged || !DeviceSettingStatus.CanChoose(s, id) || dirty && baseline != value)
-            {
-                dirty = false;
-                owner = null;
-                baseline = null;
-            }
-            slider.IsEnabled = DeviceSettingStatus.CanChoose(s, id);
-            if (!dirty && value is uint current) slider.Value = current & 0xFF;
-            else if (_deviceChanged && !value.HasValue) slider.Value = 0;
-            valueText.Text = dirty || value.HasValue ? $"{slider.Value:0} / 100" : "—";
-            bool initialChoice = id == 0x40 && !value.HasValue;
-            apply.IsEnabled = slider.IsEnabled && (dirty || initialChoice);
-            SetStatus(slider, row, s, id, dirty);
-            SetStatus(apply, row, s, id, dirty);
-            if (initialChoice && !dirty && apply.IsEnabled)
-                AutomationProperties.SetHelpText(apply, Localize.Get("DeviceControls.ChooseVolume", slider.Value));
+            var value = DisplayControl(id);
+            slider.IsEnabled = CanEditControl(s, id);
+            if (value is uint current) slider.Value = current & 0xFF;
+            else if (_deviceChanged) slider.Value = 0;
+            valueText.Text = value.HasValue ? $"{slider.Value:0} / 100" : "—";
+            SetStatus(slider, row, s, id, ControlEdit(id).Desired is not null);
         });
     }
 
     public void Update(Snapshot s)
     {
-        _deviceChanged = s.DeviceId != _snapshotDeviceId;
+        string owner = LiveSettingScope.For(s, Client?.SessionEpoch ?? 0);
+        _deviceChanged = s.DeviceId != _snapshotDeviceId || owner != _liveOwner;
         _snapshotDeviceId = s.DeviceId;
-        if (_deviceChanged || Client?.IsReady != true || !(s.PlaybackNativeDriver || DonglePlayback(s)) || !s.PlaybackAvailable ||
-            PlaybackPending && s.PlaybackError != _playbackErrorAtRequest && !string.IsNullOrEmpty(s.PlaybackError))
+        _liveOwner = owner;
+        foreach (var (id, edit) in _liveControls)
         {
-            _playbackMode.Cancel();
-            _bitrateRequested = null;
-            _bitrateDirty = false;
-            _linkRequested = null;
-            _gameModeRequested = null;
-            _dongleProfileRequested = null;
-            _linkDirty = false;
+            uint? reportedValue = id == ControlId.En352Protection ? DeviceSettingStatus.DisplayValue(s, id) :
+                s.DeviceControls.TryGetValue(id, out uint actual) ? DeviceSettingStatus.CurrentValue(id, actual) :
+                s.DeviceControlsRequested.TryGetValue(id, out uint sent) ? DeviceSettingStatus.CurrentValue(id, sent) : null;
+            edit.Update(owner, CanEditControl(s, id), reportedValue is uint value ? new(value) : null,
+                s.DeviceControlsPending.TryGetValue(id, out uint pending) ? new(pending) : null, s.DeviceSettingsError);
         }
+        if (_liveControls.Values.All(edit => edit.Requested is null)) _controlTimeout.Stop();
+        bool playbackAvailable = s.Connected && !s.LinkStale && Client?.IsReady == true &&
+            (s.PlaybackNativeDriver || DonglePlayback(s)) && s.PlaybackAvailable && !MicrophoneBusy(s);
+        if (_deviceChanged || !playbackAvailable ||
+            PlaybackPending && s.PlaybackError != _playbackErrorAtRequest && !string.IsNullOrEmpty(s.PlaybackError))
+            CancelPlaybackEdits();
         _playbackMode.Update(s);
+        string mode = _playbackMode.BitrateMode(s);
+        var bitrate = PlaybackModeRequest.BitrateFor(s, mode);
+        _bitrateEdit.Update(owner + "/" + mode, playbackAvailable && PlaybackModeRequest.ProfileIdle(s),
+            new(mode, DonglePlayback(s) ? bitrate.Variable : bitrate.BestEffort, bitrate.Kbps, bitrate.Variable), null, s.PlaybackError);
+        _linkEdit.Update(owner + "/" + mode, playbackAvailable && mode == "aac_eld", s.PlaybackLink, null, s.PlaybackError);
+        if (_bitrateEdit.Requested is null) _bitrateRequested = null;
+        if (_linkEdit.Requested is null) _linkRequested = null;
         if (_linkRequested == s.PlaybackLink) _linkRequested = null;
-        if (_gameModeRequested == s.PlaybackGameMode) _gameModeRequested = null;
+        if (_gameModeRequested?.Matches(s) == true) _gameModeRequested = null;
         if (_bitrateRequested is { } requested && PlaybackModeRequest.BitrateFor(s, requested.Mode) is { } reported &&
             reported.Kbps == requested.Kbps && reported.Variable == requested.Variable &&
             (DonglePlayback(s) || reported.BestEffort == requested.BestEffort))
             _bitrateRequested = null;
         if (_dongleProfileRequested == s.Dongle.Health.Audio?.RequestedCodec) _dongleProfileRequested = null;
+        if (_retryRequested && s.PlaybackState != "error" && !PlaybackModeRequest.GameModeFailed(s)) _retryRequested = false;
         if (!PlaybackPending) _playbackTimeout.Stop();
         if (_deviceChanged || !s.Connected || s.LinkStale) _loudSoundReductionRead = false;
         _snapshot = s;
@@ -500,87 +445,126 @@ public sealed partial class DeviceSettingsCard : UserControl
             ToolTipService.SetToolTip(AutoPauseRow, pauseHelp);
             AutomationProperties.SetHelpText(AutoPauseSwitch, pauseHelp);
             AutomationProperties.SetName(AutoPauseSwitch, AutoPauseLabel.Text);
-            RefreshButton.IsEnabled = !_refreshCoolingDown && s.Connected &&
-                s.MicState == "idle" && !s.MicCaptureActive && !s.MicUplinkActive;
             ErrorBar.IsOpen = !string.IsNullOrWhiteSpace(s.DeviceSettingsError);
+            ErrorBar.Visibility = ErrorBar.IsOpen ? Visibility.Visible : Visibility.Collapsed;
             ErrorBar.Message = s.DeviceSettingsError ?? "";
             UpdatePlayback(s);
             StemExpander.Header = Localize.Get(headphone ? "DeviceControls.Buttons" : "DeviceControls.Stem");
-            bool reduction = SendCommand is null && DeviceModels.Find(s.Model).LoudSoundReduction;
+            bool usbReduction = SendCommand is not null;
+            bool reduction = DongleHealthPresentation.ShowLoudSoundReduction(s, usbReduction);
+            bool readReduction = usbReduction && !s.LoudSoundReduction.HasValue;
+            LoudSoundReductionRead.Visibility = readReduction ? Visibility.Visible : Visibility.Collapsed;
+            LoudSoundReductionRead.IsEnabled = readReduction && DongleHealthPresentation.CanReadDongleReduction(s);
+            LoudSoundReductionSwitch.Visibility = readReduction ? Visibility.Collapsed : Visibility.Visible;
             LoudSoundReductionRow.Visibility = reduction ? Visibility.Visible : Visibility.Collapsed;
             LoudSoundReductionSwitch.IsOn = s.LoudSoundReduction == true;
-            LoudSoundReductionSwitch.IsEnabled = DeviceModels.CanChangeLoudSoundReduction(s);
+            LoudSoundReductionSwitch.IsEnabled = DeviceModels.CanChangeLoudSoundReduction(s) &&
+                (!usbReduction || s.Dongle.Health.LoudSoundReductionWritable && DongleHealthPresentation.CanReadDongleReduction(s));
             string reductionHelp = !s.Connected ? Localize.Get("DeviceSetting.Disconnected") :
                 s.LinkStale ? Localize.Get("DeviceSetting.Stale") :
                 s.LoudSoundReductionPending ? Localize.Get("DeviceSetting.Pending") :
+                s.LoudSoundReduction.HasValue && !s.LoudSoundReductionWritable ? Localize.Get("Accommodations.ReadOnly") :
                 s.LoudSoundReduction.HasValue ? "" : Localize.Get("DeviceSetting.Unknown");
+            AutomationProperties.SetHelpText(LoudSoundReductionRead, reductionHelp);
             AutomationProperties.SetHelpText(LoudSoundReductionSwitch, reductionHelp);
             ToolTipService.SetToolTip(LoudSoundReductionRow, string.IsNullOrEmpty(reductionHelp) ? null : reductionHelp);
             LoudSoundReductionError.Text = s.LoudSoundReductionError ?? "";
             LoudSoundReductionError.Visibility = reduction && !string.IsNullOrWhiteSpace(s.LoudSoundReductionError)
                 ? Visibility.Visible : Visibility.Collapsed;
             foreach (var update in _updates) update(s);
-            foreach (var panel in new[] { PlaybackPanel, StemPanel, ComfortPanel })
+            foreach (var panel in _rows.Select(row => row.Panel).Concat(new[] { PlaybackPanel, StemPanel, ComfortPanel }).Distinct())
             {
                 bool any = panel == PlaybackPanel && PlaybackRouteRow.Visibility == Visibility.Visible;
                 foreach (var row in _rows.Where(row => row.Panel == panel))
                 {
-                    bool visible = DeviceModels.SupportsControl(s, row.Id);
+                    bool visible = DeviceSettingStatus.ShowRow(s, row.Id);
                     row.Row.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
                     if (row.Divider is not null) row.Divider.Visibility = visible && any ? Visibility.Visible : Visibility.Collapsed;
                     any |= visible;
                 }
-                var expander = panel == PlaybackPanel ? PlaybackExpander : panel == StemPanel ? StemExpander : ComfortExpander;
+                FrameworkElement? group = panel == PlaybackPanel ? PlaybackGroup : panel == StemPanel ? StemExpander : panel == ComfortPanel ? ComfortExpander : null;
                 if (panel == ComfortPanel)
-                    LoudSoundReductionDivider.Visibility = any && reduction ? Visibility.Visible : Visibility.Collapsed;
-                expander.Visibility = any || panel == ComfortPanel && reduction ? Visibility.Visible : Visibility.Collapsed;
+                    LoudSoundReductionDivider.Visibility = any && reduction && !_protectionDetached ? Visibility.Visible : Visibility.Collapsed;
+                if (group is not null) group.Visibility = any || panel == ComfortPanel && reduction && !_protectionDetached ? Visibility.Visible : Visibility.Collapsed;
             }
         }
         finally { _applying = false; }
         if (ComfortExpander.IsExpanded) ReadLoudSoundReduction();
+        if (_liveReady) FlushLive();
     }
 
-    private static bool DonglePlayback(Snapshot s) => s.DeviceId.StartsWith("dongle:", StringComparison.Ordinal) && s.PlaybackAvailable && s.Dongle.Health.Audio is not null;
+    private void CancelPlaybackEdits()
+    {
+        _playbackTimeout.Stop();
+        _playbackMode.Cancel();
+        _bitrateEdit.Cancel();
+        _linkEdit.Cancel();
+        _bitrateRequested = null;
+        _linkRequested = null;
+        _gameModeRequested = null;
+        _dongleProfileRequested = null;
+        _retryRequested = false;
+        _bitrateShownMode = null;
+    }
 
-    private static bool MicrophoneBusy(Snapshot s) => s.MicCaptureActive || s.MicUplinkActive ||
-        s.MicState is "starting" or "capturing" or "stopping" or "recovering";
+    private void RefreshPlayback()
+    {
+        _applying = true;
+        try { UpdatePlayback(_snapshot); }
+        finally { _applying = false; }
+    }
 
     private void UpdatePlayback(Snapshot s)
     {
-        string preferred = _playbackMode.DisplayedMode(s);
         string mode = _playbackMode.BitrateMode(s);
         bool dongle = DonglePlayback(s);
         bool native = s.PlaybackAvailable && (s.PlaybackNativeDriver || dongle);
         DongleAutomaticItem.Visibility = DongleSbcItem.Visibility = dongle ? Visibility.Visible : Visibility.Collapsed;
         BestEffortItem.Visibility = dongle ? Visibility.Collapsed : Visibility.Visible;
         PlaybackRouteRow.Visibility = native || s.PlaybackState == "unavailable" ? Visibility.Visible : Visibility.Collapsed;
-        PlaybackPicker.SelectedIndex = dongle ? (_dongleProfileRequested ?? s.Dongle.Health.Audio!.RequestedCodec) switch { 0 => 2, 1 => 3, 2 => 0, 3 => 1, _ => -1 } : native ? preferred switch { "aac" => 0, "aac_eld" => 1, _ => -1 } : -1;
-        bool enabled = native && Client?.IsReady == true && !MicrophoneBusy(s) && !PlaybackPending && s.Dongle.Health.Audio?.Pending != true;
-        PlaybackPicker.IsEnabled = enabled;
-        string help = Localize.Get(!native ? "Playback.DriverUnavailable" : MicrophoneBusy(s) ? "Playback.StopRecording" : PlaybackPending ? "Playback.Starting" : s.PlaybackState switch
+        PlaybackPicker.SelectedIndex = native ? _playbackMode.PickerIndex(s, _dongleProfileRequested) : -1;
+        bool available = native && s.Connected && !s.LinkStale && Client?.IsReady == true && !MicrophoneBusy(s);
+        bool enabled = available && !PlaybackPending && (!dongle || s.Dongle.Health.Audio?.Pending != true);
+        bool profileIdle = PlaybackModeRequest.ProfileIdle(s);
+        PlaybackPicker.IsEnabled = enabled && profileIdle;
+        string help = Localize.Get(!native ? "Playback.DriverUnavailable" : MicrophoneBusy(s) ? "Playback.StopRecording" :
+            PlaybackPending ? "DeviceSetting.Pending" : s.PlaybackState switch
         {
             "starting" => "Playback.Starting",
             "stopping" => "Playback.Stopping",
             "disconnected" => "DeviceSetting.Disconnected",
             _ => "Playback.Help"
         });
-        if (native && s.PlaybackState == "ready")
-            help += " " + Localize.Get("Playback.CurrentCodec", dongle ? s.Dongle.Health.Audio!.Codec switch { 1 => "SBC", 2 => "AAC", 3 => "AAC-ELD", _ => "—" } : s.PlaybackMode == "aac_eld" ? "AAC-ELD" : "AAC");
-        if (s.PlaybackBitrateKbps is uint actual) help += " " + Localize.Get(
-            PlaybackModeRequest.BitrateFor(s, s.PlaybackMode).Variable ? "Playback.PeakBitrate" : "Playback.CurrentBitrate", actual);
+        ReadingsDivider.Visibility = PlaybackReadings.Visibility = native ? Visibility.Visible : Visibility.Collapsed;
+        var report = available ? PlaybackReport.From(s) : default;
+        var culture = CultureInfo.GetCultureInfo(Loc.Instance?.CurrentCulture ?? Loc.Fallback);
+        string current = report.Codec ?? "—";
+        if (report.Codec is not null) help += " " + Localize.Get("Playback.CurrentCodec", report.Codec);
+        if (report.Kbps is decimal actual)
+        {
+            string rate = actual.ToString("0.###", culture);
+            current = Localize.Get(report.Variable ? "Playback_AudioLimit" : "Playback_AudioRate", current, rate);
+            help += " " + Localize.Get(report.Variable ? "Playback.PeakBitrate" : "Playback.CurrentBitrate", rate);
+        }
+        CurrentAudioValue.Text = current;
+        AirPodsDelayValue.Text = report.DelayMs is decimal delay
+            ? Localize.Get("Playback_DelayValue", delay.ToString("0.0", culture)) : "—";
+        if (!profileIdle) help += " " + Localize.Get("Dongle_Busy");
         AutomationProperties.SetHelpText(PlaybackPicker, help);
         ToolTipService.SetToolTip(PlaybackRouteRow, help);
-        var bitrate = _bitrateRequested is { } pending && pending.Mode == mode
+        var bitrate = _bitrateEdit.Displayed is { } pending && pending.Mode == mode
             ? new PlaybackBitrate { BestEffort = pending.BestEffort, Kbps = pending.Kbps, Variable = pending.Variable } : PlaybackModeRequest.BitrateFor(s, mode);
-        if (_bitrateShownMode != mode) _bitrateDirty = false;
+        bool editEnabled = available && profileIdle && !_retryRequested &&
+            _playbackMode.Requested is null && _dongleProfileRequested is null && _gameModeRequested is null;
+        bool resetInput = _bitrateShownMode != mode;
         _bitrateShownMode = mode;
         PlaybackQualityRow.Visibility = native && (!dongle || s.Dongle.Health.Audio?.Codec is 2 or 3) ? Visibility.Visible : Visibility.Collapsed;
         VariableBitrateItem.Visibility = mode == "aac_eld" ? Visibility.Visible : Visibility.Collapsed;
         PlaybackQualityPicker.SelectedIndex = bitrate.Variable ? 2 : bitrate.BestEffort ? 0 : 1;
-        PlaybackQualityPicker.IsEnabled = enabled;
+        PlaybackQualityPicker.IsEnabled = editEnabled;
         PlaybackBitrateRow.Visibility = bitrate.BestEffort ? Visibility.Collapsed : Visibility.Visible;
         DongleBitratePicker.Visibility = dongle ? Visibility.Visible : Visibility.Collapsed;
-        PlaybackKbps.Visibility = PlaybackBitrateApply.Visibility = dongle ? Visibility.Collapsed : Visibility.Visible;
+        PlaybackKbps.Visibility = dongle ? Visibility.Collapsed : Visibility.Visible;
         if (dongle)
         {
             if (_dongleBitrateMode != mode)
@@ -589,12 +573,12 @@ public sealed partial class DeviceSettingsCard : UserControl
                 DongleBitratePicker.ItemsSource = mode == "aac_eld" ? new uint[] { 128, 174, 192, 220, 256 } : new uint[] { 96, 128, 174, 192, 220 };
             }
             DongleBitratePicker.SelectedItem = bitrate.Kbps == 0 ? (mode == "aac_eld" ? 256u : 220u) : bitrate.Kbps;
-            DongleBitratePicker.IsEnabled = enabled;
+            DongleBitratePicker.IsEnabled = editEnabled;
         }
         PlaybackKbps.Minimum = mode == "aac_eld" ? 128 : 96;
         PlaybackKbps.Maximum = mode == "aac_eld" ? 256 : dongle ? 220 : 512;
-        if (!_bitrateDirty) PlaybackKbps.Value = bitrate.Kbps;
-        PlaybackKbps.IsEnabled = enabled;
+        UpdatePlaybackNumber(PlaybackKbps, bitrate.Kbps, resetInput);
+        PlaybackKbps.IsEnabled = editEnabled;
         string codecHelp = Localize.Get("Playback.BitrateCodec", mode == "aac_eld" ? "AAC-ELD" : "AAC");
         if (bitrate.Variable) codecHelp += " " + Localize.Get("Playback.VariableHelp");
         AutomationProperties.SetHelpText(PlaybackQualityPicker, codecHelp);
@@ -602,39 +586,59 @@ public sealed partial class DeviceSettingsCard : UserControl
         string bitrateHelp = codecHelp + " " + Localize.Get("Playback.BitrateRange", PlaybackKbps.Minimum, PlaybackKbps.Maximum);
         AutomationProperties.SetHelpText(PlaybackKbps, bitrateHelp);
         ToolTipService.SetToolTip(PlaybackKbps, bitrateHelp);
-        PlaybackBitrateApply.IsEnabled = enabled && _bitrateDirty && ValidBitrate();
-        var link = _linkRequested ?? s.PlaybackLink;
+        var link = _linkEdit.Displayed ?? s.PlaybackLink;
         PlaybackLinkRow.Visibility = native && mode == "aac_eld" && link is not null ? Visibility.Visible : Visibility.Collapsed;
         PlaybackLinkPicker.SelectedIndex = link?.Mode switch { "automatic" => 1, "manual" => 2, _ => 0 };
-        PlaybackLinkPicker.IsEnabled = enabled && link is not null;
+        PlaybackLinkPicker.IsEnabled = editEnabled && link is not null;
         PlaybackLinkCustomRow.Visibility = link?.Mode == "manual" ? Visibility.Visible : Visibility.Collapsed;
-        if (!_linkDirty) PlaybackLinkKbps.Value = link?.Kbps ?? 174;
+        UpdatePlaybackNumber(PlaybackLinkKbps, link?.Kbps ?? 174, resetInput);
         PlaybackLinkKbps.IsEnabled = PlaybackLinkPicker.IsEnabled;
-        PlaybackLinkApply.IsEnabled = PlaybackLinkPicker.IsEnabled && _linkDirty &&
-            PlaybackLinkSettings.FromInput("manual", PlaybackLinkKbps.Value) is not null;
         PlaybackLinkHelp.Text = Localize.Get(!bitrate.Variable ? "Playback_LinkRequiresVariable" :
             link?.Mode == "automatic" ? "Playback_LinkAutomaticHelp" :
             link?.Mode == "manual" ? "Playback_LinkCustomHelp" : "Playback_LinkHelp");
-        PlaybackGameModeRow.Visibility = native && s.PlaybackGameMode.HasValue ? Visibility.Visible : Visibility.Collapsed;
-        PlaybackGameModeSwitch.IsOn = _gameModeRequested ?? s.PlaybackGameMode ?? false;
-        PlaybackGameModeSwitch.IsEnabled = enabled && s.PlaybackGameMode.HasValue;
-        if (dongle)
-        {
-            string status = s.Dongle.Health.Audio?.GameModeState switch {
-                "pending" or "restoring" => Localize.Get("DeviceSetting.Pending"),
-                "confirmed" => Localize.Get("DeviceSetting.Confirmed"),
-                "unconfirmed" => Localize.Get("DeviceSetting.Sent"),
+        PlaybackGameModeRow.Visibility = native && PlaybackModeRequest.ShowGameMode(s) ? Visibility.Visible : Visibility.Collapsed;
+        PlaybackGameModeSwitch.IsOn = _gameModeRequested?.Enabled ?? s.PlaybackGameMode ?? false;
+        PlaybackGameModeSwitch.IsEnabled = enabled && s.PlaybackGameMode is bool gameRequested &&
+            (!dongle || DongleHealthPresentation.CanSetGameMode(s.Dongle, !gameRequested));
+        bool showTarget = native && !dongle && s.PlaybackGameMode.HasValue && s.PlaybackGameTargetMs.HasValue;
+        PlaybackGameTargetRow.Visibility = showTarget ? Visibility.Visible : Visibility.Collapsed;
+        PlaybackGameTargetPicker.SelectedItem = _gameModeRequested?.TargetMs ?? s.PlaybackGameTargetMs;
+        PlaybackGameTargetPicker.IsEnabled = showTarget && PlaybackGameModeSwitch.IsEnabled;
+        bool showAdaptive = showTarget && SetPlaybackGameModeCmd.CanAdapt(s) && _gameModeRequested?.TargetMs != 60;
+        PlaybackAdaptiveRow.Visibility = showAdaptive ? Visibility.Visible : Visibility.Collapsed;
+        PlaybackAdaptiveSwitch.IsOn = showAdaptive && (_gameModeRequested?.Adaptive ?? s.PlaybackGameAdaptive ?? false);
+        PlaybackAdaptiveSwitch.IsEnabled = showAdaptive && PlaybackGameTargetPicker.IsEnabled;
+        bool gameFailed = PlaybackModeRequest.GameModeFailed(s);
+        string gameHelp = Localize.Get(_gameModeRequested is not null ? "DeviceSetting.Pending" :
+            !dongle ? (gameFailed ? "Playback_GameBufferFailed" : "Playback_GameModeHelp") : s.Dongle.Health.Audio?.GameModeState switch
+            {
+                "pending" or "restoring" => "DeviceSetting.Pending",
+                "confirmed" => "DeviceSetting.Confirmed",
+                "unconfirmed" => "DeviceSetting.Sent",
+                "failed" => s.PlaybackGameMode == true ? "Playback_GameModeOnFailed" : "Playback_GameModeOffFailed",
+                _ => "Playback_GameModeHelp"
+            });
+        GameModeSummary.Text = gameFailed ? gameHelp :
+            showTarget && PlaybackGameModeSwitch.IsOn && PlaybackGameTargetPicker.SelectedItem is ushort target
+                ? Localize.Get("Playback_TargetSummary", target) : "";
+        GameModeSummary.Visibility = GameModeSummary.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+        if (!gameFailed && GameModeSummary.Text.Length > 0) gameHelp = GameModeSummary.Text + ". " + gameHelp;
+        ToolTipService.SetToolTip(PlaybackGameModeRow, gameHelp);
+        AutomationProperties.SetHelpText(PlaybackGameModeSwitch, gameHelp);
+        PlaybackPendingChanged?.Invoke();
+        // The dongle's ordinary settings error already appears in ErrorBar.
+        PlaybackError.Text = dongle ? (gameFailed ? gameHelp : "") :
+            !string.IsNullOrWhiteSpace(s.PlaybackError) ? s.PlaybackError :
+            gameFailed ? s.PlaybackBufferError ?? gameHelp : s.PlaybackState switch
+            {
+                "unavailable" => Localize.Get("Playback.DriverUnavailable"),
+                "error" => Localize.Get("Playback_Failed"),
                 _ => ""
             };
-            ToolTipService.SetToolTip(PlaybackGameModeRow, status);
-            AutomationProperties.SetHelpText(PlaybackGameModeSwitch, status);
-        }
-        PlaybackPendingChanged?.Invoke();
-        PlaybackError.Text = s.PlaybackError ?? (s.PlaybackState == "unavailable" ? Localize.Get("Playback.DriverUnavailable") : "");
-        bool failed = !PlaybackPending && !string.IsNullOrWhiteSpace(PlaybackError.Text);
+        bool failed = (!PlaybackPending || _retryRequested) && !string.IsNullOrWhiteSpace(PlaybackError.Text);
         PlaybackError.Visibility = failed ? Visibility.Visible : Visibility.Collapsed;
-        PlaybackRetry.Visibility = native && failed && s.PlaybackState == "error" ? Visibility.Visible : Visibility.Collapsed;
-        PlaybackRetry.IsEnabled = enabled;
+        PlaybackRetry.Visibility = native && failed && (dongle && gameFailed || s.PlaybackState == "error") ? Visibility.Visible : Visibility.Collapsed;
+        PlaybackRetry.IsEnabled = enabled && failed && PlaybackModeRequest.Retry(s) is not null;
     }
 
     private void Playback_Changed(object sender, SelectionChangedEventArgs e)
@@ -643,6 +647,7 @@ public sealed partial class DeviceSettingsCard : UserControl
         if (DonglePlayback(_snapshot) && (mode is "automatic" or "sbc"))
         {
             byte codec = mode == "automatic" ? (byte)0 : (byte)1;
+            _playbackErrorAtRequest = _snapshot.PlaybackError;
             if (Send(new SetDongleAudioProfileCmd { Codec = codec, Bitrate = 0 }))
             { _dongleProfileRequested = codec; StartPlaybackTimeout(); }
         }
@@ -652,9 +657,7 @@ public sealed partial class DeviceSettingsCard : UserControl
             if (Send(command) == true) StartPlaybackTimeout();
             else _playbackMode.Cancel();
         }
-        _applying = true;
-        UpdatePlayback(_snapshot);
-        _applying = false;
+        RefreshPlayback();
     }
 
     private void StartPlaybackTimeout(int seconds = 5)
@@ -667,6 +670,26 @@ public sealed partial class DeviceSettingsCard : UserControl
     private bool ValidBitrate() => double.IsFinite(PlaybackKbps.Value) && PlaybackKbps.Value == Math.Truncate(PlaybackKbps.Value) &&
         PlaybackKbps.Value >= PlaybackKbps.Minimum && PlaybackKbps.Value <= PlaybackKbps.Maximum;
 
+    private void PlaybackNumber_GotFocus(object sender, RoutedEventArgs e) => _focusedPlaybackInput = (NumberBox)sender;
+
+    private void PlaybackNumber_LostFocus(object sender, RoutedEventArgs e)
+    {
+        if (!ReferenceEquals(sender, _focusedPlaybackInput)) return;
+        _focusedPlaybackInput = null;
+        if (!_applying && IsLoaded) RefreshPlayback();
+    }
+
+    private void UpdatePlaybackNumber(NumberBox input, uint value, bool reset)
+    {
+        // NumberBox commits on Enter or blur. Delay reports can arrive between keystrokes.
+        if (input == _focusedPlaybackInput)
+        {
+            if (reset) input.Text = value.ToString(CultureInfo.CurrentCulture);
+            return;
+        }
+        if (input.Value != value) input.Value = value;
+    }
+
     private void DongleBitrate_Changed(object sender, SelectionChangedEventArgs e)
     {
         if (!_applying && DongleBitratePicker.IsEnabled && DonglePlayback(_snapshot) && DongleBitratePicker.SelectedItem is uint kbps)
@@ -676,87 +699,110 @@ public sealed partial class DeviceSettingsCard : UserControl
     private void PlaybackQuality_Changed(object sender, SelectionChangedEventArgs e)
     {
         if (_applying || !PlaybackQualityPicker.IsEnabled || PlaybackQualityPicker.SelectedIndex < 0) return;
-        var saved = PlaybackModeRequest.BitrateFor(_snapshot, _playbackMode.BitrateMode(_snapshot));
+        string mode = _playbackMode.BitrateMode(_snapshot);
         bool variable = PlaybackQualityPicker.SelectedIndex == 2;
-        if (variable && _playbackMode.BitrateMode(_snapshot) != "aac_eld") return;
-        SendBitrate(PlaybackQualityPicker.SelectedIndex != 1, variable ? 256 : saved.Kbps, variable);
+        if (variable && mode != "aac_eld") return;
+        uint kbps = _bitrateEdit.Displayed?.Kbps ?? PlaybackModeRequest.BitrateFor(_snapshot, mode).Kbps;
+        SendBitrate(PlaybackQualityPicker.SelectedIndex != 1, variable ? 256 : kbps, variable);
     }
 
     private void PlaybackKbps_Changed(NumberBox sender, NumberBoxValueChangedEventArgs args)
     {
         if (_applying || !PlaybackKbps.IsEnabled) return;
-        _bitrateDirty = args.NewValue != PlaybackModeRequest.BitrateFor(_snapshot, _playbackMode.BitrateMode(_snapshot)).Kbps;
-        PlaybackBitrateApply.IsEnabled = _bitrateDirty && ValidBitrate();
-    }
-
-    private void PlaybackBitrateApply_Click(object sender, RoutedEventArgs e)
-    {
-        if (PlaybackBitrateApply.IsEnabled && ValidBitrate()) SendBitrate(false, (uint)PlaybackKbps.Value, PlaybackQualityPicker.SelectedIndex == 2);
+        if (ValidBitrate()) SendBitrate(false, (uint)PlaybackKbps.Value, PlaybackQualityPicker.SelectedIndex == 2);
+        else { _bitrateEdit.Edit(null); QueueLive(); }
     }
 
     private void SendBitrate(bool bestEffort, uint kbps, bool variable = false)
     {
-        _bitrateRequested = new SetPlaybackBitrateCmd { Mode = _playbackMode.BitrateMode(_snapshot), BestEffort = bestEffort, Kbps = kbps, Variable = variable };
-        _playbackErrorAtRequest = _snapshot.PlaybackError;
-        _bitrateDirty = false;
-        if (Send(_bitrateRequested) == true) StartPlaybackTimeout();
-        else _bitrateRequested = null;
-        _applying = true;
-        UpdatePlayback(_snapshot);
-        _applying = false;
+        string mode = _playbackMode.BitrateMode(_snapshot);
+        var value = new PlaybackBitrate { BestEffort = bestEffort, Kbps = kbps, Variable = variable };
+        _bitrateEdit.Edit(value.IsValidFor(mode) ? new(mode, DonglePlayback(_snapshot) ? variable : bestEffort, kbps, variable) : null);
+        QueueLive();
+        RefreshPlayback();
     }
 
     private void PlaybackRetry_Click(object sender, RoutedEventArgs e)
     {
-        if (_snapshot.PlaybackNativeDriver && _snapshot.PlaybackAvailable && !MicrophoneBusy(_snapshot) &&
-            _snapshot.PlaybackState == "error" && Send(new RetryPlaybackCmd()) == true)
-            PlaybackRetry.IsEnabled = false;
+        if (!PlaybackRetry.IsEnabled || PlaybackPending || PlaybackModeRequest.Retry(_snapshot) is not { } command ||
+            !Send(command)) return;
+        _playbackErrorAtRequest = _snapshot.PlaybackError;
+        _retryRequested = true;
+        StartPlaybackTimeout();
+        RefreshPlayback();
     }
 
     private void PlaybackLink_Changed(object sender, SelectionChangedEventArgs e)
     {
         if (_applying || !PlaybackLinkPicker.IsEnabled ||
             PlaybackLinkPicker.SelectedItem is not ComboBoxItem { Tag: string mode } || _snapshot.PlaybackLink is not { } saved) return;
-        SendLink(mode, saved.Kbps);
+        SendLink(mode, _linkEdit.Displayed?.Kbps ?? saved.Kbps);
     }
 
     private void PlaybackLinkKbps_Changed(NumberBox sender, NumberBoxValueChangedEventArgs args)
     {
         if (_applying || !PlaybackLinkKbps.IsEnabled) return;
-        _linkDirty = args.NewValue != _snapshot.PlaybackLink?.Kbps;
-        PlaybackLinkApply.IsEnabled = _linkDirty && PlaybackLinkSettings.FromInput("manual", args.NewValue) is not null;
-    }
-
-    private void PlaybackLinkApply_Click(object sender, RoutedEventArgs e)
-    {
-        if (PlaybackLinkApply.IsEnabled) SendLink("manual", PlaybackLinkKbps.Value);
+        SendLink("manual", args.NewValue);
     }
 
     private void SendLink(string mode, double kbps)
     {
-        if (PlaybackLinkSettings.FromInput(mode, kbps) is not { } settings || settings == _snapshot.PlaybackLink) return;
-        _linkRequested = settings;
-        _linkDirty = false;
-        _playbackErrorAtRequest = _snapshot.PlaybackError;
-        if (Send(new SetPlaybackLinkCmd { Settings = settings }) == true) StartPlaybackTimeout();
-        else _linkRequested = null;
-        _applying = true;
-        UpdatePlayback(_snapshot);
-        _applying = false;
+        _linkEdit.Edit(PlaybackLinkSettings.FromInput(mode, kbps));
+        QueueLive();
+        RefreshPlayback();
+    }
+
+    private void FlushPlaybackEdits()
+    {
+        if (!_snapshot.Connected || _snapshot.LinkStale || Client?.IsReady != true || MicrophoneBusy(_snapshot) ||
+            !_snapshot.PlaybackAvailable || PlaybackPending || !PlaybackModeRequest.ProfileIdle(_snapshot)) return;
+        if (_bitrateEdit.Desired is null && _linkEdit.Desired is null) return;
+        if (_bitrateEdit.Take() is { } bitrate)
+        {
+            _bitrateRequested = new() { Mode = bitrate.Mode, BestEffort = bitrate.BestEffort, Kbps = bitrate.Kbps, Variable = bitrate.Variable };
+            _playbackErrorAtRequest = _snapshot.PlaybackError;
+            if (Send(_bitrateRequested)) StartPlaybackTimeout();
+            else { _bitrateRequested = null; _bitrateEdit.Cancel(); }
+        }
+        if (!PlaybackPending && _linkEdit.Take() is { } link)
+        {
+            _linkRequested = link;
+            _playbackErrorAtRequest = _snapshot.PlaybackError;
+            if (Send(new SetPlaybackLinkCmd { Settings = link })) StartPlaybackTimeout();
+            else { _linkRequested = null; _linkEdit.Cancel(); }
+        }
+        RefreshPlayback();
     }
 
     private void PlaybackGameMode_Toggled(object sender, RoutedEventArgs e)
     {
         if (_applying || !PlaybackGameModeSwitch.IsEnabled || !_snapshot.PlaybackGameMode.HasValue ||
             PlaybackGameModeSwitch.IsOn == _snapshot.PlaybackGameMode) return;
-        _gameModeRequested = PlaybackGameModeSwitch.IsOn;
+        SendGameMode(new SetPlaybackGameModeCmd { Enabled = PlaybackGameModeSwitch.IsOn });
+    }
+
+    private void PlaybackGameTarget_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (_applying || !PlaybackGameTargetPicker.IsEnabled || PlaybackGameTargetPicker.SelectedItem is not ushort target ||
+            SetPlaybackGameModeCmd.ForTarget(_snapshot, target) is not { } command) return;
+        SendGameMode(command);
+    }
+
+    private void PlaybackAdaptive_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_applying || !PlaybackAdaptiveSwitch.IsEnabled ||
+            SetPlaybackGameModeCmd.ForAdaptive(_snapshot, PlaybackAdaptiveSwitch.IsOn) is not { } command) return;
+        SendGameMode(command);
+    }
+
+    private void SendGameMode(SetPlaybackGameModeCmd command)
+    {
+        _gameModeRequested = command;
         _playbackErrorAtRequest = _snapshot.PlaybackError;
         // The stream may need up to 20 seconds to restore its previous buffer safely.
-        if (Send(new SetPlaybackGameModeCmd { Enabled = _gameModeRequested.Value }) == true) StartPlaybackTimeout(25);
+        if (Send(command)) StartPlaybackTimeout(25);
         else _gameModeRequested = null;
-        _applying = true;
-        UpdatePlayback(_snapshot);
-        _applying = false;
+        RefreshPlayback();
     }
 
     private void ReadLoudSoundReduction(bool force = false)
@@ -773,7 +819,9 @@ public sealed partial class DeviceSettingsCard : UserControl
         LoudSoundReductionSwitch.IsOn = _snapshot.LoudSoundReduction == true;
         _applying = false;
         if (DeviceModels.CanChangeLoudSoundReduction(_snapshot) &&
-            Send(new SetLoudSoundReductionCmd { On = requested }) == true)
+            Send(SendCommand is null
+                ? new SetLoudSoundReductionCmd { DeviceId = _snapshot.DeviceId, On = requested }
+                : new DongleLoudSoundReductionCmd { PairToken = _snapshot.Dongle.PairToken, On = requested }))
             LoudSoundReductionSwitch.IsEnabled = false;
     }
 
@@ -784,13 +832,56 @@ public sealed partial class DeviceSettingsCard : UserControl
 
     private bool Send(object command) => SendCommand?.Invoke(command) ?? Client?.Send(command) == true;
 
-    private void Refresh_Click(object sender, RoutedEventArgs e)
+    private LiveSettingEdit<LiveControlValue> ControlEdit(byte id)
     {
-        if (!RefreshButton.IsEnabled || Client is null) return;
-        _refreshCoolingDown = true;
-        RefreshButton.IsEnabled = false;
-        _refreshCooldown.Start();
-        Send(new RefreshDeviceSettingsCmd());
-        ReadLoudSoundReduction(force: true);
+        if (!_liveControls.TryGetValue(id, out var edit)) _liveControls[id] = edit = new();
+        return edit;
+    }
+
+    private static bool CanEditControl(Snapshot s, byte id) => DeviceSettingStatus.CanEdit(s, id);
+
+    private uint? DisplayControl(byte id) => ControlEdit(id).Displayed?.Value;
+
+    private void QueueControl(byte id, uint value)
+    {
+        ControlEdit(id).Edit(new(value));
+        QueueLive();
+    }
+
+    private void QueueLive()
+    {
+        _liveReady = false;
+        if (!_liveDebounce.IsEnabled) _liveDebounce.Start();
+    }
+
+    private void FlushLive()
+    {
+        if (Client?.IsReady != true && SendCommand is null) return;
+        if (_liveOwner != LiveSettingScope.For(_snapshot, Client?.SessionEpoch ?? 0)) return;
+        bool rejected = false;
+        foreach (var (id, edit) in _liveControls)
+        {
+            if (!CanEditControl(_snapshot, id) || edit.Take() is not { } value) continue;
+            // Allow Off or the available modes may have changed during the debounce.
+            bool supported = id != 0x1A ||
+                LiveDeviceChoices.NoiseCycle(value.Value, LiveDeviceChoices.SupportedNoiseCycle(_snapshot)) is not null;
+            if (supported && Send(new SetDeviceControlCmd { Id = id, Value = value.Value, DeviceId = _snapshot.DeviceId }))
+            {
+                if (!_controlTimeout.IsEnabled) _controlTimeout.Start();
+            }
+            else
+            {
+                edit.Cancel();
+                rejected = true;
+            }
+        }
+        // A refused local send produces no acknowledgement to restore the control.
+        if (rejected)
+        {
+            _applying = true;
+            try { foreach (var update in _updates) update(_snapshot); }
+            finally { _applying = false; }
+        }
+        FlushPlaybackEdits();
     }
 }

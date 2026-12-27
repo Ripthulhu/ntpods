@@ -46,6 +46,21 @@ internal static class ModelCompatibilityChecks
             check(DeviceModels.Listening(s) == listening && DeviceModels.Adaptive(s) == adaptive &&
                 DeviceModels.Headphone(s) == headphone && DeviceModels.HighQualityMic(s) == mic &&
                 DeviceModels.Find(model).HeartRate == hr, $"Model capabilities for {model}.");
+            foreach (var (id, supported) in new (byte, bool)[]
+            {
+                (0x1B, listening && !headphone && model != "A3157"),
+                (ControlId.GainSwipe, model is "A2698" or "A3049" or "A3065"),
+            })
+            {
+                check(!DeviceSettingStatus.CanChange(s, id), $"Control {id:X2} on {model} needs an initial report.");
+                foreach (uint value in new uint[] { 0, 1, 2, 3 })
+                {
+                    s.DeviceControls[id] = value;
+                    check(DeviceSettingStatus.CanChange(s, id) == (supported && value is 1 or 2),
+                        $"Control {id:X2} requires a supported model and a valid toggle report ({model}, {value}).");
+                }
+                s.DeviceControls.Remove(id);
+            }
             check(!DeviceSettingStatus.CanChange(s, 0x1F), "Supported settings still need actual reports.");
             s.DeviceControls[0x1F] = 0x5032;
             check(DeviceSettingStatus.CanChange(s, 0x1F) == (model != "A3157"),
@@ -77,6 +92,12 @@ internal static class ModelCompatibilityChecks
         check(DeviceModels.OffAvailable(pro2), "An actual current Off mode remains available when the option was not reported.");
         pro2.Firmware = "5E135";
         check(!DeviceModels.Adaptive(pro2), "Firmware before Adaptive Audio must not show its mode.");
+        pro2.DeviceControls[ControlId.AdaptiveNoiseStrength] = 50;
+        check(!DeviceSettingStatus.CanChange(pro2, ControlId.AdaptiveNoiseStrength),
+            "An Adaptive report on old firmware cannot enable strength changes.");
+        check(DeviceArt.IslandImage("A2698").EndsWith("airpods_pro_2_buds.png", StringComparison.Ordinal) &&
+            DeviceArt.IslandImage("A3065").EndsWith("airpods_pro_3_buds.png", StringComparison.Ordinal),
+            "Island artwork must follow the selected Pro generation.");
         var unknown = new Snapshot { Connected = true, DeviceControls = new() { [0x0D] = 1 } };
         check(DeviceModels.Listening(unknown) && DeviceSettingStatus.AllowOffEnabled(unknown), "Unknown models may expose a confirmed legacy mode.");
         unknown.DeviceControls[0x0D] = 4;
@@ -113,10 +134,83 @@ internal static class ModelCompatibilityChecks
         check(DeviceModels.HeadTracking(new Snapshot { Model = "A2083", Firmware = "6F21" }) &&
             !DeviceModels.HeadTracking(new Snapshot { Model = "A3157", Firmware = "9A348" }),
             "Valid firmware enables only models with the supported head-tracking protocol.");
+        check(DeviceModels.HeadTracking(new Snapshot { Model = "A2564", Firmware = "6296592" }) &&
+            DeviceModels.HeadTracking(new Snapshot { Model = "A2565" }),
+            "AirPods 3 discover the exact RemoteHID layout without interpreting internal firmware as a public major.");
+
+        const byte protection = ControlId.En352Protection;
+        foreach (var model in new[] { "A3063", "A3064", "A3065", "A3047", "A3454", "unknown" })
+        {
+            bool supported = model is "A3063" or "A3064" or "A3065";
+            var state = new Snapshot { Model = model, Connected = true };
+            check(!DeviceSettingStatus.CanEdit(state, protection), "EN 352 requires a current report.");
+            state.DeviceControls[protection] = 0x101;
+            check(!DeviceSettingStatus.CanEdit(state, protection), "EN 352 rejects a non-scalar report.");
+            state.DeviceControls[protection] = 2;
+            check(DeviceSettingStatus.CanEdit(state, protection) == supported, "EN 352 is available on Pro 3 only.");
+            state.DeviceControlsRequested[protection] = 1;
+            check(DeviceSettingStatus.DisplayValue(state, protection) == 1 && state.DeviceControls[protection] == 2,
+                "The last sent EN 352 choice stays separate from the reported value.");
+        }
+
+        var charging = new Snapshot
+        {
+            Model = "A3063", Firmware = "9B47", Connected = true, DeviceId = "001122334455",
+            DeviceControls = new() { [0x3B] = 1 }, ChargeLimitFresh = true
+        };
+        check(!DeviceSettingStatus.CanChargeToFull(charging), "Cached metadata cannot authorize a charging request.");
+        charging.BatteryHealth = new BatteryHealth { Session = 7 };
+        check(DeviceSettingStatus.CanChargeToFull(charging), "Pro 3 on 9B47 can request a temporary charging exception.");
+        var chargeStatus = new ChargeToFullStatus();
+        charging.DeviceSettingsError = "Another setting";
+        check(chargeStatus.Describe(charging) == ("ChargeToFull.Hint", false),
+            "An unrelated setting error cannot report a failed charge request.");
+        charging.ChargeToFullRequestedUntil = uint.MaxValue;
+        charging.ChargeToFullFailed = true;
+        check(chargeStatus.Describe(charging) == ("ChargeToFull.Incomplete", true),
+            "A partial write must take precedence over a previous deadline.");
+        charging.ChargeToFullFailed = false;
+        check(chargeStatus.Describe(charging).Text.StartsWith("ChargeToFull.Sent "),
+            "A successful retry displays the requested deadline.");
+        chargeStatus.Request(charging, command =>
+        {
+            check(command.DeviceId == charging.DeviceId && command.Session == 7, "Charge only the selected pair and session.");
+            return false;
+        });
+        check(chargeStatus.Describe(charging) == ("ChargeToFull.NotSent", true) &&
+            chargeStatus.Describe(charging).Failed, "A rejected send must survive unrelated snapshots.");
+        charging.ChargeToFullRequestedUntil = null;
+        charging.ChargeToFullFailed = true;
+        check(chargeStatus.Describe(charging) == ("ChargeToFull.Incomplete", true),
+            "A new device result supersedes a local rejection.");
+        chargeStatus.Request(charging, _ => false);
+        check(chargeStatus.Describe(charging) == ("ChargeToFull.NotSent", true),
+            "A rejected retry must not be reported as another partial write.");
+        charging.ChargeToFullFailed = false;
+        chargeStatus.Request(charging, _ => false);
+        charging.DeviceId = "001122334456";
+        check(!chargeStatus.Describe(charging).Failed, "A different pair cannot inherit a rejected send.");
+        chargeStatus.Request(charging, _ => false);
+        charging.BatteryHealth = new BatteryHealth { Session = 8 };
+        check(!chargeStatus.Describe(charging).Failed, "A new connection clears local charging errors.");
+        chargeStatus.Request(charging, _ => false);
+        chargeStatus.Request(charging, _ => true);
+        check(!chargeStatus.Describe(charging).Failed, "A queued retry clears the local send error.");
+        charging.DeviceControlsPending[0x3B] = 2;
+        check(!DeviceSettingStatus.CanChargeToFull(charging), "Changing the normal limit blocks the temporary override.");
+        chargeStatus.Request(charging, _ => throw new InvalidOperationException("The charge limit is changing."));
+        charging.DeviceControlsPending.Clear();
+        charging.ChargeLimitFresh = false;
+        check(!DeviceSettingStatus.CanChargeToFull(charging), "A failed limit write needs another device report.");
+        charging.ChargeLimitFresh = true;
+        charging.Firmware = "9B48";
+        check(!DeviceSettingStatus.CanChargeToFull(charging), "Later builds cannot inherit this exact-build command.");
 
         var max2 = new Snapshot { Model = "A3454", Firmware = "9A348", Connected = true };
         check(!DeviceModels.CanChangeLoudSoundReduction(max2), "Loud Sound Reduction needs an actual readback before its first write.");
         max2.LoudSoundReduction = false;
+        check(!DeviceModels.CanChangeLoudSoundReduction(max2), "Read-only and legacy reports cannot authorize a protection write.");
+        max2.LoudSoundReductionWritable = true;
         check(DeviceModels.CanChangeLoudSoundReduction(max2) && !DeviceModels.Find(max2.Model).HearingAid,
             "Max 2 can change confirmed Loud Sound Reduction without enabling a hearing aid.");
         max2.LoudSoundReductionPending = true;
@@ -128,7 +222,8 @@ internal static class ModelCompatibilityChecks
         max2.Connected = false;
         check(!DeviceModels.CanChangeLoudSoundReduction(max2), "A disconnected device cannot change Loud Sound Reduction.");
         foreach (string model in new[] { "A2083", "A3157", "A3531", "unknown" })
-            check(!DeviceModels.CanChangeLoudSoundReduction(new Snapshot { Model = model, Connected = true, LoudSoundReduction = true }),
+            check(!DeviceModels.CanChangeLoudSoundReduction(new Snapshot { Model = model, Connected = true, LoudSoundReduction = true,
+                LoudSoundReductionWritable = true }),
                 "A stale or stray report cannot grant an unsupported hearing-protection protocol.");
 
         max.Connected = true;
@@ -171,10 +266,25 @@ internal static class ModelCompatibilityChecks
         check(art.Update(new Snapshot { DeviceId = "second" }, "A2083", "second") == "A2083", "Saved artwork must match the selected device identity.");
 
         var eq = new EqualizerEditState();
-        eq.Update(new Snapshot { DeviceId = "first" }, true);
-        eq.Edit();
-        eq.Update(new Snapshot { DeviceId = "second" }, true);
-        check(!eq.Dirty && eq.Requested is null, "An EQ draft must not transfer to another AirPods pair.");
+        var oldBands = new Equalizer { Mode = 2, Low = 20, Mid = 60, High = 100 };
+        eq.Update(new Snapshot { DeviceId = "first", Eq = oldBands }, true);
+        eq.Edit(oldBands with { Low = 21 });
+        check(eq.Dirty && eq.Bands.Low == 21, "A live edit should appear on the current pair.");
+        var nextPair = new Snapshot { DeviceId = "second" };
+        eq.Update(nextPair, true);
+        check(!eq.Dirty && eq.Requested is null && eq.Displayed is null &&
+            eq.Bands is { Low: 50, Mid: 50, High: 50 } && !eq.CanEditBands,
+            "The next pair starts with neutral, disabled sliders and no claimed preset.");
+        eq.Edit(oldBands with { Low = 30 });
+        check(eq.Take() is null, "A single-band edit needs the new pair's EQ report.");
+        eq.Edit(EqualizerEditState.Recommended);
+        check(eq.Take() is { Mode: 1, Low: 50, Mid: 50, High: 50 } && !eq.CanEditBands,
+            "The complete recommended preset can be sent before the first EQ report.");
+        nextPair.Eq = new Equalizer { Mode = 2, Low = 40, Mid = 45, High = 55 };
+        eq.Update(nextPair, true);
+        check(eq.CanEditBands && eq.Bands == nextPair.Eq, "The new pair's report enables band edits.");
+        eq.Edit(eq.Bands with { Low = 30 });
+        check(eq.Take() is { Mode: 2, Low: 30, Mid: 45, High: 55 }, "A bass edit preserves the new pair's other bands.");
         var policy = new MicPolicyState();
         policy.Update(new Snapshot { DeviceId = "first" });
         policy.QueuePolicy("keep_active", 30);

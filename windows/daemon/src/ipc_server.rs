@@ -1,10 +1,10 @@
 //! Per-client named-pipe transport, bounded NDJSON framing and handle cleanup.
 
 use super::{
-    apply_command, log, probe_hearing_test_mode, publish_head_tracking, security,
-    set_head_tracking, start_nearby_finder, stop_nearby_finder, volume, wide, Ctx,
+    apply_command, calibrate_spatial, log, probe_hearing_test_mode, publish_head_tracking,
+    security, set_head_tracking, start_nearby_finder, stop_nearby_finder, volume, wide, Ctx,
 };
-use ntpods_ipc::{Command, PIPE_CMDS, PIPE_EVENTS};
+use ntpods_ipc::{Command, Event, PIPE_CMDS, PIPE_EVENTS};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -18,8 +18,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_TYPE_BYTE, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 
 /// Owns a pipe HANDLE until its server and client worker release their Arcs.
@@ -76,6 +76,7 @@ fn client_reader(pipe: Arc<Pipe>, ctx: Ctx) {
     let mut buf = [0u8; 4096];
     let mut acc = Vec::new();
     let mut head_tracking_owner = None;
+    let mut calibration_owner = None;
     let mut nearby_finder_owner: Option<(String, u64)> = None;
     let mut hearing_probe_owner: Option<Arc<AtomicBool>> = None;
     loop {
@@ -111,6 +112,9 @@ fn client_reader(pipe: Arc<Pipe>, ctx: Ctx) {
                 Command::SetHeadTracking { on } => {
                     head_tracking_owner = Some(set_head_tracking(&ctx, on));
                 }
+                Command::CalibrateSpatial { device_id, stage } => {
+                    calibrate_spatial(&ctx, &device_id, &stage, &mut calibration_owner);
+                }
                 Command::StartNearbyFinder { device_id } => {
                     if let Some(owner) = start_nearby_finder(&ctx, &device_id) {
                         nearby_finder_owner = Some((device_id, owner));
@@ -130,9 +134,11 @@ fn client_reader(pipe: Arc<Pipe>, ctx: Ctx) {
             }
         }
     }
-    if let Some(owner) = head_tracking_owner {
+    if head_tracking_owner.is_some() || calibration_owner.is_some() {
         let mut tracking = ctx.head_tracking.lock().unwrap();
-        if tracking.release(owner) {
+        let graph = head_tracking_owner.is_some_and(|owner| tracking.release(owner));
+        let hold = calibration_owner.is_some_and(|owner| tracking.release_calibration(owner));
+        if graph || hold {
             publish_head_tracking(&ctx, &tracking);
         }
     }
@@ -215,6 +221,8 @@ unsafe fn serve(name: &str, mut connected: impl FnMut(Arc<Pipe>)) {
     }
 }
 
+const EVENT_QUEUE_CAPACITY: usize = 32;
+
 pub(super) enum QueuedEvent {
     Control(Vec<u8>),
     Motion(Arc<std::sync::Mutex<Vec<u8>>>),
@@ -231,21 +239,31 @@ impl QueuedEvent {
 
 pub(super) struct ClientTx {
     sender: std::sync::mpsc::SyncSender<QueuedEvent>,
-    pending: std::sync::Weak<std::sync::Mutex<Vec<u8>>>,
+    pending: [std::sync::Weak<std::sync::Mutex<Vec<u8>>>; 2],
 }
 
 impl ClientTx {
     pub(super) fn new(sender: std::sync::mpsc::SyncSender<QueuedEvent>) -> Self {
-        Self { sender, pending: Default::default() }
+        Self {
+            sender,
+            pending: Default::default(),
+        }
     }
 
-    pub(super) fn enqueue(&mut self, bytes: &[u8], motion: bool) -> bool {
+    pub(super) fn enqueue(&mut self, bytes: &[u8], event: &Event) -> bool {
         use std::sync::mpsc::TrySendError;
-        if !motion {
-            self.pending = Default::default();
-            return self.sender.try_send(QueuedEvent::Control(bytes.to_vec())).is_ok();
-        }
-        if let Some(slot) = self.pending.upgrade() {
+        let pending = match event {
+            Event::HeadTracking { .. } => &mut self.pending[0],
+            Event::SpatialPose { .. } => &mut self.pending[1],
+            _ => {
+                self.pending = Default::default();
+                return self
+                    .sender
+                    .try_send(QueuedEvent::Control(bytes.to_vec()))
+                    .is_ok();
+            }
+        };
+        if let Some(slot) = pending.upgrade() {
             let mut pending = slot.lock().unwrap();
             if !pending.is_empty() {
                 pending.clear();
@@ -254,7 +272,7 @@ impl ClientTx {
             }
         }
         let slot = Arc::new(std::sync::Mutex::new(bytes.to_vec()));
-        self.pending = Arc::downgrade(&slot);
+        *pending = Arc::downgrade(&slot);
         match self.sender.try_send(QueuedEvent::Motion(slot)) {
             Ok(()) | Err(TrySendError::Full(_)) => true,
             Err(TrySendError::Disconnected(_)) => false,
@@ -262,25 +280,29 @@ impl ClientTx {
     }
 }
 
+fn client_writer(pipe: Arc<Pipe>, receiver: std::sync::mpsc::Receiver<QueuedEvent>) {
+    for msg in receiver {
+        if !unsafe { write_all(pipe.0, &msg.bytes()) } {
+            break;
+        }
+    }
+    // Queue overflow drops the sender, but serve retains the first handle for its ACL.
+    // End the connection so the reader can reconnect and get a fresh snapshot.
+    unsafe { DisconnectNamedPipe(pipe.0) };
+}
+
 /// Separate event writers avoid serialization with command reads on synchronous handles.
 /// Each client has a bounded queue and its own writer thread.
 pub(super) unsafe fn events_server(ctx: Ctx) {
     serve(PIPE_EVENTS, |pipe| {
-        let (tx, rx) = std::sync::mpsc::sync_channel(32);
+        let (tx, rx) = std::sync::mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
         let n = {
             let mut cl = ctx.clients.lock().unwrap();
             cl.push(ClientTx::new(tx));
             cl.len()
         };
         log(&format!("events: client connected ({n} total)"));
-        let p = pipe.clone();
-        thread::spawn(move || {
-            for msg in rx {
-                if !unsafe { write_all(p.0, &msg.bytes()) } {
-                    break;
-                }
-            }
-        });
+        thread::spawn(move || client_writer(pipe, rx));
         ctx.push_state(); // greet the newcomer
     });
 }
@@ -302,17 +324,66 @@ mod tests {
 
     #[test]
     fn slow_motion_reader_receives_latest_pose_and_ordered_controls() {
-        let (sender, receiver) = std::sync::mpsc::sync_channel(2);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(3);
         let mut client = ClientTx::new(sender);
-        for pose in 1..100 { assert!(client.enqueue(&[pose], true)); }
-        assert!(client.enqueue(b"stop", false));
-        assert!(client.enqueue(b"obsolete", true));
+        let raw = Event::HeadTracking {
+            timestamp_ms: 0,
+            horizontal: 0,
+            vertical: 0,
+            motion: None,
+        };
+        let room = Event::SpatialPose {
+            pose: "ROOM_POSE none none none 3 0".into(),
+        };
+        let stop = Event::Overlay {
+            title: String::new(),
+            body: String::new(),
+        };
+        for pose in 1..100 {
+            assert!(client.enqueue(&[pose], &raw));
+            assert!(client.enqueue(&[pose + 100], &room));
+        }
+        assert!(client.enqueue(b"stop", &stop));
+        assert!(client.enqueue(b"obsolete", &raw));
+        assert!(client.enqueue(b"obsolete", &room));
         assert_eq!(receiver.recv().unwrap().bytes(), vec![99]);
-        assert!(client.enqueue(b"fresh", true));
+        assert_eq!(receiver.recv().unwrap().bytes(), vec![199]);
+        assert!(client.enqueue(b"fresh", &raw));
+        assert!(client.enqueue(b"levels", &room));
         assert_eq!(receiver.recv().unwrap().bytes(), b"stop");
         assert_eq!(receiver.recv().unwrap().bytes(), b"fresh");
+        assert_eq!(receiver.recv().unwrap().bytes(), b"levels");
         drop(receiver);
-        assert!(!client.enqueue(b"gone", true));
+        assert!(!client.enqueue(b"gone", &raw));
+    }
+
+    #[test]
+    fn concurrent_state_publishers_enqueue_in_snapshot_order() {
+        let ctx = Ctx::for_test();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(2);
+        // Stall the first publisher between taking its snapshot and enqueueing it.
+        let mut clients = ctx.clients.lock().unwrap();
+        clients.push(ClientTx::new(sender));
+        *ctx.dev_name.lock().unwrap() = "First".into();
+        let first = ctx.clone();
+        let first = thread::spawn(move || first.push_state());
+        let start = std::time::Instant::now();
+        while !ctx.state.try_lock().is_ok_and(|s| s.dev_name == "First") {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::yield_now();
+        }
+        assert!(ctx.state_publication.try_lock().is_err());
+        *ctx.dev_name.lock().unwrap() = "Second".into();
+        let second = ctx.clone();
+        let second = thread::spawn(move || second.push_state());
+        drop(clients);
+        first.join().unwrap();
+        second.join().unwrap();
+        for expected in ["First", "Second"] {
+            let bytes = receiver.try_recv().unwrap().bytes();
+            let event: Event = serde_json::from_slice(&bytes).unwrap();
+            assert!(matches!(event, Event::State(state) if state.dev_name == expected));
+        }
     }
 
     fn test_pipe_name() -> Vec<u16> {
@@ -345,6 +416,125 @@ mod tests {
             io::Error::last_os_error()
         );
         Pipe(handle)
+    }
+
+    #[test]
+    fn command_disconnect_releases_calibration_while_tracked_playback_continues() {
+        let ctx = Ctx::for_test();
+        let selected = "000000000012";
+        let stale = "000000000011";
+        {
+            let mut state = ctx.state.lock().unwrap();
+            state.device_id = selected.into();
+            state.connected = true;
+            state.model = "A3047".into();
+            state.firmware = "9B47".into();
+            state.spatial = Some(ntpods_ipc::SpatialState {
+                mode: "tracked".into(),
+                active: true,
+                tracking: true,
+                channel_mask: 3,
+                ..Default::default()
+            });
+        }
+        let (sender, receiver) = std::sync::mpsc::sync_channel(5);
+        ctx.clients.lock().unwrap().push(ClientTx::new(sender));
+        let stage = |id: &str, step: &str| Command::CalibrateSpatial {
+            device_id: id.into(),
+            stage: step.into(),
+        };
+        let commands = [
+            stage(stale, "neutral"),
+            Command::SetHeadTracking { on: true },
+            stage(selected, "neutral"),
+            stage(stale, "cancel"),
+            Command::SetHeadTracking { on: false },
+        ]
+        .map(|cmd| ntpods_ipc::to_line(&cmd))
+        .concat();
+        let (pipe, connection) = unsafe {
+            let name = test_pipe_name();
+            let mut security = security::PipeSecurity::new().unwrap();
+            let pipe = create_pipe(&name, &security.attributes(), true).unwrap();
+            let connection = client(&name);
+            (accept(pipe).unwrap(), connection)
+        };
+        let reader = ctx.clone();
+        let worker = thread::spawn(move || client_reader(pipe, reader));
+        let now = ctx.mic_clock.elapsed().as_millis() as u64;
+        *ctx.head_tracking.lock().unwrap() =
+            crate::head_tracking::Tracker::for_calibration_test(now);
+        assert!(unsafe { write_all(connection.0, commands.as_bytes()) });
+        let check = |manual, expected| {
+            let bytes = receiver
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap()
+                .bytes();
+            let Event::State(state) = serde_json::from_slice(&bytes).unwrap() else {
+                panic!("expected state");
+            };
+            assert_eq!(state.head_tracking_enabled, manual);
+            assert_eq!(
+                state.spatial.unwrap().calibration.as_deref(),
+                Some(expected)
+            );
+        };
+        check(true, "ready");
+        check(true, "neutral");
+        check(false, "neutral");
+        drop(connection);
+        worker.join().unwrap();
+        check(false, "ready");
+        let tracking = ctx.head_tracking.lock().unwrap();
+        assert!(tracking.enabled && !tracking.manual);
+        assert_eq!(tracking.pose_degrees(now), Some([10, 0, 0]));
+    }
+
+    #[test]
+    fn control_overflow_disconnects_first_reader_without_releasing_pipe_ownership() {
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+        unsafe {
+            let name = test_pipe_name();
+            let mut security = security::PipeSecurity::new().unwrap();
+            let sa = security.attributes();
+            let first = create_pipe(&name, &sa, true).unwrap();
+            let connection = client(&name);
+            let accepted = accept(first.clone()).unwrap();
+
+            let ctx = Ctx::for_test();
+            let (sender, receiver) = std::sync::mpsc::sync_channel(EVENT_QUEUE_CAPACITY);
+            ctx.clients.lock().unwrap().push(ClientTx::new(sender));
+            for _ in 0..EVENT_QUEUE_CAPACITY {
+                ctx.overlay("test");
+            }
+            assert_eq!(ctx.clients.lock().unwrap().len(), 1);
+            ctx.overlay("overflow");
+            assert!(ctx.clients.lock().unwrap().is_empty());
+            client_writer(accepted, receiver);
+
+            let mut available = 0;
+            assert_eq!(
+                PeekNamedPipe(
+                    connection.0,
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                    &mut available,
+                    ptr::null_mut(),
+                ),
+                0,
+                "the original reader must see a broken pipe"
+            );
+            drop(connection);
+            let error = create_pipe(&name, &sa, true)
+                .err()
+                .expect("name still owned");
+            assert_eq!(error.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
+            let next = create_pipe(&name, &sa, false).unwrap();
+            let _reconnected = client(&name);
+            assert!(write_all(next.0, b"next"));
+        }
     }
 
     #[test]
@@ -443,6 +633,28 @@ mod tests {
                 if actual == name),
                 "split at byte {split}"
             );
+            assert!(buffer.is_empty());
+        }
+    }
+
+    #[test]
+    fn malformed_room_does_not_hide_the_next_spatial_command() {
+        let mut buffer = Vec::new();
+        let line = concat!(
+            r#"{"cmd":"set_spatial_room","device_id":"001122334455","channel_mask":3,"room":"ROOM 100 9,0,0"}"#,
+            "\n",
+            r#"{"cmd":"set_spatial","device_id":"001122334455","mode":"tracked","profile":"h20"}"#,
+            "\n"
+        )
+        .as_bytes();
+        for split in 0..line.len() {
+            let mut commands = decode_command_chunk(&mut buffer, &line[..split]).unwrap();
+            commands.extend(decode_command_chunk(&mut buffer, &line[split..]).unwrap());
+            assert!(matches!(
+                &commands[..],
+                [Command::SetSpatial { device_id, mode, profile }]
+                    if device_id == "001122334455" && mode == "tracked" && profile == "h20"
+            ));
             assert!(buffer.is_empty());
         }
     }

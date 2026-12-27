@@ -1,18 +1,18 @@
 # Bluetooth host identity
 
-NTPods setup configures Windows to advertise Apple’s Bluetooth vendor ID. AirPods
-require this identity for some settings. There is no app switch: MSI and ZIP
-installation apply it, upgrades preserve it, and uninstall restores the saved
-original values. Restart Windows when setup requests it.
+Installing the Direct Bluetooth drivers configures Windows to advertise
+Apple’s Bluetooth vendor ID. This applies to the [MSI driver option](../windows/installer/msi-setup.ps1)
+and [ZIP setup](../windows/installer/install.ps1) with `-Drivers`. App-only
+setup leaves the current identity alone. A PC using only the Pico needs no
+Windows identity change. Restart Windows when setup requests it.
 
-This changes the PC’s Bluetooth identity for **all remote devices**, not just
-AirPods. Other Bluetooth behavior may change. It does not change the radio firmware,
-Product ID, or version. Microsoft documents the two registry values in
+The change affects **all Bluetooth peers** and may alter their behavior.
+Radio firmware, Product ID and version stay unchanged. Microsoft documents the two registry values in
 [Bluetooth host radio support](https://learn.microsoft.com/en-us/windows-hardware/drivers/bluetooth/bluetooth-host-radio-support#how-to-change-the-device-id-profile-record-published-by-windows).
 
 ## Hardware coverage
 
-Windows 11, Intel AX200, Pro 3 A3064 / 9A348:
+The comparison used Windows 11, Intel AX200 and AirPods Pro 3 A3064 / 9A348.
 
 | Check | Result |
 | --- | --- |
@@ -24,7 +24,9 @@ Windows 11, Intel AX200, Pro 3 A3064 / 9A348:
 A development preview on Pro 3 A3063 / 9A348 also confirmed fitting adjustments
 and restoration; see [hardware coverage](WINDOWS-VALIDATION.md#controls-batteries-and-sensors).
 The Windows SDP reply, other models and other adapters remain unverified.
-NTPods cannot run the iPhone Hearing Test.
+ATT `0x0E` alone cannot identify the cause of a failed read. See the
+[capture evidence](research/WINDOWS-AIRPODS-CONTROL-EVIDENCE.md#hearing-settings-and-host-identity)
+for the host identity and subscription observations.
 
 ## Backup and recovery
 
@@ -36,11 +38,10 @@ and SYSTEM can access that directory. Repeated installation keeps the original b
 
 Install rollback restores only an identity first configured by that transaction.
 It preserves an identity and backup from a previous installation. MSI’s removal
-of an old version during an upgrade does not restore the identity. App-only
-upgrades request a restart if they configure it for the first time. Uninstall
-requests a restart to finish restoring the Bluetooth identity and audio drivers.
-MSI restores the identity only after removal commits, so cancelling uninstall
-leaves it unchanged.
+of an old version during an upgrade does not restore the identity. An app-only
+upgrade retains ownership of previously installed drivers for later removal.
+MSI restores the original values when removal of owned drivers commits.
+Cancelling uninstall leaves the identity unchanged.
 
 From the repository root, inspect the configured values:
 
@@ -57,33 +58,36 @@ pwsh -File windows/bluetooth-host-identity.ps1 -Action Rollback -TransactionId $
 ```
 
 Manual recovery can restore the saved original values from an administrator
-PowerShell. Restart Windows afterward; the next installation configures the Apple
-identity again.
+PowerShell. Restart Windows afterward. Reinstalling the Direct Bluetooth
+drivers applies the override again.
 
 ```powershell
 pwsh -File windows/bluetooth-host-identity.ps1 -Action Restore
 ```
 
-If MSI removes the app but cannot restore the identity, it retains the helper
-scripts under `%ProgramData%\NTPods\identity-removal`. After resolving the reported
-error, finish that removal from an administrator PowerShell:
+If MSI removes the app but reports a failure restoring the identity, it keeps
+the helper scripts under `%ProgramData%\NTPods\identity-removal`. Use the
+following recovery only for an interrupted uninstall that owned the Direct
+Bluetooth drivers. Resolve the reported error first. The `-Drivers` switch
+restores the identity and completes driver removal. Omitting it skips both
+steps and can discard the recovery scripts.
 
 ```powershell
 $recovery = "$env:ProgramData\NTPods\identity-removal"
 $transaction = Get-Content "$recovery\transaction.txt" -Raw
-& "$recovery\msi-setup.ps1" -Action finish-remove -TransactionId $transaction
+& "$recovery\msi-setup.ps1" -Action finish-remove -Drivers -TransactionId $transaction
 ```
 
 Restore refuses values that another program changed after installation and keeps
 the backup for inspection. Do not delete the backup until restoration succeeds.
 The helper never restarts the radio, changes pairing, or enables hearing features.
-In a release ZIP or the installed folder, the helper is at the root; omit
-`windows/` from these commands.
+In a release ZIP or the installed folder, omit `windows/` from the status,
+rollback and restore commands. The self-test requires the source checkout.
 
 Read the hearing settings before trying any adjustment. Do not replace unreadable
 settings with defaults or create an audiogram for a protocol test.
 
-Run the isolated checks without changing Bluetooth settings:
+The isolated checks run from the source checkout without changing Bluetooth settings.
 
 ```powershell
 pwsh -File windows/bluetooth-host-identity.ps1 -SelfTest

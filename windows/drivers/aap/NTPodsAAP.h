@@ -91,6 +91,17 @@ typedef struct _LP_STATUS_OUTPUT {
 // IOCTL_LP_SEND:    input buffer  = raw AAP bytes to write to the L2CAP channel.
 // IOCTL_LP_RECEIVE: output buffer = raw AAP bytes read; Information = byte count.
 
+// A queued packet belongs to the channel that existed at dispatch.
+typedef struct _LP_PACKET_CONTEXT {
+    ULONG AapGeneration;
+#if NTPODS_EXPERIMENTAL_PLAYBACK
+    ULONG PlaybackGeneration[LP_PLAYBACK_CHANNELS];
+    BOOLEAN PlaybackReady[LP_PLAYBACK_CHANNELS];
+#endif
+} LP_PACKET_CONTEXT;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(LP_PACKET_CONTEXT, LpPacketContext)
+
 //
 // Per-device state. One device = one AAP service PDO = one AirPods.
 //
@@ -109,8 +120,10 @@ typedef struct _DEVICE_CONTEXT {
     // L2CAP connection state.
     WDFSPINLOCK          Lock;
     WDFWAITLOCK          OperationLock;
+    WDFWAITLOCK          AapSendLock;
     WDFWAITLOCK          AapReceiveLock;
     WDFWAITLOCK          AttReceiveLock;
+    WDFQUEUE            AapSendQueue;
     WDFQUEUE            AapReceiveQueue;
     WDFQUEUE            AttReceiveQueue;
     WDFQUEUE            ControlQueue;
@@ -120,6 +133,8 @@ typedef struct _DEVICE_CONTEXT {
     volatile LONG       Removed;
     BTH_ADDR            DeviceAddress; // from the owning BTHENUM PDO
     LP_STATE             State;
+    ULONG                AapGeneration;
+    ULONG                AapCloseReason;
     BTH_ADDR             RemoteAddress;
     USHORT               Psm;
     L2CAP_CHANNEL_HANDLE ChannelHandle;
@@ -136,6 +151,8 @@ typedef struct _DEVICE_CONTEXT {
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, DeviceGetContext)
+
+#include "AapClose.h"
 
 //
 // Callbacks / helpers, split across Driver.c / Device.c / L2cap.c / Ioctl.c.

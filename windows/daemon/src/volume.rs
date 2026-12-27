@@ -1,5 +1,7 @@
 //! Core Audio volume, mute and Conversation Awareness for the current output.
 
+use std::time::{Duration, Instant};
+
 use windows::core::{AgileReference, Error, Interface, BSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_InstanceId;
 use windows::Win32::Foundation::{ERROR_NOT_FOUND, E_FAIL};
@@ -9,11 +11,17 @@ use windows::Win32::Media::Audio::{
     IDeviceTopology, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
+    CoCreateInstance, CoIncrementMTAUsage, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL,
+    COINIT_MULTITHREADED, STGM_READ,
 };
 
 /// Initialize COM MTA on each daemon thread before it accesses volume.
 pub fn init() {
+    static PROCESS_MTA: std::sync::Once = std::sync::Once::new();
+    // Keep one MTA usage until process exit so cached WinRT factories survive worker exits.
+    PROCESS_MTA.call_once(|| unsafe {
+        CoIncrementMTAUsage().expect("Could not retain the process COM apartment");
+    });
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
@@ -72,6 +80,44 @@ pub(crate) fn default_dongle_output() -> windows::core::Result<IMMDevice> {
 
 pub(crate) fn player_owns_dongle_output(player: &str) -> bool {
     default_dongle_output().is_ok_and(|selected| player_owns_device(selected, player))
+}
+
+pub(crate) fn default_dongle_output_id(serial: &str) -> Option<String> {
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+        CM_Get_Device_IDW, CM_Get_Parent, CM_Locate_DevNodeW, CR_SUCCESS,
+    };
+    let output = default_dongle_output().ok()?;
+    unsafe {
+        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+        let adapter = adapter_instance(&enumerator, &output).ok()?;
+        let mut node = 0;
+        if CM_Locate_DevNodeW(&mut node, crate::wide(&adapter).as_ptr(), 0) != CR_SUCCESS { return None; }
+        for _ in 0..4 {
+            let mut parent = 0;
+            if CM_Get_Parent(&mut parent, node, 0) != CR_SUCCESS || parent == node { return None; }
+            node = parent;
+            let mut id = [0u16; 256];
+            if CM_Get_Device_IDW(node, id.as_mut_ptr(), id.len() as u32, 0) != CR_SUCCESS { return None; }
+            let end = id.iter().position(|c| *c == 0)?;
+            let instance = String::from_utf16(&id[..end]).ok()?;
+            if let Some(owner) = dongle_parent_serial(&instance) {
+                return owner.eq_ignore_ascii_case(serial).then(|| endpoint_id(&output)).flatten();
+            }
+        }
+    }
+    None
+}
+
+fn dongle_parent_serial(instance: &str) -> Option<&str> {
+    let mut parts = instance.split('\\');
+    if !parts.next()?.eq_ignore_ascii_case("USB") { return None; }
+    let mut fields = parts.next()?.split('&').collect::<Vec<_>>();
+    fields.sort_unstable_by_key(|field| field.to_ascii_uppercase());
+    if fields.len() != 2 || !fields[0].eq_ignore_ascii_case("PID_4015") || !fields[1].eq_ignore_ascii_case("VID_CAFE") {
+        return None;
+    }
+    let serial = parts.next()?;
+    (parts.next().is_none() && !serial.contains('&') && ntpods_ipc::valid_dongle_serial(serial)).then_some(serial)
 }
 
 fn find_output(
@@ -266,8 +312,15 @@ pub fn any_render_active(address: Option<u64>) -> bool {
 }
 
 pub fn render_activity(address: Option<u64>) -> windows::core::Result<bool> {
+    render_activity_on(output_device_for(address)?)
+}
+
+pub(crate) fn dongle_render_activity() -> windows::core::Result<bool> {
+    render_activity_on(default_dongle_output()?)
+}
+
+fn render_activity_on(device: IMMDevice) -> windows::core::Result<bool> {
     unsafe {
-        let device = output_device_for(address)?;
         let manager = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)?;
         let sessions = manager.GetSessionEnumerator()?;
         let count = sessions.GetCount()?;
@@ -405,16 +458,21 @@ fn player_identity_matches(player: &str, app: Option<&str>, image: &str) -> bool
         return player == app;
     }
     // A packaged ID cannot be inferred from a desktop executable name.
-    if player.contains('!') || !player.to_ascii_lowercase().ends_with(".exe") {
+    if player.contains('!') {
         return false;
     }
     if player.contains(['\\', '/']) {
         player.eq_ignore_ascii_case(image)
     } else {
+        let executable = if player.to_ascii_lowercase().ends_with(".exe") {
+            player.to_owned()
+        } else {
+            format!("{player}.exe")
+        };
         image
             .rsplit(['\\', '/'])
             .next()
-            .is_some_and(|name| name.eq_ignore_ascii_case(player))
+            .is_some_and(|name| name.eq_ignore_ascii_case(&executable))
     }
 }
 
@@ -424,7 +482,52 @@ pub struct ConvDuck {
     active: Option<DuckedEndpoint<DuckEndpoint>>,
     policy: ntpods_ipc::ConversationPolicy,
     paused: Option<ConversationPause>,
-    speaking_output: Option<(u64, String)>,
+    speech: Option<SpeechEpisode>,
+}
+
+struct SpeechEpisode {
+    route: (u64, String),
+    stage: u8,
+    at: Instant,
+}
+
+impl SpeechEpisode {
+    fn expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.at)
+            >= Duration::from_secs(if self.stage == 12 { 2 } else { 30 })
+    }
+
+    // 9B47 can announce speech with 12, followed by either 2 or a cancellation.
+    // Only the first 12 starts the short window. It changes no volume by itself.
+    fn report(
+        current: &mut Option<Self>,
+        route: (u64, String),
+        status: u8,
+        now: Instant,
+    ) -> Option<(u8, bool)> {
+        let previous = current
+            .as_ref()
+            .filter(|s| s.route == route && !s.expired(now))
+            .map(|s| s.stage);
+        let stage = match (previous, status) {
+            (None, 12) => 12,
+            (Some(2), 1) => 2,
+            (_, 1) => 1,
+            (Some(_), 2) => 2,
+            (Some(1..=3), 3) => 3,
+            (Some(12), 3) => {
+                *current = None;
+                return None;
+            }
+            _ => return None,
+        };
+        *current = Some(Self {
+            route,
+            stage,
+            at: now,
+        });
+        (stage != 12).then_some((stage, matches!(previous, None | Some(12))))
+    }
 }
 
 struct ConversationPause {
@@ -433,6 +536,7 @@ struct ConversationPause {
     speech: SpeechPause,
     permitted: Option<Box<dyn FnOnce() -> bool + Send>>,
     resume_sent: bool,
+    confirmed: bool,
 }
 
 struct SpeechPause {
@@ -476,12 +580,8 @@ impl ConvDuck {
             active: None,
             policy: ntpods_ipc::ConversationPolicy::from_legacy(limit),
             paused: None,
-            speaking_output: None,
+            speech: None,
         }
-    }
-
-    pub fn set_limit(&mut self, limit: u8) {
-        self.set_policy(ntpods_ipc::ConversationPolicy::from_legacy(limit));
     }
 
     pub fn set_policy(&mut self, policy: ntpods_ipc::ConversationPolicy) {
@@ -492,8 +592,11 @@ impl ConvDuck {
             self.finish_pause();
         }
         self.policy = policy;
-        if let Some(duck) = &mut self.active {
-            duck.apply_policy(&self.policy);
+        if let (Some(duck), Some(policy)) = (
+            &mut self.active,
+            speaking_levels(&self.policy, self.paused.is_some()),
+        ) {
+            duck.apply_policy(policy);
         }
     }
 
@@ -505,57 +608,82 @@ impl ConvDuck {
         output: Option<u64>,
         permitted: impl FnOnce() -> bool + Send + 'static,
     ) {
-        if matches!(status, 1 | 2 | 3) {
-            let current = DuckEndpoint::current(address, output);
-            let route = current
-                .as_ref()
-                .map(|endpoint| (address, endpoint.id.clone()));
-            if self.speaking_output.is_some() && self.speaking_output != route {
-                self.paused = None;
-                self.speaking_output = None;
-            }
-            if self
-                .paused
-                .as_ref()
-                .is_some_and(|paused| Some(&paused.route) != route.as_ref())
-            {
-                self.paused = None;
-            }
+        let now = Instant::now();
+        self.expire_speech(now);
+        if matches!(status, 4 | 6..=10) {
+            self.restore();
+            return;
+        }
+        if !matches!(status, 1..=3 | 12) {
+            return;
+        }
+        let Some(current) = DuckEndpoint::current(address, output) else {
+            self.cancel();
+            return;
+        };
+        let route = (address, current.id.clone());
+        if self.speech.as_ref().is_some_and(|s| s.route != route)
+            || self.paused.as_ref().is_some_and(|p| p.route != route)
+        {
+            self.cancel();
+        }
+        let Some((stage, started)) =
+            SpeechEpisode::report(&mut self.speech, route.clone(), status, now)
+        else {
+            return;
+        };
+        if self.policy.pause_media {
             if let Some(paused) = self.paused.as_mut() {
-                self.speaking_output = route.clone();
-                if self.policy.pause_media {
-                    paused.speech.speaking(true, std::time::Instant::now());
-                }
-            } else if status == 1 && self.speaking_output.is_none() {
-                self.speaking_output = route.clone();
-                if self.policy.pause_media {
-                    if let Some(route) = route {
-                        self.paused = Some(ConversationPause {
-                            ticket: crate::media::SelectedPause::start(address),
-                            route,
-                            speech: SpeechPause::new(),
-                            permitted: Some(Box::new(permitted)),
-                            resume_sent: false,
-                        });
-                    }
-                }
-            }
-            update_duck_for_route_policy(&mut self.active, status, &self.policy, current);
-        } else {
-            update_duck_policy(&mut self.active, status, &self.policy, || None);
-            if matches!(status, 4 | 6 | 7 | 8 | 9) {
-                self.speaking_output = None;
-                self.finish_pause();
+                paused.speech.speaking(true, now);
+            } else if started {
+                self.paused = Some(ConversationPause {
+                    ticket: crate::media::SelectedPause::start(address),
+                    route,
+                    speech: SpeechPause::new(),
+                    permitted: Some(Box::new(permitted)),
+                    resume_sent: false,
+                    confirmed: false,
+                });
             }
         }
+        update_duck_for_route_policy(
+            &mut self.active,
+            stage,
+            started,
+            speaking_levels(&self.policy, self.paused.is_some()),
+            Some(current),
+        );
         self.poll();
+    }
+
+    pub fn in_progress(&self) -> bool {
+        self.speech.is_some() || self.paused.is_some()
+    }
+
+    pub fn ducking(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|d| !d.overridden && d.expected < d.original)
+            || self.paused.as_ref().is_some_and(|p| p.confirmed)
     }
 
     /// Disabling Conversation Awareness may omit the end event; restore any owned duck.
     pub fn restore(&mut self) {
         restore_duck(&mut self.active);
-        self.speaking_output = None;
+        self.speech = None;
         self.finish_pause();
+    }
+
+    /// Losing a route, or starting a call, can never request Play.
+    pub fn cancel(&mut self) {
+        self.paused = None;
+        self.restore();
+    }
+
+    fn expire_speech(&mut self, now: Instant) {
+        if self.speech.as_ref().is_some_and(|s| s.expired(now)) {
+            self.restore();
+        }
     }
 
     fn finish_pause(&mut self) {
@@ -568,14 +696,22 @@ impl ConvDuck {
 
     /// Called by the existing host poll so media work never blocks Bluetooth reception.
     pub fn poll(&mut self) {
+        self.expire_speech(Instant::now());
         let Some(paused) = self.paused.as_mut() else {
             return;
         };
         while let Some(receipt) = paused.ticket.poll() {
-            if matches!(
-                receipt,
-                crate::media::PauseReceipt::Failed | crate::media::PauseReceipt::Resumed(_)
-            ) {
+            if receipt == crate::media::PauseReceipt::Paused {
+                paused.confirmed = true;
+            } else {
+                if receipt == crate::media::PauseReceipt::Failed
+                    && !paused.confirmed
+                    && !paused.resume_sent
+                {
+                    if let Some(duck) = &mut self.active {
+                        duck.apply_policy(&self.policy);
+                    }
+                }
                 self.paused = None;
                 return;
             }
@@ -696,7 +832,7 @@ impl DuckVolume for DuckEndpoint {
     }
 }
 
-fn avrcp_volume_step(db: f32) -> Option<u8> {
+pub(crate) fn avrcp_volume_step(db: f32) -> Option<u8> {
     if !db.is_finite() {
         return None;
     }
@@ -709,6 +845,7 @@ fn avrcp_volume_step(db: f32) -> Option<u8> {
 struct DuckedEndpoint<E> {
     endpoint: E,
     original: f32,
+    last_target: f32,
     expected: f32,
     expected_step: Option<u8>,
     expected_muted: bool,
@@ -745,7 +882,13 @@ impl<E: DuckVolume> DuckedEndpoint<E> {
             self.overridden = true;
             return;
         }
+        // An AVRCP echo can round the scalar in either direction. A repeated
+        // speech report must still check ownership, but needn't resend that target.
+        if target == self.last_target {
+            return;
+        }
         if (current - target).abs() > 0.0001 && self.endpoint.set_level(target) {
+            self.last_target = target;
             self.expected = self.endpoint.level().unwrap_or(target);
             match self.endpoint.remote_step() {
                 Ok(step) => self.expected_step = step,
@@ -759,21 +902,30 @@ impl<E: DuckVolume> DuckedEndpoint<E> {
     }
 }
 
+// Keep the initial volume for fallback, but do not change it while the player handles Pause.
+fn speaking_levels(
+    policy: &ntpods_ipc::ConversationPolicy,
+    pausing: bool,
+) -> Option<&ntpods_ipc::ConversationPolicy> {
+    (!policy.pause_media || !pausing).then_some(policy)
+}
+
 fn update_duck_policy<E: DuckVolume>(
     active: &mut Option<DuckedEndpoint<E>>,
     status: u8,
-    policy: &ntpods_ipc::ConversationPolicy,
+    started: bool,
+    policy: Option<&ntpods_ipc::ConversationPolicy>,
     find_endpoint: impl FnOnce() -> Option<E>,
 ) {
     match status {
-        4 | 6 | 7 | 8 | 9 => {
+        4 | 6..=10 => {
             restore_duck(active);
             return;
         }
         1 | 2 | 3 => {}
         _ => return,
     }
-    if active.is_none() && status == 1 {
+    if active.is_none() && started {
         let Some(endpoint) = find_endpoint() else {
             return;
         };
@@ -792,6 +944,7 @@ fn update_duck_policy<E: DuckVolume>(
         *active = Some(DuckedEndpoint {
             endpoint,
             original,
+            last_target: original,
             expected: original,
             expected_step,
             expected_muted,
@@ -801,14 +954,17 @@ fn update_duck_policy<E: DuckVolume>(
     }
     if let Some(duck) = active {
         duck.status = status;
-        duck.apply_policy(policy);
+        if let Some(policy) = policy {
+            duck.apply_policy(policy);
+        }
     }
 }
 
 fn update_duck_for_route_policy<E: DuckVolume>(
     active: &mut Option<DuckedEndpoint<E>>,
     status: u8,
-    policy: &ntpods_ipc::ConversationPolicy,
+    started: bool,
+    policy: Option<&ntpods_ipc::ConversationPolicy>,
     current: Option<E>,
 ) {
     if active
@@ -817,7 +973,7 @@ fn update_duck_for_route_policy<E: DuckVolume>(
     {
         restore_duck(active);
     }
-    update_duck_policy(active, status, policy, || current);
+    update_duck_policy(active, status, started, policy, || current);
 }
 
 #[cfg(test)]
@@ -830,7 +986,8 @@ fn update_duck<E: DuckVolume>(
     update_duck_policy(
         active,
         status,
-        &ntpods_ipc::ConversationPolicy::from_legacy(limit),
+        status == 1,
+        Some(&ntpods_ipc::ConversationPolicy::from_legacy(limit)),
         find,
     );
 }
@@ -845,7 +1002,8 @@ fn update_duck_for_route<E: DuckVolume>(
     update_duck_for_route_policy(
         active,
         status,
-        &ntpods_ipc::ConversationPolicy::from_legacy(limit),
+        status == 1,
+        Some(&ntpods_ipc::ConversationPolicy::from_legacy(limit)),
         current,
     );
 }
@@ -870,6 +1028,16 @@ fn override_duck<E: DuckVolume>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dongle_output_identity_uses_composite_serial_not_interface_location_or_another_product() {
+        assert_eq!(super::dongle_parent_serial(r"USB\VID_CAFE&PID_4015\BOARD123"), Some("BOARD123"));
+        assert_eq!(super::dongle_parent_serial(r"usb\pid_4015&vid_cafe\board123"), Some("board123"));
+        for instance in [r"USB\VID_CAFE&PID_4015&MI_00\BOARD123", r"USB\VID_CAFE&PID_4005\BOARD123",
+            r"USB\VID_CAFE&PID_4015\7&123&0&1", r"USB\VID_CAFE&PID_4015\", r"BTHENUM\VID_CAFE&PID_4015\BOARD123",
+            r"USB\VID_CAFE&PID_4015\BOARD123\extra"] {
+            assert_eq!(super::dongle_parent_serial(instance), None, "{instance}");
+        }
+    }
     #[test]
     fn dongle_endpoint_requires_the_exact_audio_interface_identity() {
         assert!(super::dongle_adapter(r"USB\VID_CAFE&PID_4015&MI_00\instance"));
@@ -946,7 +1114,7 @@ mod tests {
             None,
             r"C:\Apps\Spotify.EXE"
         ));
-        assert!(!super::player_identity_matches(
+        assert!(super::player_identity_matches(
             "Spotify",
             None,
             r"C:\Apps\Spotify.exe"
@@ -966,6 +1134,26 @@ mod tests {
             None,
             r"C:\Apps\player.exe"
         ));
+        for (player, image) in [
+            ("Chrome", r"C:\Apps\chrome.exe"),
+            ("cHrOmE", r"C:\Apps\CHROME.EXE"),
+            ("VLC", r"C:\Apps\vlc.exe"),
+            ("vlc.exe", r"C:\Apps\VLC.EXE"),
+        ] {
+            assert!(super::player_identity_matches(player, None, image));
+        }
+        for (player, image) in [
+            ("Chrome", r"C:\Apps\chrome_proxy.exe"),
+            ("ChromeBeta", r"C:\Apps\chrome.exe"),
+            ("vl", r"C:\Apps\vlc.exe"),
+            ("Chrome!App", r"C:\Apps\chrome.exe"),
+            ("Chrome/Other", r"C:\Apps\Chrome\Other.exe"),
+            (r"C:\Other\Chrome", r"C:\Apps\chrome.exe"),
+            ("org.videolan.vlc", r"C:\Apps\vlc.exe"),
+        ] {
+            assert!(!super::player_identity_matches(player, None, image));
+        }
+        assert!(!super::player_identity_matches("Chrome", Some("Other.App!Player"), r"C:\Apps\chrome.exe"));
     }
 
     #[test]
@@ -1233,6 +1421,63 @@ mod tests {
     }
 
     #[test]
+    fn repeated_speech_stages_do_not_rewrite_rounded_remote_echoes() {
+        let endpoint = Endpoint::new(0.6);
+        endpoint.remote_step.set(Ok(Some(76)));
+        let mut active = None;
+        for (stage, step) in [(1, 32u8), (2, 19), (3, 32)] {
+            update_duck(&mut active, stage, 25, || Some(endpoint.clone()));
+            assert_eq!(endpoint.remote_step.get(), Ok(Some(step)));
+            endpoint.level.set(f32::from(step) / 127.0);
+            update_duck(&mut active, stage, 25, || None);
+        }
+        restore_duck(&mut active);
+        assert_eq!(*endpoint.writes.borrow(), [0.25, 0.15, 0.25, 0.6]);
+    }
+
+    #[test]
+    fn repeated_speech_still_detects_manual_volume_and_mute_overrides() {
+        for muted in [false, true] {
+            let endpoint = Endpoint::new(0.6);
+            endpoint.remote_step.set(Ok(Some(76)));
+            let mut active = None;
+            update_duck(&mut active, 1, 25, || Some(endpoint.clone()));
+            endpoint.muted.set(muted);
+            endpoint
+                .remote_step
+                .set(Ok(Some(if muted { 32 } else { 33 })));
+            update_duck(&mut active, 1, 25, || None);
+            endpoint.muted.set(false);
+            endpoint.remote_step.set(Ok(Some(32)));
+            restore_duck(&mut active);
+            assert_eq!(*endpoint.writes.borrow(), [0.25]);
+        }
+    }
+
+    #[test]
+    fn failed_duck_can_retry_but_does_not_raise_a_rounded_baseline_on_end() {
+        for retry in [false, true] {
+            let endpoint = Endpoint::new(0.6);
+            endpoint.remote_step.set(Ok(Some(76)));
+            let mut active = None;
+            endpoint.writable.set(false);
+            update_duck(&mut active, 1, 25, || Some(endpoint.clone()));
+            endpoint.writable.set(true);
+            endpoint.level.set(76.0 / 127.0);
+            if retry {
+                update_duck(&mut active, 1, 25, || None);
+            }
+            restore_duck(&mut active);
+            if retry {
+                assert_eq!(*endpoint.writes.borrow(), [0.25, 0.6]);
+            } else {
+                assert!(endpoint.writes.borrow().is_empty());
+                assert_eq!(endpoint.level.get(), 76.0 / 127.0);
+            }
+        }
+    }
+
+    #[test]
     fn remote_read_failure_cannot_acquire_or_restore_duck_ownership() {
         let endpoint = Endpoint::new(0.6);
         endpoint.remote_step.set(Err(()));
@@ -1486,6 +1731,32 @@ mod tests {
     }
 
     #[test]
+    fn pause_uses_speaking_levels_only_if_the_player_cannot_pause() {
+        let policy = ntpods_ipc::ConversationPolicy { pause_media: true, ..Default::default() };
+        for manual in [false, true] {
+            let endpoint = Endpoint::new(0.8);
+            let mut active = None;
+            for stage in [1, 2] {
+                update_duck_for_route_policy(
+                    &mut active,
+                    stage,
+                    stage == 1,
+                    speaking_levels(&policy, true),
+                    Some(endpoint.clone()),
+                );
+            }
+            assert!(endpoint.writes.borrow().is_empty());
+            if manual {
+                endpoint.level.set(0.4);
+            }
+            active.as_mut().unwrap().apply_policy(speaking_levels(&policy, false).unwrap());
+            assert_eq!(endpoint.level.get(), if manual { 0.4 } else { 0.15 });
+            restore_duck(&mut active);
+            assert_eq!(endpoint.level.get(), if manual { 0.4 } else { 0.8 });
+        }
+    }
+
+    #[test]
     fn quiet_playback_is_never_raised_by_a_conversation() {
         let endpoint = Endpoint::new(0.1);
         let mut active = None;
@@ -1496,8 +1767,68 @@ mod tests {
     }
 
     #[test]
+    fn speech_12_then_2_ducks_once_and_repeated_start_preserves_the_lower_level() {
+        let now = Instant::now();
+        let route = (7, "buds".to_owned());
+        let endpoint = Endpoint::new(0.8);
+        let mut active = None;
+        let mut episode = None;
+        let policy = ntpods_ipc::ConversationPolicy::default();
+        for status in [12, 2, 1] {
+            if let Some((stage, started)) =
+                SpeechEpisode::report(&mut episode, route.clone(), status, now)
+            {
+                update_duck_for_route_policy(
+                    &mut active,
+                    stage,
+                    started,
+                    Some(&policy),
+                    Some(endpoint.clone()),
+                );
+            }
+            assert_eq!(endpoint.level.get(), if status == 12 { 0.8 } else { 0.15 });
+        }
+        assert_eq!(&*endpoint.writes.borrow(), &[0.15]);
+        assert!(episode.unwrap().expired(now + Duration::from_secs(30)));
+        restore_duck(&mut active);
+        assert_eq!(endpoint.level.get(), 0.8);
+    }
+
+    #[test]
+    fn second_stage_requires_a_recent_primer_on_this_exact_pair_and_endpoint() {
+        let now = Instant::now();
+        for (address, endpoint, delay, started) in [
+            (7, "buds", 1999, true),
+            (7, "buds", 2000, false),
+            (7, "other", 1, false),
+            (8, "buds", 1, false),
+        ] {
+            let mut episode = None;
+            let route = (7, "buds".to_owned());
+            assert!(SpeechEpisode::report(&mut episode, route.clone(), 2, now).is_none());
+            assert!(SpeechEpisode::report(&mut episode, route.clone(), 12, now).is_none());
+            let repeated = now + Duration::from_millis(1);
+            assert!(SpeechEpisode::report(&mut episode, route, 12, repeated).is_none());
+            let result = SpeechEpisode::report(
+                &mut episode,
+                (address, endpoint.into()),
+                2,
+                now + Duration::from_millis(delay),
+            );
+            assert_eq!(result, started.then_some((2, true)));
+        }
+        let mut duck = ConvDuck::default();
+        let route = (7, "buds".to_owned());
+        SpeechEpisode::report(&mut duck.speech, route.clone(), 12, now);
+        duck.on_status(6, 7, None, || {
+            panic!("cancelled primer must not press Play")
+        });
+        assert!(SpeechEpisode::report(&mut duck.speech, route, 2, now).is_none());
+    }
+
+    #[test]
     fn every_end_status_restores_and_releases_the_saved_endpoint() {
-        for status in [4, 6, 7, 8, 9] {
+        for status in [4, 6, 7, 8, 9, 10] {
             let endpoint = Endpoint::new(0.6);
             let mut active = None;
             update_duck(&mut active, 1, 25, || Some(endpoint.clone()));

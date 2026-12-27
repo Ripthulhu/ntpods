@@ -177,3 +177,88 @@ fn writer(conn: Connection, rx: mpsc::Receiver<Event>, log: fn(&str)) {
         }
     }
 }
+
+#[test]
+fn final_timeout_stops_only_the_same_unread_request() {
+    use std::sync::atomic::Ordering;
+
+    let mut ctx = crate::Ctx::for_test();
+    let (tx, history) = mpsc::channel();
+    ctx.hr_db = HrDb { tx: Some(tx) };
+    ctx.connect_requested.store(true, Ordering::Release);
+    ctx.hr_on.store(true, Ordering::Release);
+    {
+        let mut state = ctx.state.lock().unwrap();
+        state.model = "A3063".into();
+        state.connected = true;
+        state.heart_rate_enabled = true;
+    }
+    let old = ctx.connect_requested.snapshot();
+    ctx.connect_requested.store(false, Ordering::Release);
+    ctx.connect_requested.store(true, Ordering::Release);
+    let current = ctx.connect_requested.snapshot();
+    let generation = ctx.hr_generation.load(Ordering::Acquire);
+    crate::set_heart_rate(&ctx, false, Some((old, generation)));
+    crate::set_heart_rate(&ctx, false, Some((current, generation + 1)));
+    ctx.hr_got_sample.store(true, Ordering::Release);
+    crate::set_heart_rate(&ctx, false, Some((current, generation)));
+    assert!(ctx.hr_on.load(Ordering::Acquire));
+    assert!(history.try_recv().is_err());
+
+    ctx.hr_got_sample.store(false, Ordering::Release);
+    crate::set_heart_rate(&ctx, false, Some((current, generation)));
+    assert!(!ctx.hr_on.load(Ordering::Acquire));
+    let state = ctx.state.lock().unwrap();
+    assert!(state.connected && !state.heart_rate_enabled);
+    assert!(matches!(history.try_recv(), Ok(Event::EndSession { .. })));
+}
+
+#[test]
+fn a_late_read_cannot_reopen_history_after_disconnect_or_quick_reconnect() {
+    use std::sync::atomic::Ordering;
+
+    let mut ctx = crate::Ctx::for_test();
+    let (tx, history) = mpsc::channel();
+    ctx.hr_db = HrDb { tx: Some(tx) };
+    ctx.mac.store(17, Ordering::Release);
+    ctx.connect_requested.store(true, Ordering::Release);
+    ctx.hr_on.store(true, Ordering::Release);
+    {
+        let mut state = ctx.state.lock().unwrap();
+        state.model = "A3063".into();
+        state.connected = true;
+        state.heart_rate_enabled = true;
+    }
+    let old = ctx.connect_requested.snapshot();
+    let generation = ctx.hr_generation.load(Ordering::Acquire);
+    let deliver = |mac, request, generation| {
+        crate::accept_heart_rate(
+            &ctx, mac, request, generation, true, &[HrSample { bpm: 72, confidence: 160 }],
+        )
+    };
+
+    // Disconnect preserves the preference while an earlier Bluetooth read is in flight.
+    ctx.user_disconnected.store(true, Ordering::Release);
+    ctx.connect_requested.store(false, Ordering::Release);
+    ctx.hr_db.end_session();
+    ctx.state.lock().unwrap().connected = false;
+    assert!(!deliver(17, old, generation));
+    ctx.user_disconnected.store(false, Ordering::Release);
+    ctx.connect_requested.store(true, Ordering::Release);
+    ctx.state.lock().unwrap().connected = true;
+    let new = ctx.connect_requested.snapshot();
+    assert!(!deliver(17, old, generation));
+    assert!(!deliver(18, new, generation));
+    ctx.hr_generation.fetch_add(1, Ordering::AcqRel);
+    assert!(!deliver(17, new, generation));
+    assert!(!ctx.hr_got_sample.load(Ordering::Acquire));
+    assert!(!ctx.hr_stream_live.load(Ordering::Acquire));
+    assert!(ctx.state.lock().unwrap().heart_rate.is_none());
+    assert!(matches!(history.try_recv(), Ok(Event::EndSession { .. })));
+    assert!(history.try_recv().is_err());
+
+    assert!(deliver(17, new, generation + 1));
+    assert!(ctx.hr_got_sample.load(Ordering::Acquire));
+    assert_eq!(ctx.state.lock().unwrap().heart_rate, Some(72));
+    assert!(matches!(history.try_recv(), Ok(Event::Sample { device: 17, bpm: 72, .. })));
+}

@@ -47,7 +47,7 @@ static NTSTATUS RenderSetVolume(ACXVOLUME volume, ULONG channel, LONG level)
     KIRQL irql;
     KeAcquireSpinLock(&context->Lock, &irql);
     const auto changed = RenderAssignVolume(&context->State, level, false);
-    RenderPipeRecordVolume(context->Device, &context->State);
+    RenderPipeRecordVolume(context->Device, &context->State, true);
     KeReleaseSpinLock(&context->Lock, irql);
     RenderNotifyVolume(context, changed);
     return STATUS_SUCCESS;
@@ -107,18 +107,28 @@ static VOID RenderVolumeRequest(ACXOBJECT object, WDFREQUEST request)
         return;
     }
     auto context = RenderVolumeContext(object);
-    LONG level = 0;
+    int level = 0;
     unsigned changed = 0;
+    ACXEVENT refresh = nullptr;
     if (property.Verb == AcxPropertyVerbSet) RtlCopyMemory(&level, property.Value, sizeof(level));
     KIRQL irql;
     KeAcquireSpinLock(&context->Lock, &irql);
-    if (property.Verb == AcxPropertyVerbSet) changed = RenderAssignVolume(&context->State, level, true);
-    else level = RenderRemoteVolume(&context->State);
-    if (property.Verb == AcxPropertyVerbSet) RenderPipeRecordVolume(context->Device, &context->State);
+    if (property.Verb == AcxPropertyVerbSet) {
+        changed = RenderPipeRecordVolume(context->Device, &context->State, false, &level);
+    } else {
+        level = RenderRemoteVolume(&context->State);
+        if (RenderPipeTakeVolumeSync(context->Device, &level)) refresh = context->Event;
+    }
     KeReleaseSpinLock(&context->Lock, irql);
     if (property.Verb == AcxPropertyVerbGet) RtlCopyMemory(property.Value, &level, sizeof(level));
     RenderNotifyVolume(context, changed);
+    if (refresh) WdfObjectReference(refresh);
     WdfRequestCompleteWithInformation(request, STATUS_SUCCESS, sizeof(level));
+    if (refresh) {
+        // Complete the first read before asking Windows to read the live level.
+        AcxEventGenerateEvent(refresh);
+        WdfObjectDereference(refresh);
+    }
 }
 
 static EVT_ACX_EVENT_ENABLE RenderVolumeSubscribe;
@@ -186,15 +196,15 @@ class CRenderStreamEngine final : public CStreamEngine {
     WDFDEVICE m_Device;
     RENDER_VOLUME_CONTEXT* m_Volume;
     const ULONG m_SourceFrameBytes;
+    const ULONG m_ChannelMask;
     RenderPackets m_Submitted = {};
     bool m_Running = false;
 public:
     CRenderStreamEngine(WDFDEVICE device, ACXSTREAM stream, ACXDATAFORMAT format,
-        RENDER_VOLUME_CONTEXT* volume)
-        : CStreamEngine(stream, format,
-              AcxDataFormatGetBlockAlign(format) * (RENDER_PACKET_MAX_BYTES / RENDER_FRAME_BYTES)),
+        RENDER_VOLUME_CONTEXT* volume, ULONG channelMask)
+        : CStreamEngine(stream, format, RenderSourcePacketLimit(AcxDataFormatGetBlockAlign(format))),
           m_Device(device), m_Volume(volume),
-          m_SourceFrameBytes(AcxDataFormatGetBlockAlign(format)) {}
+          m_SourceFrameBytes(AcxDataFormatGetBlockAlign(format)), m_ChannelMask(channelMask) {}
     ~CRenderStreamEngine() override
     {
         (void)Pause();
@@ -202,8 +212,7 @@ public:
     }
     NTSTATUS AllocateRtPackets(ULONG count, ULONG size, PACX_RTPACKET* packets) override
     {
-        if (!size || size % m_SourceFrameBytes ||
-            size / m_SourceFrameBytes > RENDER_PACKET_MAX_BYTES / RENDER_FRAME_BYTES)
+        if (!RenderPacketSizeValid(size, m_SourceFrameBytes))
             return STATUS_INVALID_PARAMETER;
         NTSTATUS status = CStreamEngine::AllocateRtPackets(count, size, packets);
         if (NT_SUCCESS(status)) {
@@ -289,7 +298,11 @@ protected:
         }
         // Packet deadlines and presentation position share the render clock.
         // Context locking is always inside the stream packet lock, never back.
-        const auto delay = RenderPipeTimerDelay(m_Device, NextPacketTimeLocked(), &m_GlitchAdjust);
+        const auto period = MicBytesToHns(m_PacketSize, GetBytesPerSecond());
+        const auto due = RenderPipeTimerDelay(m_Device, NextPacketTimeLocked(), &m_GlitchAdjust,
+            period, m_HasCompletedPacket && !m_Submitted.EndOfStream);
+        const auto delay = RenderPacketDelay(&m_Submitted, (ULONG)m_CurrentPacket,
+            m_HasCompletedPacket != FALSE, due, period);
         KeReleaseSpinLock(&m_PacketLock, irql);
         const BOOLEAN queued = WdfTimerStart(m_NotificationTimer, delay);
         ASSERT(queued == FALSE);
@@ -329,12 +342,13 @@ protected:
         // initialization and subscription before forwarding unattenuated PCM.
         const bool missing = !m_Submitted.Ready[index] || m_Submitted.Number[index] != current;
         const ULONG submitted = RenderPacketLength(&m_Submitted, current, m_PacketSize, m_SourceFrameBytes);
-        RenderPipeRecordPacket(m_Device, volumeFlags, missing, submitted,
-            RenderDiagnosticNonzero(data, submitted, m_SourceFrameBytes));
+        const auto nonzero = RenderDiagnosticNonzero(data, submitted, m_SourceFrameBytes);
         const ULONG valid = silent ? 0 : submitted;
         RtlZeroMemory(data + valid, m_PacketSize - valid);
-        RenderPipeWrite(m_Device, data, m_PacketSize, m_SourceFrameBytes);
+        const auto notification = RenderPipeWrite(m_Device, data, m_PacketSize, m_SourceFrameBytes,
+            m_ChannelMask, volumeFlags, missing, submitted, nonzero);
         KeReleaseSpinLock(&m_PacketLock, irql);
+        RenderChangesComplete(notification.Request, notification.Sequence);
     }
 };
 
@@ -356,10 +370,17 @@ static NTSTATUS RenderCreateStream(WDFDEVICE device, ACXCIRCUIT circuit, ACXPIN 
         AcxDataFormatGetBitsPerSample(format) == 32;
     const bool pcm16 = IsEqualGUID(AcxDataFormatGetSubFormat(format), KSDATAFORMAT_SUBTYPE_PCM) &&
         AcxDataFormatGetBitsPerSample(format) == 16;
-    const ULONG frameBytes = float32 ? 8u : 4u;
+    const ULONG channels = AcxDataFormatGetChannelsCount(format);
+    const ULONG frameBytes = channels * (float32 ? 4u : 2u);
+    auto channelMask = AcxDataFormatGetChannelMask(format);
+    // A plain stereo WAVEFORMATEX may omit the mask. Surround input needs
+    // explicit speaker positions, including the distinction between 5.1 layouts.
+    if (!channelMask && channels == 2) channelMask = KSAUDIO_SPEAKER_STEREO;
     if (!IsEqualGUID(*mode, AUDIO_SIGNALPROCESSINGMODE_RAW) || (!float32 && !pcm16) ||
+        (channels != 2 && (!float32 || (channels != 6 && channels != 8))) ||
+        !RenderSourceLayoutValid(frameBytes, channelMask) ||
         AcxDataFormatGetValidBitsPerSample(format) != (float32 ? 32u : 16u) ||
-        AcxDataFormatGetChannelsCount(format) != 2 || AcxDataFormatGetSampleRate(format) != 48000 ||
+        AcxDataFormatGetSampleRate(format) != 48000 ||
         AcxDataFormatGetBlockAlign(format) != frameBytes ||
         AcxDataFormatGetAverageBytesPerSec(format) != 48000u * frameBytes) {
         return STATUS_NO_MATCH;
@@ -387,7 +408,7 @@ static NTSTATUS RenderCreateStream(WDFDEVICE device, ACXCIRCUIT circuit, ACXPIN 
     ACXSTREAM stream;
     RETURN_NTSTATUS_IF_FAILED(AcxRtStreamCreate(device, circuit, &attributes, &init, &stream));
     auto engine = new (POOL_FLAG_NON_PAGED, DeviceDriverTag)
-        CRenderStreamEngine(device, stream, format, RenderVolumeContext(circuit));
+        CRenderStreamEngine(device, stream, format, RenderVolumeContext(circuit), (ULONG)channelMask);
     if (!engine) return STATUS_INSUFFICIENT_RESOURCES;
     GetStreamEngineContext(stream)->StreamEngine = engine;
     return STATUS_SUCCESS;
@@ -539,6 +560,22 @@ NTSTATUS CodecR_AddStaticRender(WDFDEVICE device, const GUID* component,
     RETURN_NTSTATUS_IF_FAILED(AcxDataFormatListAssignDefaultDataFormat(formats, format));
     RETURN_NTSTATUS_IF_FAILED(AllocateFormat(pcm, circuit, device, &format));
     RETURN_NTSTATUS_IF_FAILED(AcxDataFormatListAddDataFormat(formats, format));
+    // The source pin feeds a stereo headset. These layouts describe the
+    // application mix before the provider performs binaural rendering.
+    const struct { USHORT Channels; ULONG Mask; } surround[] = {
+        {6, KSAUDIO_SPEAKER_5POINT1_SURROUND},
+        {6, KSAUDIO_SPEAKER_5POINT1_BACK},
+        {8, KSAUDIO_SPEAKER_7POINT1_SURROUND}
+    };
+    for (const auto& layout : surround) {
+        auto& wave = float32.WaveFormatExt;
+        wave.Format.nChannels = layout.Channels;
+        wave.Format.nBlockAlign = (USHORT)(layout.Channels * 4);
+        wave.Format.nAvgBytesPerSec = wave.Format.nSamplesPerSec * wave.Format.nBlockAlign;
+        wave.dwChannelMask = layout.Mask;
+        RETURN_NTSTATUS_IF_FAILED(AllocateFormat(float32, circuit, device, &format));
+        RETURN_NTSTATUS_IF_FAILED(AcxDataFormatListAddDataFormat(formats, format));
+    }
     RETURN_NTSTATUS_IF_FAILED(AcxCircuitAddPins(circuit, pins, 2));
     ACX_CONNECTION connections[3];
     ACX_CONNECTION_INIT(&connections[0], circuit, volume->Volume);
@@ -547,7 +584,7 @@ NTSTATUS CodecR_AddStaticRender(WDFDEVICE device, const GUID* component,
     ACX_CONNECTION_INIT(&connections[2], volume->Mute, circuit);
     connections[2].ToPin.Id = 1;
     RETURN_NTSTATUS_IF_FAILED(AcxCircuitAddConnections(circuit, connections, ARRAYSIZE(connections)));
-    RenderPipeSetJack(device, jack);
+    RenderPipeSetEndpoint(device, jack, volume->Event);
     *result = circuit;
     return STATUS_SUCCESS;
 }

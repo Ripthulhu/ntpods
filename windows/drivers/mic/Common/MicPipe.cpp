@@ -8,8 +8,9 @@
 static_assert(IOCTL_NTPODS_MIC_WRITE_PCM == 0x0022A000u, "PCM ABI");
 static_assert(IOCTL_NTPODS_MIC_STATUS == 0x00226004u, "status ABI");
 static_assert(IOCTL_NTPODS_MIC_FLUSH == 0x0022A008u, "flush ABI");
+static_assert(IOCTL_NTPODS_MIC_WRITE_PCM_FOR_CAPTURE == 0x0022A00Cu, "capture PCM ABI");
 
-static MicRing g_Ring;
+static MicCapture g_Capture;
 static KSPIN_LOCK g_Lock;
 static BOOLEAN g_Inited = FALSE;
 static WDFFILEOBJECT g_FeederFile = NULL;
@@ -17,7 +18,6 @@ static WDFDEVICE g_ControlDevice = NULL;
 static WDFDEVICE g_ControlOwner = NULL;
 static volatile LONG g_ReadTick = 0;
 static volatile LONG g_PacketSize = 0;
-static ULONG g_CaptureStreams = 0;
 
 EXTERN_C_START
 
@@ -25,7 +25,7 @@ VOID MicPipeInit(VOID)
 {
     if (g_Inited) return;
     KeInitializeSpinLock(&g_Lock);
-    MicRingFlush(&g_Ring);
+    MicRingFlush(&g_Capture.Ring);
     g_Inited = TRUE;
 }
 
@@ -34,23 +34,22 @@ VOID MicPipeFlush(VOID)
     if (!g_Inited) return;
     KIRQL irql;
     KeAcquireSpinLock(&g_Lock, &irql);
-    MicRingFlush(&g_Ring);
+    MicRingFlush(&g_Capture.Ring);
     KeReleaseSpinLock(&g_Lock, irql);
 }
 
 static BOOLEAN MicPipeWrite(_In_reads_bytes_(Len) PVOID Data, _In_ ULONG Len,
-                            _In_ WDFFILEOBJECT Producer)
+                            _In_ WDFFILEOBJECT Producer, _In_ bool Tagged)
 {
-    if (!g_Inited || !Data || !MicPcmWriteLengthValid(Len)) return FALSE;
+    if (!g_Inited) return FALSE;
     KIRQL irql;
     KeAcquireSpinLock(&g_Lock, &irql);
     // Cleanup closes the producer under this lock, so queued writes cannot
     // put old speech back after the last producer handle closes.
     BOOLEAN accepted = FALSE;
-    if (Producer != NULL && g_FeederFile == Producer) {
-        // Accept and discard late PCM while the daemon detects the last capture stop.
-        accepted = g_CaptureStreams == 0 || MicRingWrite(&g_Ring, Data, Len,
-            (ULONG)InterlockedCompareExchange(&g_PacketSize, 0, 0)) ? TRUE : FALSE;
+    if (MicProducerCurrent(g_FeederFile, Producer)) {
+        accepted = MicCaptureWrite(&g_Capture, Data, Len,
+            (ULONG)InterlockedCompareExchange(&g_PacketSize, 0, 0), Tagged) ? TRUE : FALSE;
     }
     KeReleaseSpinLock(&g_Lock, irql);
     return accepted;
@@ -65,7 +64,7 @@ VOID MicPipeCaptureStarted(VOID)
 {
     KIRQL irql;
     KeAcquireSpinLock(&g_Lock, &irql);
-    if (g_CaptureStreams++ == 0) MicRingFlush(&g_Ring);
+    MicCaptureChange(&g_Capture, true);
     KeReleaseSpinLock(&g_Lock, irql);
 }
 
@@ -73,7 +72,7 @@ VOID MicPipeCaptureStopped(VOID)
 {
     KIRQL irql;
     KeAcquireSpinLock(&g_Lock, &irql);
-    if (g_CaptureStreams != 0 && --g_CaptureStreams == 0) MicRingFlush(&g_Ring);
+    MicCaptureChange(&g_Capture, false);
     KeReleaseSpinLock(&g_Lock, irql);
 }
 
@@ -85,7 +84,7 @@ VOID MicPipeRead(_Out_writes_bytes_(Len) PVOID Out, _In_ ULONG Len)
     if (g_Inited) {
         KIRQL irql;
         KeAcquireSpinLock(&g_Lock, &irql);
-        taken = MicRingTake(&g_Ring, Out, Len);
+        taken = MicRingTake(&g_Capture.Ring, Out, Len);
         KeReleaseSpinLock(&g_Lock, irql);
     }
     // Zero-fill outside the lock; only copying the bounded ring needs serialization.
@@ -105,7 +104,7 @@ static VOID MicPipe_EvtFileCreate(WDFDEVICE Device, WDFREQUEST Request, WDFFILEO
     if (Device != g_ControlDevice) {
         status = STATUS_DELETE_PENDING;
     } else if (g_FeederFile == NULL) {
-        MicRingFlush(&g_Ring);
+        MicRingFlush(&g_Capture.Ring);
         g_FeederFile = FileObject;
         status = STATUS_SUCCESS;
     }
@@ -120,7 +119,7 @@ static VOID MicPipe_EvtFileCleanup(WDFFILEOBJECT FileObject)
     KeAcquireSpinLock(&g_Lock, &irql);
     if (g_FeederFile == FileObject) {
         g_FeederFile = NULL;
-        MicRingFlush(&g_Ring);
+        MicRingFlush(&g_Capture.Ring);
     }
     KeReleaseSpinLock(&g_Lock, irql);
 }
@@ -136,11 +135,12 @@ static VOID MicPipe_EvtIoDeviceControl(
     const MicRequestKind kind = MicValidateRequest(IoControlCode, InputBufferLength, OutputBufferLength);
     if (kind == MicRequestKind::BadSize) {
         status = STATUS_INVALID_BUFFER_SIZE;
-    } else if (kind == MicRequestKind::Write) {
+    } else if (kind == MicRequestKind::Write || kind == MicRequestKind::WriteForCapture) {
         PVOID buf = NULL;
         status = WdfRequestRetrieveInputBuffer(Request, InputBufferLength, &buf, NULL);
         if (NT_SUCCESS(status)) {
-            status = MicPipeWrite(buf, (ULONG)InputBufferLength, WdfRequestGetFileObject(Request))
+            status = MicPipeWrite(buf, (ULONG)InputBufferLength, WdfRequestGetFileObject(Request),
+                kind == MicRequestKind::WriteForCapture)
                 ? STATUS_SUCCESS : STATUS_FILE_CLOSED;
             // METHOD_BUFFERED reports output bytes, not consumed input bytes.
             // WRITE_PCM has no output buffer.
@@ -151,21 +151,17 @@ static VOID MicPipe_EvtIoDeviceControl(
         if (NT_SUCCESS(status)) {
             KIRQL irql;
             KeAcquireSpinLock(&g_Lock, &irql);
-            ((ULONG*)buf)[0] = (ULONG)InterlockedCompareExchange(&g_ReadTick, 0, 0);
-            if (OutputBufferLength >= 2 * sizeof(ULONG)) {
-                ((ULONG*)buf)[1] = g_CaptureStreams;
-                info = 2 * sizeof(ULONG);
-            } else {
-                info = sizeof(ULONG);
-            }
+            info = MicCaptureStatus(&g_Capture, (ULONG)InterlockedCompareExchange(&g_ReadTick, 0, 0),
+                buf, OutputBufferLength, g_FeederFile, WdfRequestGetFileObject(Request));
+            if (!info) status = STATUS_FILE_CLOSED;
             KeReleaseSpinLock(&g_Lock, irql);
         }
     } else if (kind == MicRequestKind::Flush) {
         KIRQL irql;
         KeAcquireSpinLock(&g_Lock, &irql);
         status = STATUS_FILE_CLOSED;
-        if (g_FeederFile != NULL && g_FeederFile == WdfRequestGetFileObject(Request)) {
-            MicRingFlush(&g_Ring);
+        if (MicProducerCurrent(g_FeederFile, WdfRequestGetFileObject(Request))) {
+            MicRingFlush(&g_Capture.Ring);
             status = STATUS_SUCCESS;
         }
         KeReleaseSpinLock(&g_Lock, irql);
@@ -195,7 +191,8 @@ VOID MicPipeControlSddl(WDFDRIVER Driver, PWCHAR Buffer, size_t Characters)
 
 NTSTATUS MicPipeCreateControlDevice(_In_ WDFDEVICE Parent)
 {
-    if (g_ControlDevice != NULL) return STATUS_SUCCESS;
+    if (g_ControlDevice != NULL)
+        return g_ControlOwner == Parent ? STATUS_SUCCESS : STATUS_OBJECT_NAME_COLLISION;
     WCHAR sddlBuffer[192];
     MicPipeControlSddl(WdfDeviceGetDriver(Parent), sddlBuffer, RTL_NUMBER_OF(sddlBuffer));
     UNICODE_STRING sddl;
@@ -257,7 +254,7 @@ VOID MicPipeDeleteControlDevice(_In_ WDFDEVICE Parent)
     g_ControlDevice = NULL;
     g_ControlOwner = NULL;
     g_FeederFile = NULL;
-    MicRingFlush(&g_Ring);
+    MicRingFlush(&g_Capture.Ring);
     KeReleaseSpinLock(&g_Lock, irql);
     // File cleanup can acquire the same lock. KMDF control devices must be
     // deleted explicitly at PASSIVE_LEVEL when their PnP owner is removed.

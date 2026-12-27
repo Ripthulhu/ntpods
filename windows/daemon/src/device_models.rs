@@ -34,6 +34,10 @@ pub fn find(model: &str) -> Option<&'static Profile> {
         })
 }
 
+pub(crate) fn pro_three_9b47(model: &str, firmware: &str) -> bool {
+    matches!(model, "A3063" | "A3064" | "A3065") && firmware == "9B47"
+}
+
 pub fn firmware_major(firmware: &str) -> u32 {
     let firmware = firmware.trim();
     let digits = firmware.bytes().take_while(u8::is_ascii_digit).count();
@@ -80,7 +84,15 @@ pub fn heart_rate(s: &Snapshot) -> bool {
 }
 
 pub fn head_tracking(s: &Snapshot) -> bool {
-    find(&s.model).is_some_and(|p| p.head_tracking) && firmware_major(&s.firmware) > 0
+    find(&s.model).is_some_and(|p| p.head_tracking)
+        && (remote_motion(&s.model) || firmware_major(&s.firmware) > 0)
+}
+
+pub fn remote_motion(model: &str) -> bool {
+    matches!(
+        model.trim().to_ascii_uppercase().as_str(),
+        "A2564" | "A2565"
+    )
 }
 
 pub fn hearing_aid(s: &Snapshot) -> bool {
@@ -127,7 +139,6 @@ pub fn control(s: &Snapshot, id: u8, value: u32) -> bool {
                 | 0x17
                 | 0x18
                 | 0x1A
-                | 0x1B
                 | 0x1F
                 | 0x23
                 | 0x24
@@ -141,7 +152,7 @@ pub fn control(s: &Snapshot, id: u8, value: u32) -> bool {
     }
     if id == 0x16
         && profile.is_some_and(|p| !p.listening)
-        && (value & 0xFF == 1 || (value >> 8) & 0xFF == 1)
+        && (value & 0xFF == 5 || (value >> 8) & 0xFF == 5)
     {
         return false;
     }
@@ -156,15 +167,24 @@ pub fn control(s: &Snapshot, id: u8, value: u32) -> bool {
     if id == 0x1A && ((value & 8 != 0 && !adaptive(s)) || (value & 1 != 0 && !allow_off(s))) {
         return false;
     }
-    if id == 0x2E && !adaptive(s) {
+    if id == 0x2E
+        && (!adaptive(s)
+            || s.anc_unconfirmed
+            || s.device_controls_pending.contains_key(&0x0D)
+            || s.device_controls.get(&0x0D) != Some(&4))
+    {
         return false;
     }
     if id == 0x35 && firmware_major(&s.firmware) < 8 {
         return false;
     }
-    s.device_controls.contains_key(&id)
-        || explicit_choice(s, id, value)
-        || (id == 0x34 && crate::device_settings::supports_silent_allow_off(&s.model))
+    match s.device_controls.get(&id) {
+        Some(raw) => crate::device_settings::current_control_value(id, *raw).is_some(),
+        None => {
+            explicit_choice(s, id, value)
+                || (id == 0x34 && crate::device_settings::supports_silent_allow_off(&s.model))
+        }
+    }
 }
 
 pub fn explicit_choice(s: &Snapshot, id: u8, value: u32) -> bool {
@@ -180,6 +200,114 @@ pub fn unreported_choice(s: &Snapshot, id: u8, value: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strength_and_hold_mask_follow_the_live_modes() {
+        let mut s = device("A3063", "9B47");
+        s.device_controls.insert(0x2E, 50);
+        assert!(!control(&s, 0x2E, 42));
+        s.device_controls.insert(0x0D, 4);
+        assert!(control(&s, 0x2E, 42));
+        s.anc_unconfirmed = true;
+        assert!(!control(&s, 0x2E, 42));
+        s.anc_unconfirmed = false;
+        s.device_controls_pending.insert(0x0D, 3);
+        assert!(!control(&s, 0x2E, 42));
+        s.device_controls.insert(0x1A, 7);
+        s.allow_off_requested = Some(false);
+        assert!(control(&s, 0x1A, 14));
+        assert!(!control(&s, 0x1A, 15));
+        assert!(!control(&s, 0x1A, 8));
+    }
+
+    #[test]
+    fn smart_routing_requires_its_own_current_report() {
+        for (model, supported) in [
+            ("A3063", true),
+            ("A2032", true),
+            ("A2096", true),
+            ("A1523", false),
+            ("unknown", false),
+        ] {
+            let mut s = device(model, "9B47");
+            s.device_controls.insert(0x36, 1);
+            assert!(!control(&s, 0x20, 1));
+            s.device_controls.insert(0x20, 0x0101);
+            assert!(!control(&s, 0x20, 1));
+            s.device_controls.insert(0x20, 2);
+            assert_eq!(control(&s, 0x20, 1), supported, "{model}");
+            assert_eq!(control(&s, 0x20, 2), supported, "{model}");
+            assert!(!control(&s, 0x20, 3));
+        }
+    }
+
+    #[test]
+    fn single_bud_anc_requires_a_known_compatible_pair_and_a_valid_report() {
+        for (model, supported) in [
+            ("A3063", true),
+            ("A2096", false),
+            ("A3053", false),
+            ("unknown", false),
+        ] {
+            let mut s = device(model, "9B47");
+            assert!(!control(&s, 0x1B, 1));
+            s.device_controls.insert(0x1B, 2);
+            assert_eq!(control(&s, 0x1B, 1), supported, "{model}");
+            s.device_controls.insert(0x1B, 3);
+            assert!(!control(&s, 0x1B, 1));
+        }
+    }
+
+    #[test]
+    fn en352_needs_a_pro_three_and_a_boolean_report() {
+        for model in ["A3063", "A3064", "A3065", "A3047", "A3454", "unknown"] {
+            let mut s = device(model, "9B47");
+            let supported = matches!(model, "A3063" | "A3064" | "A3065");
+            assert!(!control(&s, 0x37, 1));
+            for raw in [0, 3, 0x101, 2, 1] {
+                s.device_controls.insert(0x37, raw);
+                for value in [0, 1, 2, 3] {
+                    assert_eq!(
+                        control(&s, 0x37, value),
+                        supported && matches!(raw, 1 | 2) && matches!(value, 1 | 2)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gain_swipe_needs_a_supported_model_and_a_current_boolean_report() {
+        for model in ["A2931", "A3047", "A3063", "A2084", "A3053", "unknown"] {
+            let mut s = device(model, "9B47");
+            assert!(!control(&s, 0x2F, 1));
+            s.device_controls.insert(0x2F, 0x101);
+            assert!(!control(&s, 0x2F, 1));
+            s.device_controls.insert(0x2F, 2);
+            assert_eq!(control(&s, 0x2F, 1), hearing_aid(&s));
+            assert_eq!(control(&s, 0x2F, 2), hearing_aid(&s));
+            assert!(!control(&s, 0x2F, 0));
+            assert!(!control(&s, 0x2F, 3));
+        }
+    }
+
+    #[test]
+    fn opaque_reports_block_legacy_writes_even_for_explicit_unreported_choices() {
+        let mut s = device("A3063", "9A348");
+        s.device_controls.insert(0x24, 0x00022301);
+        assert!(!control(&s, 0x24, 0x0200));
+        assert!(!control(&s, 0x24, 0x0300));
+        s.device_controls.insert(0x23, 3);
+        assert!(!control(&s, 0x23, 1));
+        assert!(!unreported_choice(&s, 0x23, 1));
+        s.device_controls.insert(0x16, 0x01050501);
+        assert!(control(&s, 0x16, 0x0105));
+        s.device_controls.insert(0x16, 0x01050500);
+        assert!(!control(&s, 0x16, 0x0105));
+        s.device_controls.remove(&0x23);
+        assert!(unreported_choice(&s, 0x23, 1));
+    }
+
     #[test]
     fn firmware_gates_reject_internal_and_unrecognized_versions() {
         for (value, major) in [
@@ -384,8 +512,9 @@ mod tests {
         assert!(!control(&device("A2698", "7B19"), 0x0D, 1));
         assert!(!control(&device("A2698", ""), 0x0D, 1));
         let mut s = device("A3053", "9A348");
-        s.device_controls.insert(0x16, 0x0505);
-        assert!(control(&s, 0x16, 0x0505));
+        s.device_controls.insert(0x16, 0x0101);
+        assert!(control(&s, 0x16, 0x0101));
+        assert!(!control(&s, 0x16, 0x0505));
         assert!(!control(&s, 0x16, 0x0105));
         assert!(!control(&s, 0x16, 0x0501));
     }
@@ -396,6 +525,7 @@ mod tests {
             serde_json::from_str(include_str!("../../device-models.json")).unwrap();
         let mut models = std::collections::BTreeSet::new();
         for p in profiles {
+            assert_eq!(p.controls.contains(&0x2F), p.hearing_aid);
             for model in p.models {
                 assert!(models.insert(model));
             }
@@ -406,5 +536,16 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn remote_hid_airpods3_requires_model_identity_but_not_a_public_firmware_name() {
+        for model in ["A2564", "A2565", " a2564 "] {
+            assert!(remote_motion(model));
+            assert!(head_tracking(&device(model, "Internal")));
+        }
+        assert!(!remote_motion("A3063"));
+        assert!(!head_tracking(&device("A3063", "Internal")));
+        assert!(!head_tracking(&device("unknown", "9A348")));
     }
 }

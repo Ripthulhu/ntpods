@@ -8,10 +8,9 @@ use windows_sys::Win32::NetworkManagement::WiFi::{
     wlan_interface_state_ad_hoc_network_formed, wlan_interface_state_associating,
     wlan_interface_state_authenticating, wlan_interface_state_connected,
     wlan_interface_state_disconnected, wlan_interface_state_disconnecting,
-    wlan_interface_state_discovering, wlan_interface_state_not_ready,
-    wlan_intf_opcode_interface_state, WlanCloseHandle, WlanEnumInterfaces, WlanFreeMemory,
-    WlanOpenHandle, WlanQueryInterface, WLAN_INTERFACE_INFO, WLAN_INTERFACE_INFO_LIST,
-    WLAN_INTF_OPCODE, WLAN_RATE_SET,
+    wlan_interface_state_discovering, wlan_interface_state_not_ready, WlanCloseHandle,
+    WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle, WlanQueryInterface, WLAN_INTERFACE_INFO,
+    WLAN_INTERFACE_INFO_LIST, WLAN_INTF_OPCODE, WLAN_RATE_SET,
 };
 
 // SDK 10.0.26100 wlanapi.h; windows-sys 0.59 predates this location-free query.
@@ -125,9 +124,9 @@ fn any_24ghz(results: impl IntoIterator<Item = io::Result<bool>>) -> io::Result<
 }
 
 #[allow(non_upper_case_globals)]
-fn connected(state: i32) -> io::Result<bool> {
+fn interface_24ghz(state: i32, quality: impl FnOnce() -> io::Result<bool>) -> io::Result<bool> {
     match state {
-        wlan_interface_state_connected | wlan_interface_state_ad_hoc_network_formed => Ok(true),
+        wlan_interface_state_connected | wlan_interface_state_ad_hoc_network_formed => quality(),
         wlan_interface_state_not_ready | wlan_interface_state_disconnected => Ok(false),
         wlan_interface_state_disconnecting
         | wlan_interface_state_associating
@@ -141,14 +140,14 @@ fn connected(state: i32) -> io::Result<bool> {
 }
 
 impl Client {
-    fn query(&self, interface: &GUID, opcode: WLAN_INTF_OPCODE) -> io::Result<(Allocation, usize)> {
+    fn quality_24ghz(&self, interface: &GUID) -> io::Result<bool> {
         let mut size = 0;
         let mut allocation = Allocation(ptr::null_mut());
         let result = unsafe {
             WlanQueryInterface(
                 self.0,
                 interface,
-                opcode,
+                REALTIME_CONNECTION_QUALITY,
                 ptr::null(),
                 &mut size,
                 &mut allocation.0,
@@ -164,21 +163,10 @@ impl Client {
         {
             return Err(invalid("Invalid Wi-Fi query allocation"));
         }
-        Ok((allocation, size as usize))
-    }
-
-    fn connected_24ghz(&self, interface: &GUID) -> io::Result<bool> {
-        let (state, size) = self.query(interface, wlan_intf_opcode_interface_state)?;
-        if size != size_of::<i32>() {
-            return Err(invalid("Invalid Wi-Fi interface state size"));
-        }
-        let state = unsafe { ptr::read_unaligned(state.0.cast::<i32>()) };
-        if !connected(state)? {
-            return Ok(false);
-        }
-        let (quality, size) = self.query(interface, REALTIME_CONNECTION_QUALITY)?;
         // This query describes connected links, never cached or nearby access points.
-        quality_24ghz(unsafe { std::slice::from_raw_parts(quality.0.cast::<u8>(), size) })
+        quality_24ghz(unsafe {
+            std::slice::from_raw_parts(allocation.0.cast::<u8>(), size as usize)
+        })
     }
 }
 
@@ -217,7 +205,10 @@ pub(super) fn connected_24ghz() -> io::Result<bool> {
     };
     any_24ghz((0..count).map(|index| {
         let interface = unsafe { ptr::read_unaligned(entries.add(index)) };
-        client.connected_24ghz(&interface.InterfaceGuid)
+        // Enumeration already supplies the state. Avoid another synchronous WLAN call at Start.
+        interface_24ghz(interface.isState, || {
+            client.quality_24ghz(&interface.InterfaceGuid)
+        })
     }))
 }
 
@@ -322,21 +313,23 @@ mod tests {
     }
 
     #[test]
-    fn transitions_do_not_claim_that_wifi_left_the_24ghz_band() {
+    fn only_associated_interfaces_query_quality_and_transitions_remain_unknown() {
         for associated in [
             wlan_interface_state_connected,
             wlan_interface_state_ad_hoc_network_formed,
         ] {
-            assert!(connected(associated).unwrap());
+            assert!(interface_24ghz(associated, || Ok(true)).unwrap());
+            assert!(!interface_24ghz(associated, || Ok(false)).unwrap());
+            assert!(interface_24ghz(associated, || Err(invalid("lost connection"))).is_err());
         }
         for inactive in [
             wlan_interface_state_not_ready,
             wlan_interface_state_disconnected,
         ] {
-            assert!(!connected(inactive).unwrap());
+            assert!(!interface_24ghz(inactive, || panic!("inactive")).unwrap());
         }
         for unknown in [-1, 3, 5, 6, 7, 8] {
-            assert!(connected(unknown).is_err());
+            assert!(interface_24ghz(unknown, || panic!("unstable")).is_err());
         }
     }
 }

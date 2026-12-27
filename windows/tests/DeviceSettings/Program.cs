@@ -10,18 +10,28 @@ static void Check(bool condition, string message)
 }
 
 UiInteractionChecks.Run(Check);
+AppleNavigationChecks.Run(Check);
 AppSettingsChecks.Run(Check);
 PairingChecks.Run(Check);
 PairingArtworkChecks.Run(Check);
 HeadTrackingChecks.Run(Check);
+SpeakerMapLabelChecks.Run(Check);
+SpeakerSelectionChecks.Run(Check);
+SpatialRoomChecks.Run(Check);
+StemShortcutChecks.Run(Check);
 ModelCompatibilityChecks.Run(Check);
 MicrophoneNotificationChecks.Run(Check);
 PlaybackModeChecks.Run(Check);
 CompanionChecks.Run(Check);
+CompanionSetupChecks.Run(Check);
+CompanionPairingChecks.Run(Check);
 TransparencyChecks.Run(Check);
+AccommodationsEditChecks.Run(Check);
 HearingAidChecks.Run(Check);
 DongleHealthChecks.Run(Check);
+SelectedDeviceChecks.Run(Check);
 HardwareDiagnosticsChecks.Run(Check);
+ReceiverHistoryChecks.Run(Check);
 IslandTakeoverChecks.Run(Check);
 IslandBatteryChecks.Run(Check);
 NearbyFinderChecks.Run(Check);
@@ -31,50 +41,7 @@ CaseInformationChecks.Run(Check);
 Check(AppVersion.Read(typeof(AppVersion).Assembly) == "v0.2.18",
     "About must display the release file version, not the fixed 0.2.0 assembly version.");
 
-var recommended = new Equalizer { Mode = 1, Low = 50, Mid = 50, High = 50 };
-var custom = new Equalizer { Mode = 2, Low = 20, Mid = 60, High = 100 };
-var snapshot = new Snapshot { Connected = true, Eq = recommended };
-var edit = new EqualizerEditState();
-
-edit.Edit();
-edit.Update(snapshot, available: true);
-Check(edit.Dirty, "Battery or other state updates must preserve an unsubmitted EQ edit.");
-edit.Update(new Snapshot(), available: false);
-Check(!edit.Dirty && edit.Requested is null, "Disconnect must discard a previous session's EQ draft.");
-edit.Update(snapshot, available: true);
-Check(!edit.Dirty, "Reconnect must begin with device state, not revive the discarded draft.");
-
-edit.Begin(custom);
-edit.Update(snapshot, available: true);
-Check(edit.Requested == custom && !edit.Dirty, "Old confirmed EQ must not acknowledge a different request.");
-edit.Update(new Snapshot { Connected = true, Eq = custom }, available: true);
-Check(edit.Requested is null, "A matching readback must complete a request even without a pending snapshot.");
-
-edit.Begin(custom);
-edit.Update(new Snapshot { Connected = true, Eq = recommended, EqPending = custom }, available: true);
-Check(edit.Requested is null, "Daemon pending state takes over from the local send latch.");
-
-edit.Begin(custom);
-edit.Update(new Snapshot { Connected = true, Eq = recommended, DeviceSettingsError = "Send failed." }, available: true);
-Check(edit.Requested is null, "An immediate send error must release the controls.");
-edit.Begin(custom);
-edit.Update(new Snapshot { Connected = true, Eq = recommended, DeviceSettingsError = "Send failed." }, available: true);
-Check(edit.Requested is null, "Repeating the same error must also release a retried request.");
-
-edit.Begin(custom);
-edit.Edit();
-edit.Update(new Snapshot { Connected = true, Eq = custom }, available: true);
-Check(edit.Dirty && edit.Requested is null, "An acknowledgement must preserve a newer unsent edit.");
-edit.Update(new Snapshot { Connected = true, LinkStale = true, Eq = custom }, available: false);
-Check(!edit.Dirty && edit.Requested is null, "A stale connection invalidates unsent edits as well as requests.");
-edit.Begin(custom);
-edit.Update(snapshot, available: false);
-Check(edit.Requested is null, "Losing availability while sending cancels the local request.");
-
-edit.Begin(custom);
-edit.EndRequest();
-Check(edit.Requested is null, "The UI timeout must release a request without requiring another snapshot.");
-Check(snapshot.Eq == recommended, "Ending a request must never replace confirmed device state.");
+LiveSettingsChecks.Run(Check);
 
 const byte toneVolume = 0x1F;
 var controls = new Snapshot { Connected = true, DeviceControls = new() { [toneVolume] = 0x5032 } };
@@ -93,13 +60,34 @@ controls.Connected = true;
 controls.DeviceControls.Clear();
 Check(!DeviceSettingStatus.CanChange(controls, toneVolume), "An unreported setting stays disabled.");
 
+var rawControls = new Snapshot { Connected = true, Model = "A3063", Firmware = "9A348",
+    DeviceControls = new() { [0x24] = 0x00022301, [0x16] = 0x01050501, [0x23] = 3, [0x28] = 0x0101 } };
+foreach (byte id in new byte[] { 0x24, 0x23, 0x28 })
+    Check(!DeviceSettingStatus.Available(rawControls, id) && !DeviceSettingStatus.CanChange(rawControls, id) &&
+        !DeviceSettingStatus.CanChoose(rawControls, id) && !DeviceSettingStatus.CanEdit(rawControls, id) &&
+        DeviceSettingStatus.DisplayValue(rawControls, id) is null &&
+        DeviceSettingStatus.Text(rawControls, id) == Localize.Get("DeviceSetting.Unknown"),
+        $"Opaque {id:X2} reports stay read-only and cannot fall back to an unreported choice.");
+Check(rawControls.DeviceControls[0x24] == 0x00022301 && rawControls.DeviceControls[0x16] == 0x01050501,
+    "Interpreting reports must preserve every raw device value byte.");
+Check(DeviceSettingStatus.CanEdit(rawControls, 0x16) && DeviceSettingStatus.DisplayValue(rawControls, 0x16) == 0x0501,
+    "A hold report with previous actions exposes only its current actions to the editor.");
+var rawHoldEdit = new LiveSettingEdit<LiveControlValue>();
+rawHoldEdit.Update("board", true, new(0x0505), null, null);
+rawHoldEdit.Edit(new(0x0501));
+Check(rawHoldEdit.Take()?.Value == 0x0501, "Hold writes must omit previous-action bytes.");
+rawHoldEdit.Update("board", true, new(DeviceSettingStatus.CurrentValue(0x16, rawControls.DeviceControls[0x16])!.Value), null, null);
+Check(rawHoldEdit.Requested is null, "The current hold actions confirm a live edit despite previous-action bytes.");
+rawControls.DeviceControls[0x16] = 0x01050500;
+Check(!DeviceSettingStatus.CanEdit(rawControls, 0x16), "Unknown current hold actions must not enable a legacy write.");
+
 var defaultSwipe = new Snapshot { Connected = true, Model = "A3063", DeviceControls = new() { [0x23] = 0 } };
 Check(DeviceSettingStatus.Available(defaultSwipe, 0x23) && DeviceSettingStatus.CanChange(defaultSwipe, 0x23) &&
     DeviceSettingStatus.DisplayValue(defaultSwipe, 0x23) == 0,
     "A reported Default swipe duration is zero, not a missing setting.");
 
 var unreported = new Snapshot { Connected = true, Model = "A3063", Firmware = "9A348" };
-foreach (byte id in new byte[] { 0x01, 0x0A, 0x16, 0x1A, 0x23, 0x31, 0x40 })
+foreach (byte id in new byte[] { 0x01, 0x0A, 0x16, 0x1A, 0x23 })
     Check(DeviceSettingStatus.CanChoose(unreported, id) && !DeviceSettingStatus.Available(unreported, id) &&
         DeviceSettingStatus.DisplayValue(unreported, id) is null,
         $"Known Pro 3 setting {id:X2} can be explicitly chosen without pretending it was reported.");
@@ -121,6 +109,20 @@ Check(DeviceSettingStatus.DisplayValue(earDetection, 0x0A) == 2,
 earDetection.DeviceControlsRequested.Clear();
 Check(DeviceSettingStatus.DisplayValue(earDetection, 0x0A) is null,
     "Host auto-pause must not invent an ear detection setting.");
+foreach (byte id in new byte[] { 0x31, 0x40 })
+{
+    var pair = new Snapshot { Connected = true, Model = "A3063", Firmware = "9B47" };
+    pair.DeviceControlsRequested[id] = 1;
+    Check(!DeviceSettingStatus.ShowRow(pair, id) && !DeviceSettingStatus.CanEdit(pair, id),
+        "A cached request cannot unlock a case sound control.");
+    pair.DeviceControls[id] = 101;
+    Check(!DeviceSettingStatus.ShowRow(pair, id), "An invalid reading cannot unlock case controls.");
+    pair.DeviceControls[id] = id == 0x31 ? 2u : 0u;
+    Check(DeviceSettingStatus.ShowRow(pair, id) && DeviceSettingStatus.CanEdit(pair, id),
+        "Reported Off or minimum case volume remains editable.");
+    pair.LinkStale = true;
+    Check(!DeviceSettingStatus.ShowRow(pair, id), "A stale link cannot advertise case controls.");
+}
 unreported.DeviceControlsRequested[0x31] = 1;
 Check(!DeviceSettingStatus.Available(unreported, 0x31) && DeviceSettingStatus.DisplayValue(unreported, 0x31) == 1 &&
     DeviceSettingStatus.Text(unreported, 0x31) == Localize.Get("DeviceSetting.Sent"),
@@ -336,6 +338,43 @@ battery.Battery = new Battery();
 Check(!BatteryPresentation.HasData(battery) && BatteryPresentation.FreshnessText(battery) == "Tray_NoBatteryData",
     "Freshness metadata without a level must not manufacture a battery readout.");
 Console.WriteLine("Battery freshness and nearby presentation checks passed.");
+
+var audioConnection = new Snapshot
+{
+    Connected = true, PlaybackMode = "aac_eld", PlaybackState = "disconnected",
+    BatterySource = "aap", Battery = new Battery { Left = 97, Right = 96, Case = 61 }
+};
+Check(BatteryPresentation.StatusKey(audioConnection) == "Status_Disconnected" && audioConnection.Connected &&
+    BatteryPresentation.Reading(audioConnection, BatteryPart.Left, true) == 97 &&
+    BatteryPresentation.Reading(audioConnection, BatteryPart.Right, true) == 96 &&
+    BatteryPresentation.Reading(audioConnection, BatteryPart.Case, true) == 61,
+    "A control-only connection must retain batteries without claiming audio is connected.");
+audioConnection.BatteryLive = true;
+Check(BatteryPresentation.StatusKey(audioConnection) == "Battery.Nearby",
+    "Fresh batteries without audio must use the existing nearby status.");
+audioConnection.Battery.CaseCharging = true;
+Check(BatteryPresentation.StatusKey(audioConnection) == "Battery.NearbyCharging",
+    "Fresh charging batteries without audio must retain the nearby charging status.");
+foreach (string state in new[] { "starting", "stopping" })
+{
+    audioConnection.PlaybackState = state;
+    Check(BatteryPresentation.StatusKey(audioConnection) == "Status_Connecting",
+        "Playback transitions must show connecting instead of connected or nearby.");
+}
+audioConnection.LinkStale = true;
+Check(BatteryPresentation.StatusKey(audioConnection) == "Status_ControlUnavailable",
+    "Stale controls must retain the repair status during an audio transition.");
+audioConnection.LinkStale = false;
+audioConnection.PlaybackState = "ready";
+Check(BatteryPresentation.StatusKey(audioConnection) == "Battery.NearbyCharging",
+    "Playback state alone cannot claim that the selected audio output is ready.");
+audioConnection.AudioOutputReady = true;
+Check(BatteryPresentation.StatusKey(audioConnection) == "Status_Connected",
+    "Confirmed audio readiness must replace nearby or transitional status.");
+audioConnection.LinkStale = true;
+Check(BatteryPresentation.StatusKey(audioConnection) == "Status_ControlUnavailable",
+    "Audio readiness must not hide stale controls that need repair.");
+Console.WriteLine("Audio connection presentation checks passed.");
 
 var presence = new NTPods.WinUI.Popup.IslandPresence();
 var presenceState = new Snapshot { Connected = true, AudioOutputReady = true };

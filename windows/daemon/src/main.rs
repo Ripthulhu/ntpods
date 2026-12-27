@@ -7,15 +7,24 @@
 
 mod a2dp;
 mod aap;
+mod accommodations;
+mod accommodations_control;
 mod atomic_file;
 mod att_settings;
 mod battery_ble;
+mod battery_health;
 mod bt;
 mod capabilities;
+mod case_awake;
+mod case_group;
 mod case_return;
+mod case_signal;
+mod case_wake;
+mod charge_to_full;
 mod companion;
 mod companion_prefs;
 mod connection_request;
+mod daemon_log;
 mod device_models;
 mod device_settings;
 mod devnode;
@@ -25,6 +34,7 @@ mod dongle;
 mod dongle_hid;
 mod dongle_protocol;
 mod dongle_rpc;
+mod dongle_routing;
 mod dongle_features;
 mod dongle_health;
 #[cfg(test)]
@@ -49,6 +59,7 @@ mod hr;
 mod hrdb;
 mod ipc_server;
 mod le;
+mod manual_disconnect;
 mod media;
 mod mic_lifecycle;
 mod micpipe;
@@ -59,8 +70,13 @@ mod plexamp;
 mod rename;
 mod rtbuddy;
 mod security;
+mod settings_read;
+mod spatial_settings;
+mod stems;
 mod transparency;
 mod volume;
+#[cfg(feature = "experimental-playback")]
+mod wx_host;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
@@ -116,22 +132,7 @@ fn log(s: &str) {
 }
 
 #[cfg(not(test))]
-fn log(s: &str) {
-    use std::io::Write;
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(utc_timestamp)
-        .unwrap_or_default();
-    if let Ok(la) = std::env::var("LOCALAPPDATA") {
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(format!("{la}\\NTPods\\daemon.log"))
-        {
-            let _ = writeln!(f, "{ts} {s}");
-        }
-    }
-}
+use daemon_log::log;
 
 fn battery_text(b: &ntpods_ipc::Battery, connected: bool) -> String {
     if !connected {
@@ -188,6 +189,7 @@ struct Ctx {
     battery_cache: Arc<Mutex<battery_ble::Cache>>,
     case_battery_cache: Arc<Mutex<battery_ble::CaseCache>>,
     settings_pending: Arc<Mutex<device_settings::PendingSettings>>,
+    charge_requests: Arc<Mutex<charge_to_full::Requests>>,
     settings_write: Arc<Mutex<()>>,
     mic_preference: Arc<Mutex<()>>,
     #[cfg(feature = "experimental-playback")]
@@ -202,11 +204,15 @@ struct Ctx {
     case_observed_tick: Arc<AtomicU64>,
     hr_commands: Arc<Mutex<()>>,
     hr_generation: Arc<AtomicU64>,
+    spatial: Arc<spatial_settings::Settings>,
     head_tracking: Arc<Mutex<head_tracking::Tracker>>,
     nearby_finder: Arc<Mutex<nearby_finder::Finder>>,
     nearby_last_heard_tick: Arc<AtomicU64>,
+    case_last_heard_tick: Arc<AtomicU64>,
+    case_awake_done: Arc<AtomicBool>,
     auto_pause: Arc<Mutex<media::AutoPausePolicy>>,
     hr_db: hrdb::HrDb,
+    state_publication: Arc<Mutex<()>>,
     clients: Arc<Mutex<Vec<ClientTx>>>,
     driver_cell: Arc<Mutex<Option<driver::Driver>>>,
     shared_driver: Arc<driver::Shared>,
@@ -215,6 +221,7 @@ struct Ctx {
     capture_active: Arc<AtomicBool>,
     shutting_down: Arc<AtomicBool>,
     receiver_done: Arc<AtomicBool>,
+    wx_host_done: Arc<AtomicBool>,
     playback_done: Arc<AtomicBool>,
     shutdown_cleanup_failed: Arc<AtomicBool>,
     auto_mode: Arc<AtomicBool>,
@@ -231,12 +238,17 @@ struct Ctx {
     /// Connection intent and generation, shared with asynchronous workers.
     connect_requested: Arc<ConnectionRequest>,
     case_return: Arc<Mutex<case_return::CaseReturn>>,
+    case_wake: Arc<Mutex<case_wake::Wake>>,
+    manual_disconnect: Arc<Mutex<manual_disconnect::ManualDisconnect>>,
     paired_target: Arc<Mutex<Option<PairedTarget>>>,
     /// Repair request consumed by `run_receiver` to reopen AAP and ATT after cleanup.
     wants_reconnect: Arc<AtomicBool>,
     /// Consumed by the receiver; unlike repair, this must never stop a capture.
     wants_settings_refresh: Arc<Mutex<Option<SettingsRefresh>>>,
     hearing_confirmation: Arc<Mutex<Option<HearingConfirmation>>>,
+    accommodations_confirmation: Arc<Mutex<Option<HearingConfirmation>>>,
+    accommodations_edits: Arc<Mutex<accommodations_control::Edits>>,
+    automatic_settings: Arc<Mutex<settings_read::Initialization>>,
     pipe: Arc<micpipe::MicPipeCell>,
     /// Shared so disabling Conversation Awareness can restore volume without an end event.
     conv_duck: Arc<Mutex<volume::ConvDuck>>,
@@ -252,12 +264,45 @@ struct Ctx {
 }
 
 impl Ctx {
+    fn manually_disconnected(&self, address: u64) -> bool {
+        self.manual_disconnect.lock().unwrap().blocked(address)
+    }
+
+    fn save_disconnect(&self, address: u64, blocked: bool) {
+        if address != 0 && self.manual_disconnect.lock().unwrap().set(address, blocked).is_err() {
+            log("connection: could not persist the manual disconnect preference");
+            self.overlay("Could not save your connection choice for the next Windows session.");
+        }
+    }
+
     fn mac(&self) -> u64 {
         self.mac.load(Ordering::Acquire)
     }
     fn volume_target(&self) -> Option<u64> {
         let state = self.state.lock().unwrap();
         volume::output_address(state.playback_mode, self.mac())
+    }
+    fn change_volume(
+        &self,
+        device_id: Option<&str>,
+        change: impl FnOnce(Option<u64>) -> Option<String>,
+    ) {
+        let mut duck = self.conv_duck.lock().unwrap();
+        let target = {
+            // Pair selection updates the snapshot and MAC under this same lock.
+            let state = self.state.lock().unwrap();
+            if !command_targets_selected_pair(device_id, &state.device_id) {
+                return;
+            }
+            volume::output_address(state.playback_mode, self.mac())
+        };
+        duck.manual_override(change(target).as_deref());
+        drop(duck);
+        self.sync_volume();
+    }
+    fn finder_report_time(&self, stamp: Option<u64>) -> Option<nearby_finder::ReportTime> {
+        let tick = self.mic_clock.elapsed().as_millis() as u64;
+        nearby_finder::ReportTime::new(stamp, unix_millis(), tick)
     }
     fn nearby_scan_allowed(&self) -> bool {
         if self.shutting_down.load(Ordering::Acquire) {
@@ -284,15 +329,17 @@ impl Ctx {
         battery_ble::scan_allowed(permitted, connected, capture, uplink)
             && (permitted || self.mac() == 0 || !bt::is_connected(self.mac()))
     }
-    /// Slow writers coalesce consecutive head poses. Control events retain their ordering.
+    /// Slow writers coalesce raw motion and spatial poses separately between control events.
     fn send_event(&self, ev: &Event) {
         let bytes = to_line(ev).into_bytes();
         let mut clients = self.clients.lock().unwrap();
-        clients.retain_mut(|client| client.enqueue(&bytes, matches!(ev, Event::HeadTracking { .. })));
+        clients.retain_mut(|client| client.enqueue(&bytes, ev));
     }
 
     /// Broadcast the current state (with the live mic/auto flags folded in).
     fn push_state(&self) {
+        // Keep snapshots in capture order without holding state or blocking motion during encoding.
+        let _publication = self.state_publication.lock().unwrap();
         let (mode, stop_delay_secs, manual_active) = {
             let demand = self.mic_demand.lock().unwrap();
             (demand.mode, demand.stop_delay_secs, demand.manual_active)
@@ -308,13 +355,19 @@ impl Ctx {
             {
                 s.earbuds_in_case = None;
             }
-            let last_heard_tick = self.nearby_last_heard_tick.load(Ordering::Acquire);
-            if s.nearby_finder.active && last_heard_tick != 0 {
-                s.nearby_finder.last_heard_age_ms = Some(
-                    (self.mic_clock.elapsed().as_millis() as u64)
-                        .saturating_sub(last_heard_tick - 1),
-                );
-            }
+            let now_ms = self.mic_clock.elapsed().as_millis() as u64;
+            let refresh_signal = |signal: &mut ipc::NearbyFinderState, tick: &AtomicU64| {
+                let tick = tick.load(Ordering::Acquire);
+                if signal.active && tick != 0 {
+                    let age = now_ms.saturating_sub(tick - 1);
+                    signal.last_heard_age_ms = Some(age);
+                    if age > nearby_finder::MAX_AGE_MS {
+                        signal.trend = "unknown".into();
+                    }
+                }
+            };
+            refresh_signal(&mut s.nearby_finder, &self.nearby_last_heard_tick);
+            refresh_signal(&mut s.case_finder, &self.case_last_heard_tick);
             #[cfg(feature = "experimental-playback")]
             let native_address = playback::active_address();
             #[cfg(not(feature = "experimental-playback"))]
@@ -325,7 +378,7 @@ impl Ctx {
                 self.mac(),
                 s.audio_output_ready,
                 native_address,
-                self.connect_requested.explicit(),
+                self.connect_requested.audio_requested(),
             );
             s.mic_recording = s.mic_state == "capturing"
                 && self.mic_on.load(Ordering::Acquire)
@@ -334,15 +387,12 @@ impl Ctx {
             s.mic_stop_delay_secs = stop_delay_secs;
             s.mic_manual_active = manual_active;
             s.mic_capture_active = self.capture_active.load(Ordering::Acquire);
-            let (hearing_enabled, hearing_revision) = hearing::reported_state();
-            s.hearing_aid_enabled = if s.connected && !s.link_stale {
-                hearing_enabled
-            } else {
-                None
-            };
+            let (hearing_enabled, requested_mode, hearing_revision) = hearing::display_reported_state();
+            let live = s.connected && !s.link_stale;
+            s.hearing_aid_enabled = if live { hearing_enabled } else { None };
+            s.hearing_aid_requested = if live { requested_mode } else { None };
             s.hearing_aid_revision = hearing_revision;
             let hearing_modes = hearing::mode_state();
-            let live = s.connected && !s.link_stale;
             s.hearing_aid_enrolled = if live {
                 hearing_modes.hearing_enrolled
             } else {
@@ -355,12 +405,37 @@ impl Ctx {
             };
             s.media_assist_revision = hearing_modes.revision;
             s.media_assist_available = live && hearing::cached_pme_packet().is_some();
+            let accommodations = live.then(hearing::accommodations_report).and_then(Result::ok);
+            let received = live.then(hearing::accommodations_received).and_then(Result::ok);
+            s.headphone_accommodations = Some(accommodations_control::project(
+                s.headphone_accommodations.take(), hearing::session(), received.as_ref(), accommodations.as_ref()));
+            {
+                let mut edits = self.accommodations_edits.lock().unwrap();
+                if hearing_modes.hearing_enrolled == Some(false) || hearing_modes.hearing_enabled == Some(true)
+                    || hearing_modes.assist_enabled == Some(true) { edits.forget_source(); }
+                edits.project(live.then(|| accommodations_owner(self)),
+                    accommodations.as_ref(), s.headphone_accommodations.as_mut().unwrap());
+            }
+            let accommodations_idle = matches!(s.mic_state.as_str(), "idle" | "unavailable");
+            if let Some(accommodations) = &mut s.headphone_accommodations {
+                accommodations.editable &= !self.capture_active.load(Ordering::Acquire)
+                    && !self.mic_on.load(Ordering::Acquire)
+                    && accommodations_idle;
+            }
             if !s.connected || s.link_stale || !hearing::has_current_read() {
                 s.hearing_aid_settings = None;
             }
-            s.hearing_aid_editable =
-                s.hearing_aid_settings.is_some() && hearing::can_edit_current_read();
-            s.mic_available = self.pipe.is_open();
+            s.hearing_aid_editable = s.hearing_aid_settings.is_some()
+                && s.media_assist_enabled.is_some()
+                && requested_mode.is_none()
+                && hearing::can_edit_current_read();
+            s.hearing_aid_boost_requested = if s.hearing_aid_editable && s.hearing_aid_enabled == Some(true) {
+                hearing::boost_requested()
+            } else {
+                None
+            };
+            let mic_driver = self.pipe.availability();
+            s.mic_available = mic_driver.is_ok();
             if matches!(s.mic_state.as_str(), "idle" | "unavailable") {
                 s.mic_state = if s.mic_available {
                     "idle"
@@ -377,7 +452,16 @@ impl Ctx {
             self.case_battery_cache.lock().unwrap().restore(self.mac(), &mut s, unix_millis());
             battery_ble::refresh_live(&mut s, unix_millis());
             s.dev_name = self.dev_name.lock().unwrap().clone();
-            s.clone()
+            let mut snap = s.clone();
+            if mic_driver == Err(micpipe::DriverError::UpgradeRequired)
+                && snap.mic_error.is_none()
+                && device_models::microphone(&snap)
+            {
+                snap.mic_error = Some(
+                    "Update the microphone driver with the installer for this version of NTPods.".into(),
+                );
+            }
+            snap
         };
         self.send_event(&Event::State(snap));
     }
@@ -411,7 +495,7 @@ impl Ctx {
             mac,
             windows_ready,
             native_address,
-            self.connect_requested.explicit(),
+            self.connect_requested.audio_requested(),
         );
         let changed = {
             let mut s = self.state.lock().unwrap();
@@ -587,6 +671,7 @@ fn finish_audio_disconnect_after_hfp(ctx: &Ctx) -> bool {
                     apply_microphone_enabled(ctx, false);
                     persist_microphone_enabled(ctx, false);
                     ctx.user_disconnected.store(true, Ordering::Release);
+                    ctx.case_return.lock().unwrap().cancel();
                     ctx.connect_requested.store(false, Ordering::Release);
                     ctx.wants_reconnect.store(false, Ordering::Release);
                 },
@@ -709,6 +794,31 @@ fn silence_mic(ctx: &Ctx) {
     let _ = ctx.pipe.set_enabled(false);
 }
 
+fn receive_control_packet(
+    mic: &mut mic_lifecycle::Lifecycle,
+    pipe: &micpipe::MicPipeCell,
+    now: u64,
+    receive: impl FnOnce(u32) -> io::Result<usize>,
+) -> io::Result<(usize, u64)> {
+    // Zero asks the driver for its default timeout, so keep a 1 ms floor.
+    let wait = mic.wait_ms(now, 100).max(1);
+    // A recorder can close and reopen while the Bluetooth read is in flight.
+    let revision = pipe.capture_revision();
+    let result = receive(wait);
+    mic.observe_read(now, result.is_ok());
+    result.map(|n| (n, revision))
+}
+
+fn current_mic_packet(pipe: &micpipe::MicPipeCell, revision: u64, packet: &[u8]) -> bool {
+    aap::is_audio_packet(packet) && revision == pipe.capture_revision()
+}
+
+fn send_mic_stop(ctx: &Ctx, driver: &driver::Driver, mic: &mut mic_lifecycle::Lifecycle) -> bool {
+    let sent = driver.send(&aap::STOP_AUDIO).is_ok();
+    mic.stop_completed(ctx.mic_clock.elapsed().as_millis() as u64, sent);
+    sent
+}
+
 fn fail_mic_audio(
     ctx: &Ctx,
     driver: &driver::Driver,
@@ -719,7 +829,7 @@ fn fail_mic_audio(
 ) {
     silence_mic(ctx);
     mic.start_failed(now);
-    let _ = driver.send(&aap::STOP_AUDIO);
+    send_mic_stop(ctx, driver, mic);
     ctx.state.lock().unwrap().mic_error = Some("Microphone audio failed; capture stopped.".into());
     stats.finish(reason);
 }
@@ -881,9 +991,9 @@ fn persist_microphone_policy(ctx: &Ctx, preferences: String) {
     }
 }
 
-fn microphone_connection_allowed(state: &Snapshot, explicit: bool) -> bool {
+fn microphone_connection_allowed(state: &Snapshot, audio_requested: bool) -> bool {
     state.connected
-        && (explicit
+        && (audio_requested
             || (state.playback_mode == ipc::PlaybackMode::Windows && state.audio_output_ready))
 }
 
@@ -901,7 +1011,7 @@ fn manual_microphone_start_allowed(
         || diagnostic_controls::active(state)
     {
         Err("Hardware checks are being read")
-    } else if state.hearing_aid_pending {
+    } else if state.hearing_aid_pending || state.headphone_accommodations.as_ref().is_some_and(|s| s.pending) {
         Err("Hearing settings are changing")
     } else if !playback_allows_microphone(state) {
         Err("Playback is changing")
@@ -927,7 +1037,7 @@ fn toggle_microphone_manual(
     let (allowed, stream_active) = {
         let state = ctx.state.lock().unwrap();
         let connection_requested =
-            microphone_connection_allowed(&state, ctx.connect_requested.explicit())
+            microphone_connection_allowed(&state, ctx.connect_requested.audio_requested())
                 && !ctx.user_disconnected.load(Ordering::Acquire)
                 && !ctx.wants_reconnect.load(Ordering::Acquire)
                 && !ctx.shutting_down.load(Ordering::Acquire);
@@ -970,7 +1080,7 @@ fn toggle_microphone_manual(
 fn set_microphone_manual(ctx: &Ctx, active: bool, expected: Option<MicrophoneRequest>) {
     let connected = {
         let state = ctx.state.lock().unwrap();
-        microphone_connection_allowed(&state, ctx.connect_requested.explicit())
+        microphone_connection_allowed(&state, ctx.connect_requested.audio_requested())
             && device_models::microphone(&state)
             && playback_allows_microphone(&state)
     };
@@ -1069,32 +1179,72 @@ fn microphone_quiet_for_windows(
     Ok(!mic_on.load(Ordering::Acquire) && quiet.load(Ordering::Acquire))
 }
 
-fn microphone_permitted(ctx: &Ctx) -> bool {
-    ctx.auto_mode.load(Ordering::Acquire)
-        && ctx.pipe.is_open()
-        && !ctx.user_disconnected.load(Ordering::Acquire)
-        && !ctx.wants_reconnect.load(Ordering::Acquire)
-        && !ctx.shutting_down.load(Ordering::Acquire)
-        && {
-            let state = ctx.state.lock().unwrap();
-            microphone_connection_allowed(&state, ctx.connect_requested.explicit())
-                && device_models::microphone(&state)
-                && playback_allows_microphone(&state)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MicPermission {
+    Blocked,
+    Restarting,
+    Allowed,
+}
+
+impl MicPermission {
+    fn wanted(self, demand: &mut mic_lifecycle::Demand, now: u64, capture: bool, worn: bool) -> bool {
+        // Stop the uplink while preserving Manual Start across this local restart.
+        if self == Self::Restarting && worn {
+            return false;
         }
+        demand.wanted(now, self == Self::Allowed, capture, worn)
+    }
+}
+
+fn microphone_permission(ctx: &Ctx) -> MicPermission {
+    if !ctx.auto_mode.load(Ordering::Acquire)
+        || !ctx.pipe.is_open()
+        || ctx.user_disconnected.load(Ordering::Acquire)
+        || ctx.wants_reconnect.load(Ordering::Acquire)
+        || ctx.shutting_down.load(Ordering::Acquire)
+    {
+        return MicPermission::Blocked;
+    }
+    #[cfg(feature = "experimental-playback")]
+    let selected = ctx.playback_selection.lock().unwrap();
+    let state = ctx.state.lock().unwrap();
+    if !microphone_connection_allowed(&state, ctx.connect_requested.audio_requested())
+        || !device_models::microphone(&state)
+        || state.headphone_accommodations.as_ref().is_some_and(|s| s.pending)
+    {
+        return MicPermission::Blocked;
+    }
+    if playback_allows_microphone(&state) {
+        return MicPermission::Allowed;
+    }
+    #[cfg(feature = "experimental-playback")]
+    if playback::mic_restart_pending(ctx, &selected) {
+        return MicPermission::Restarting;
+    }
+    MicPermission::Blocked
+}
+
+#[cfg(feature = "experimental-playback")]
+fn microphone_suspended(ctx: &Ctx) -> bool {
+    playback::windows_audio_suspended(ctx.mac()) || playback::route_hold(ctx).is_some()
+}
+
+#[cfg(not(feature = "experimental-playback"))]
+fn microphone_suspended(_: &Ctx) -> bool {
+    false
 }
 
 // Caller holds mic_preference; neither this check nor its commit sends Bluetooth I/O.
 fn microphone_request_current(ctx: &Ctx, revision: u64, now: u64, ear_allowed: bool) -> bool {
-    #[cfg(feature = "experimental-playback")]
-    if playback::windows_audio_suspended(ctx.mac()) {
+    if microphone_suspended(ctx) {
         return false;
     }
-    let permitted = microphone_permitted(ctx);
     ear_allowed
+        && microphone_permission(ctx) == MicPermission::Allowed
         && ctx.pipe.permission_revision() == revision
         && ctx.mic_demand.lock().unwrap().wanted(
             now,
-            permitted,
+            true,
             ctx.capture_active.load(Ordering::Acquire),
             ear_allowed,
         )
@@ -1112,18 +1262,17 @@ fn service_mic(
     ear_allowed: bool,
 ) -> bool {
     use mic_lifecycle::{Action, Phase};
-    #[cfg(feature = "experimental-playback")]
-    mic.set_windows_suspended(playback::windows_audio_suspended(ctx.mac()));
+    mic.set_windows_suspended(microphone_suspended(ctx));
     let previous_phase = mic.phase;
     let (wanted, manual_cleared) = {
         // Read permission and intent together when a shortcut changes both.
         let _preference = ctx.mic_preference.lock().unwrap();
-        let permitted = microphone_permitted(ctx);
+        let permission = microphone_permission(ctx);
         let mut demand = ctx.mic_demand.lock().unwrap();
         let was_manual = demand.manual_active;
-        let wanted = demand.wanted(
+        let wanted = permission.wanted(
+            &mut demand,
             now,
-            permitted,
             ctx.capture_active.load(Ordering::Acquire),
             ear_allowed,
         );
@@ -1150,7 +1299,6 @@ fn service_mic(
         Action::Start => {
             let _companion_action = ctx.companion_actions.lock().unwrap();
             companion::microphone_started(ctx);
-            let started = Instant::now();
             stats.begin();
             ctx.state.lock().unwrap().mic_error = None;
             let mut granted = Ok(false);
@@ -1159,6 +1307,11 @@ fn service_mic(
                 || microphone_request_current(ctx, *revision, now, ear_allowed),
                 || {
                     granted = ctx.pipe.set_enabled(true);
+                    // The driver flush can block past a handoff. No Bluetooth
+                    // cleanup is needed if the START was never attempted.
+                    if granted == Ok(true) && microphone_suspended(ctx) {
+                        granted = Ok(false);
+                    }
                     if granted == Ok(true) {
                         ctx.hq_mic_quiet.store(false, Ordering::Release);
                         mic.start_attempted();
@@ -1168,11 +1321,10 @@ fn service_mic(
                 },
             );
             let sent = granted == Ok(true) && driver.send(&aap::START_AUDIO).is_ok();
-            #[cfg(feature = "experimental-playback")]
-            mic.set_windows_suspended(playback::windows_audio_suspended(ctx.mac()));
+            mic.set_windows_suspended(microphone_suspended(ctx));
             stats.start_sent(sent);
             if sent {
-                let finished = now.saturating_add(started.elapsed().as_millis() as u64);
+                let finished = ctx.mic_clock.elapsed().as_millis() as u64;
                 let current = while_request_current(
                     &ctx.mic_preference,
                     || microphone_request_current(ctx, *revision, finished, ear_allowed),
@@ -1181,25 +1333,25 @@ fn service_mic(
                 if current {
                     mic.start_sent(finished);
                     if ctx.capture_active.load(Ordering::Acquire) {
-                        ctx.conv_duck.lock().unwrap().restore();
+                        ctx.conv_duck.lock().unwrap().cancel();
                     }
                 } else {
                     silence_mic(ctx);
                     mic.request_stop(finished);
-                    let _ = driver.send(&aap::STOP_AUDIO);
+                    send_mic_stop(ctx, driver, mic);
                     stats.finish("start-revoked");
                 }
             } else {
                 silence_mic(ctx);
-                if mic.uplink_active {
-                    let _ = driver.send(&aap::STOP_AUDIO);
-                }
                 if granted == Ok(false) || mic.yielding_to_windows() {
                     mic.request_stop(now);
                 } else {
                     mic.start_failed(now);
                     ctx.state.lock().unwrap().mic_error =
                         Some("Could not start the microphone stream.".into());
+                }
+                if mic.uplink_active {
+                    send_mic_stop(ctx, driver, mic);
                 }
                 stats.finish("start-cancelled-or-failed");
             }
@@ -1219,7 +1371,7 @@ fn service_mic(
             } else {
                 "stop-requested"
             });
-            let sent = driver.send(&aap::STOP_AUDIO).is_ok();
+            let sent = send_mic_stop(ctx, driver, mic);
             log(&format!(
                 "mic stop: STOP_AUDIO sent={sent}; waiting for 500ms quiet (2000ms drain limit)"
             ));
@@ -1233,13 +1385,13 @@ fn service_mic(
         }
         Action::RetryStop => {
             silence_mic(ctx);
-            let sent = driver.send(&aap::STOP_AUDIO).is_ok();
-            let (elapsed, packets, age) = mic.stop_progress(now);
+            let sent = send_mic_stop(ctx, driver, mic);
+            let (elapsed, packets, age) =
+                mic.stop_progress(ctx.mic_clock.elapsed().as_millis() as u64);
             log(&format!("mic stop: one STOP_AUDIO retry sent={sent}; elapsed={elapsed}ms packets_after_stop={packets} last_audio_age={age:?}ms"));
         }
         Action::ResetAudio => {
-            #[cfg(feature = "experimental-playback")]
-            if playback::windows_audio_suspended(ctx.mac()) {
+            if microphone_suspended(ctx) {
                 mic.set_windows_suspended(true);
                 silence_mic(ctx);
                 publish_mic(ctx, mic, ear_allowed);
@@ -1247,21 +1399,32 @@ fn service_mic(
             }
             silence_mic(ctx);
             publish_mic(ctx, mic, ear_allowed);
+            #[cfg(feature = "experimental-playback")]
+            if let Some(outcome) = playback::reset_after_stall(ctx, mic) {
+                log(&format!("mic stop: replacement playback session {outcome:?}"));
+                outcome.apply(mic, ctx.mic_clock.elapsed().as_millis() as u64);
+                publish_mic(ctx, mic, ear_allowed);
+                return false;
+            }
             let (elapsed, packets, age) = mic.stop_progress(now);
             log(&format!("mic stop: restoring AirPods audio services once; elapsed={elapsed}ms packets_after_stop={packets} last_audio_age={age:?}ms uplink_active={}", mic.uplink_active));
-            let started = Instant::now();
             let (disable, enable) = a2dp::reset(ctx.mac());
             log(&format!(
                 "mic stop: AirPods audio service reset codes {disable}/{enable}"
             ));
             mic.reset_completed(
-                now + started.elapsed().as_millis() as u64,
+                ctx.mic_clock.elapsed().as_millis() as u64,
                 disable == 0 && enable == 0,
             );
         }
+        Action::CloseControl => {
+            silence_mic(ctx);
+            publish_mic(ctx, mic, ear_allowed);
+            log("mic stop: could not observe the Windows handoff drain, closing control session");
+            return true;
+        }
         Action::Reconnect => {
-            #[cfg(feature = "experimental-playback")]
-            if playback::windows_audio_suspended(ctx.mac()) {
+            if microphone_suspended(ctx) {
                 mic.set_windows_suspended(true);
                 silence_mic(ctx);
                 publish_mic(ctx, mic, ear_allowed);
@@ -1273,6 +1436,7 @@ fn service_mic(
             {
                 let mut state = ctx.state.lock().unwrap();
                 ctx.user_disconnected.store(true, Ordering::Release);
+                ctx.case_return.lock().unwrap().cancel();
                 ctx.connect_requested.store(false, Ordering::Release);
                 ctx.wants_reconnect.store(false, Ordering::Release);
                 state.mic_error = Some("Microphone stop required audio recovery. Reconnect in NTPods, then enable the microphone to try again.".into());
@@ -1333,16 +1497,35 @@ static HR_SEQ: AtomicU16 = AtomicU16::new(0);
 
 fn publish_head_tracking(ctx: &Ctx, tracking: &head_tracking::Tracker) {
     let mut state = ctx.state.lock().unwrap();
-    let error = tracking.error.map(str::to_owned);
-    if state.head_tracking_enabled == tracking.enabled
-        && state.head_tracking_state == tracking.state
-        && state.head_tracking_error == error
+    // The graph is owned by its IPC client. Playback can keep the sensor
+    // running in the background without opening or publishing that graph.
+    let background = !tracking.manual && tracking.enabled;
+    let status = if background { "idle" } else { tracking.state };
+    let error = if background { None } else { tracking.error };
+    let mut calibration_changed = false;
+    if let Some(spatial) = state.spatial.as_mut() {
+        let (stage, failure) = if spatial.mode == "tracked" && spatial.active {
+            tracking.calibration(ctx.mic_clock.elapsed().as_millis() as u64)
+        } else {
+            (None, None)
+        };
+        if spatial.calibration.as_deref() != stage || spatial.calibration_error.as_deref() != failure
+        {
+            spatial.calibration = stage.map(str::to_owned);
+            spatial.calibration_error = failure.map(str::to_owned);
+            calibration_changed = true;
+        }
+    }
+    if !calibration_changed
+        && state.head_tracking_enabled == tracking.manual
+        && state.head_tracking_state == status
+        && state.head_tracking_error.as_deref() == error
     {
         return;
     }
-    state.head_tracking_enabled = tracking.enabled;
-    state.head_tracking_state = tracking.state.into();
-    state.head_tracking_error = error;
+    state.head_tracking_enabled = tracking.manual;
+    state.head_tracking_state = status.into();
+    state.head_tracking_error = error.map(str::to_owned);
     drop(state);
     ctx.push_state();
 }
@@ -1350,13 +1533,19 @@ fn publish_head_tracking(ctx: &Ctx, tracking: &head_tracking::Tracker) {
 fn publish_nearby_finder(ctx: &Ctx, finder: &nearby_finder::Finder) {
     let now_ms = ctx.mic_clock.elapsed().as_millis() as u64;
     let snapshot = finder.snapshot(now_ms);
-    let last_heard_tick = snapshot
-        .last_heard_age_ms
-        .map(|age| now_ms.saturating_sub(age).saturating_add(1))
-        .unwrap_or(0);
-    ctx.nearby_last_heard_tick
-        .store(last_heard_tick, Ordering::Release);
+    let case = finder.case_snapshot(now_ms);
     let mut state = ctx.state.lock().unwrap();
+    if !finder.for_device(&state.device_id) { return; }
+    let tick = |signal: &ipc::NearbyFinderState| {
+        signal.last_heard_age_ms
+            .map(|age| now_ms.saturating_sub(age).saturating_add(1))
+            .unwrap_or(0)
+    };
+    ctx.nearby_last_heard_tick
+        .store(tick(&snapshot), Ordering::Release);
+    ctx.case_last_heard_tick.store(tick(&case), Ordering::Release);
+    state.case_finder = case;
+    state.case_keep_awake = case_awake::snapshot(finder);
     state.nearby_finder = snapshot;
     drop(state);
     ctx.push_state();
@@ -1404,9 +1593,16 @@ fn clear_nearby_finder(ctx: &Ctx) {
     }
 }
 
-fn refresh_nearby_identity(ctx: &Ctx, mac: u64, available: bool) {
+fn refresh_nearby_identity(ctx: &Ctx, mac: u64, available: bool, keys_changed: bool) {
     let mut finder = ctx.nearby_finder.lock().unwrap();
-    if finder.set_identity(&format!("{mac:012x}"), available) {
+    if ctx.mac() != mac {
+        return;
+    }
+    let device = format!("{mac:012x}");
+    // Rotation under the same Windows address also revokes the old Find owner.
+    let revoked = keys_changed && finder.set_identity(&device, false);
+    if finder.set_identity(&device, available) || revoked {
+        case_awake::restore(ctx, &mut finder);
         publish_nearby_finder(ctx, &finder);
     }
 }
@@ -1420,6 +1616,9 @@ fn set_head_tracking(ctx: &Ctx, on: bool) -> u64 {
             && device_models::head_tracking(&state)
             && !ctx.shutting_down.load(Ordering::Acquire)
     };
+    if !available {
+        tracking.set_spatial(false);
+    }
     let owner = tracking.request(on && available);
     if on && !available {
         tracking.state = "error";
@@ -1429,6 +1628,67 @@ fn set_head_tracking(ctx: &Ctx, on: bool) -> u64 {
     owner
 }
 
+fn spatial_tracking_requested(state: &ipc::Snapshot) -> bool {
+    state.connected
+        && !state.link_stale
+        && state
+            .spatial
+            .as_ref()
+            .is_some_and(|s| s.mode == "tracked" && s.active && s.channel_mask != 0)
+        && device_models::head_tracking(state)
+}
+
+#[cfg(feature = "experimental-playback")]
+fn feedback_available(state: &ipc::Snapshot) -> bool {
+    state.connected
+        && !state.link_stale
+        && !state.dongle.selected
+        && state.playback_native_driver
+        && state.playback_state == "ready"
+        && state.playback_mode == ipc::PlaybackMode::AacEld
+        && state.playback_game_mode == Some(true)
+        && state.playback_game_target_ms == Some(15)
+        && state.playback_game_adaptive != Some(true)
+        && state.playback_buffer_target_ms == Some(15)
+        && state.playback_buffer_error.is_none()
+        && !state.mic_capture_active
+        && !state.mic_uplink_active
+        && device_models::pro_three_9b47(&state.model, &state.firmware)
+}
+
+#[cfg(feature = "experimental-playback")]
+fn feedback_requested(ctx: &Ctx) -> bool {
+    if ctx.mic_on.load(Ordering::Acquire)
+        || !ctx.hq_mic_quiet.load(Ordering::Acquire)
+        || !playback::feedback_requested(ctx)
+    {
+        return false;
+    }
+    #[cfg(feature = "hearing-test-research")]
+    if !HEARING_TEST_PROBE.try_lock().is_ok_and(|job| {
+        job.as_ref().is_none_or(|probe| probe.worker.is_finished())
+    }) {
+        return false;
+    }
+    true
+}
+
+fn calibrate_spatial(ctx: &Ctx, device_id: &str, stage: &str, owner: &mut Option<u64>) {
+    let _write = ctx.settings_write.lock().unwrap();
+    let mut tracking = ctx.head_tracking.lock().unwrap();
+    {
+        let state = ctx.state.lock().unwrap();
+        if ctx.shutting_down.load(Ordering::Acquire)
+            || !command_targets_selected_pair(Some(device_id), &state.device_id)
+            || (stage != "cancel" && !spatial_tracking_requested(&state))
+        {
+            return;
+        }
+    }
+    tracking.calibrate(stage, ctx.mic_clock.elapsed().as_millis() as u64, owner);
+    publish_head_tracking(ctx, &tracking);
+}
+
 fn service_head_tracking(
     ctx: &Ctx,
     driver: &driver::Driver,
@@ -1436,26 +1696,43 @@ fn service_head_tracking(
     stopped: &AtomicBool,
     refresh: &rtbuddy::PendingMotion,
 ) {
+    // Playback owns the demand. Take its snapshot before the tracker and
+    // state locks, and keep every sensor write off the render thread.
+    #[cfg(feature = "experimental-playback")]
+    let feedback = worn && feedback_requested(ctx);
     let mut tracking = ctx.head_tracking.lock().unwrap();
     if stopped.load(Ordering::Acquire) || ctx.shutting_down.load(Ordering::Acquire) {
         return;
     }
     if let Some(motion) = refresh.take() {
-        tracking.refresh_services(motion);
+        tracking.refresh_sources(motion);
     }
-    let firmware = {
+    let (firmware, feedback) = {
         let state = ctx.state.lock().unwrap();
-        if !device_models::head_tracking(&state) {
+        tracking.set_spatial(spatial_tracking_requested(&state));
+        if tracking.manual && !device_models::head_tracking(&state) {
             tracking.request(false);
         }
-        state.firmware.clone()
+        tracking.set_remote_model(device_models::remote_motion(&state.model));
+        #[cfg(feature = "experimental-playback")]
+        let feedback = feedback && feedback_available(&state);
+        #[cfg(not(feature = "experimental-playback"))]
+        let feedback = false;
+        (state.firmware.clone(), feedback)
     };
-    tracking.update(
+    if tracking.set_feedback(feedback) {
+        log(if feedback {
+            "playback clock: live feedback requested"
+        } else {
+            "playback clock: live feedback released"
+        });
+    }
+    tracking.update_with_transport(
         ctx.mic_clock.elapsed().as_millis() as u64,
         worn,
         &firmware,
-        |service, on, native| {
-            head_tracking::control(next_hr_seq, service, on, native, refresh, |packet| {
+        |service, on, native, remote| {
+            head_tracking::control_transport(next_hr_seq, service, on, native, remote, refresh, |packet| {
                 driver.send_sensor(packet).is_ok()
             })
         },
@@ -1463,17 +1740,22 @@ fn service_head_tracking(
     publish_head_tracking(ctx, &tracking);
 }
 
-fn receive_head_tracking(ctx: &Ctx, data: &[u8]) {
+fn receive_head_tracking(ctx: &Ctx, data: &[u8], primary: head_tracking::Primary) {
     // Optional sensor control must never hold up microphone decoding.
     let Ok(mut tracking) = ctx.head_tracking.try_lock() else {
         return;
     };
+    tracking.set_primary(primary);
     if let Some(sample) = tracking.receive(data, ctx.mic_clock.elapsed().as_millis() as u64) {
+        if !tracking.manual {
+            return;
+        }
         publish_head_tracking(ctx, &tracking);
         ctx.send_event(&Event::HeadTracking {
             timestamp_ms: unix_millis(),
             horizontal: sample.horizontal,
             vertical: sample.vertical,
+            motion: tracking.latest_report.map(Into::into),
         });
     }
 }
@@ -1481,11 +1763,13 @@ fn receive_head_tracking(ctx: &Ctx, data: &[u8]) {
 fn close_head_tracking(ctx: &Ctx, driver: &driver::Driver, refresh: &rtbuddy::PendingMotion) {
     let mut tracking = ctx.head_tracking.lock().unwrap();
     if let Some(motion) = refresh.take() {
-        tracking.refresh_services(motion);
+        tracking.refresh_sources(motion);
     }
+    tracking.set_feedback(false);
+    tracking.set_spatial(false);
     tracking.request(false);
-    tracking.update(0, false, "", |service, on, native| {
-        head_tracking::control(next_hr_seq, service, on, native, refresh, |packet| {
+    tracking.update_with_transport(0, false, "", |service, on, native, remote| {
+        head_tracking::control_transport(next_hr_seq, service, on, native, remote, refresh, |packet| {
             driver.send_sensor(packet).is_ok()
         })
     });
@@ -1581,7 +1865,6 @@ fn next_hr_seq() -> u16 {
 /// Backoff between attempts, indexed by attempt number (last value repeats).
 const HR_RETRY_BACKOFF_MS: [u64; 3] = [500, 1_000, 2_000];
 /// Bound HR retries without reconnecting the shared audio channel.
-/// Toggle heart rate off/on to start another campaign.
 const HR_MAX_ATTEMPTS: u32 = 4;
 
 /// How one retry campaign ended.
@@ -1596,35 +1879,45 @@ enum HrOutcome {
 
 /// Enable retries or stop both firmware-specific streams and clear the reading.
 /// The generation prevents queued work from reviving a disabled stream.
-fn set_heart_rate(ctx: &Ctx, on: bool) {
+fn set_heart_rate(ctx: &Ctx, on: bool, timeout: Option<(u64, u64)>) {
     let gate = ctx.hr_commands.lock().unwrap();
-    let on = on && {
-        let state = ctx.state.lock().unwrap();
-        state.connected && device_models::heart_rate(&state)
-    };
-    let was = ctx.hr_on.swap(on, Ordering::AcqRel);
-    if on != was {
-        ctx.hr_generation.fetch_add(1, Ordering::AcqRel);
-    }
-    {
+    let driver = ctx.driver_cell.lock().unwrap().clone();
+    let (on, was) = {
         let mut state = ctx.state.lock().unwrap();
+        // A sample, new connection or new request can win the race with the final timeout.
+        if let Some((connection, generation)) = timeout {
+            if !ctx.connect_requested.is_current(connection)
+                || !hr_current_locked(ctx, generation, &state)
+                || ctx.hr_got_sample.load(Ordering::Acquire)
+            {
+                return;
+            }
+        }
+        let on = on && state.connected && device_models::heart_rate(&state);
+        let was = ctx.hr_on.swap(on, Ordering::AcqRel);
+        if on != was {
+            ctx.hr_generation.fetch_add(1, Ordering::AcqRel);
+        }
         state.heart_rate_enabled = on;
         if !on {
             clear_heart_rate(&mut state);
         }
-    }
+        (on, was)
+    };
     if !on && was {
-        let driver = ctx.driver_cell.lock().unwrap().clone();
         if let Some(drv) = driver {
             let s = next_hr_seq() as u8;
-            let _ = drv.send(&aap::hr_stream(s, aap::STREAM_HEART_RATE, 0));
-            let _ = drv.send(&aap::hr_stream(
+            let _ = drv.send_sensor(&aap::hr_stream(s, aap::STREAM_HEART_RATE, 0));
+            let _ = drv.send_sensor(&aap::hr_stream(
                 s.wrapping_add(1),
                 aap::STREAM_HEART_RATE_LEGACY,
                 0,
             ));
         }
         ctx.hr_db.end_session();
+        if timeout.is_some() {
+            ctx.overlay("Heart rate unavailable");
+        }
     }
     drop(gate);
     if on && !was {
@@ -1634,15 +1927,48 @@ fn set_heart_rate(ctx: &Ctx, on: bool) {
 }
 
 fn hr_current(ctx: &Ctx, generation: u64) -> bool {
+    hr_current_locked(ctx, generation, &ctx.state.lock().unwrap())
+}
+
+fn hr_current_locked(ctx: &Ctx, generation: u64, state: &Snapshot) -> bool {
     ctx.hr_on.load(Ordering::Acquire)
         && ctx.hr_generation.load(Ordering::Acquire) == generation
         && ctx.connect_requested.load(Ordering::Acquire)
         && !ctx.user_disconnected.load(Ordering::Acquire)
         && !ctx.shutting_down.load(Ordering::Acquire)
-        && {
-            let state = ctx.state.lock().unwrap();
-            state.connected && device_models::heart_rate(&state)
-        }
+        && state.connected
+        && device_models::heart_rate(state)
+}
+
+fn accept_heart_rate(
+    ctx: &Ctx,
+    mac: u64,
+    connection: u64,
+    generation: u64,
+    stream_frame: bool,
+    samples: &[hr::HrSample],
+) -> bool {
+    if !stream_frame && samples.is_empty() {
+        return false;
+    }
+    // Disconnect retires the request under this lock before closing the history session.
+    let mut state = ctx.state.lock().unwrap();
+    if ctx.mac() != mac
+        || !ctx.connect_requested.is_current(connection)
+        || !hr_current_locked(ctx, generation, &state)
+    {
+        return false;
+    }
+    if stream_frame {
+        ctx.hr_stream_live.store(true, Ordering::Relaxed);
+    }
+    let Some(last) = samples.last() else { return false };
+    ctx.hr_got_sample.store(true, Ordering::Release);
+    for sample in samples {
+        ctx.hr_db.sample(mac, *sample);
+    }
+    record_heart_rate(&mut state, last.bpm, unix_millis());
+    true
 }
 
 fn claim_heart_rate_refresh(
@@ -1674,7 +2000,7 @@ fn hr_send(ctx: &Ctx, generation: u64, drv: &driver::Driver, packet: &[u8]) -> b
         &ctx.hr_commands,
         || hr_current(ctx, generation),
         || {
-            let _ = drv.send(packet);
+            let _ = drv.send_sensor(packet);
         },
     )
 }
@@ -1701,7 +2027,7 @@ fn record_heart_rate(state: &mut Snapshot, bpm: u16, now_ms: u64) {
 fn expire_heart_rate(state: &mut Snapshot, now_ms: u64) -> bool {
     if state
         .heart_rate_timestamp_ms
-        .is_some_and(|t| now_ms.saturating_sub(t) >= 10_000)
+        .is_some_and(|t| t > now_ms || now_ms - t >= 10_000)
     {
         clear_heart_rate(state)
     } else {
@@ -1737,8 +2063,13 @@ fn spawn_hr_retry(ctx: &Ctx) {
 /// Never reconnect the shared audio/microphone channel for this optional sensor.
 fn hr_retry_campaign(ctx: &Ctx, generation: u64) -> HrOutcome {
     let mut attempt: u32 = 0;
+    let connection = ctx.connect_requested.snapshot();
     while hr_current(ctx, generation) {
-        ctx.hr_got_sample.store(false, Ordering::Relaxed);
+        if attempt == 0 {
+            ctx.hr_got_sample.store(false, Ordering::Release);
+        } else if ctx.hr_got_sample.load(Ordering::Acquire) {
+            return HrOutcome::Live;
+        }
         ctx.hr_stream_live.store(false, Ordering::Relaxed);
         let drv = match ctx.driver_cell.lock().unwrap().clone() {
             Some(d) => d,
@@ -1815,11 +2146,7 @@ fn hr_retry_campaign(ctx: &Ctx, generation: u64) -> HrOutcome {
         ));
         // Exhausted sensor retries must not reconnect the shared audio channel.
         if attempt >= HR_MAX_ATTEMPTS {
-            log(
-                "HR: no reading after the enable retries (ACKs only) — giving up; \
-                 toggle HR off/on to retry",
-            );
-            ctx.overlay("Heart rate unavailable");
+            set_heart_rate(ctx, false, Some((connection, generation)));
             return HrOutcome::GiveUp;
         }
         let backoff =
@@ -1844,7 +2171,13 @@ fn command_targets_selected_pair(device_id: Option<&str>, selected: &str) -> boo
 }
 
 fn set_device_control(ctx: &Ctx, id: u8, value: u32, device_id: Option<&str>) {
+    set_device_control_if(ctx, id, value, device_id, || true);
+}
+
+fn set_device_control_if(ctx: &Ctx, id: u8, value: u32, device_id: Option<&str>, current: impl FnOnce() -> bool) {
     let _write = ctx.settings_write.lock().unwrap();
+    let preference = (id == 0x2F).then(|| ctx.mic_preference.lock().unwrap());
+    if !current() { return; }
     // Pair selection holds settings_write too; a queued action must not reach its replacement.
     if !command_targets_selected_pair(device_id, &ctx.state.lock().unwrap().device_id) {
         return;
@@ -1858,6 +2191,12 @@ fn set_device_control(ctx: &Ctx, id: u8, value: u32, device_id: Option<&str>) {
             Some("Unsupported device setting or value.")
         } else if !device_models::control(&state, id, value) {
             Some("This setting is not supported or has not been reported by these AirPods.")
+        } else if id == 0x2F && (device_id.is_none()
+            || !hearing::gain_swipe_ready(&state)
+            || !settings_microphone_idle(&state, ctx.capture_active.load(Ordering::Acquire),
+                ctx.mic_on.load(Ordering::Acquire), ctx.pipe.status()))
+        {
+            Some("Turn on Hearing Aid and wait for microphone use and hearing adjustments to finish before changing swipe controls.")
         } else if id == 0x2E && pending.anc_to_reassert(&state) != Some(4) {
             Some("Select Adaptive and wait for the AirPods to confirm it before changing its strength.")
         } else if !state.connected
@@ -1880,6 +2219,7 @@ fn set_device_control(ctx: &Ctx, id: u8, value: u32, device_id: Option<&str>) {
             )
         })
     };
+    let mut restore_conversation = false;
     if let Some((token, explicit_choice)) = token {
         let driver = driver.unwrap();
         let sent = driver.send(&aap::device_control_command(id, value)).is_ok();
@@ -1887,6 +2227,7 @@ fn set_device_control(ctx: &Ctx, id: u8, value: u32, device_id: Option<&str>) {
             let mut pending = ctx.settings_pending.lock().unwrap();
             let mut state = ctx.state.lock().unwrap();
             let current = pending.finish_control(&mut state, id, value, token, sent) && sent;
+            restore_conversation = current && id == ipc::feature::CONVERSATIONAL_AWARENESS && value == 2;
             (
                 current && id == 0x34
                     && device_settings::supports_silent_allow_off(&state.model)
@@ -1910,24 +2251,33 @@ fn set_device_control(ctx: &Ctx, id: u8, value: u32, device_id: Option<&str>) {
             }
         }
     }
+    drop(preference);
     drop(_write);
-    if id == ipc::feature::CONVERSATIONAL_AWARENESS && value == 2 {
-        ctx.conv_duck.lock().unwrap().restore();
+    if restore_conversation {
+        let mut duck = ctx.conv_duck.lock().unwrap();
+        // An intervening report or newer setting may have superseded Off.
+        if device_settings::conversation_awareness(&ctx.state.lock().unwrap()) == Some(false) {
+            duck.restore();
+        }
     }
     ctx.push_state();
 }
 
-fn set_equalizer(ctx: &Ctx, eq: ipc::Equalizer) {
+fn set_equalizer(ctx: &Ctx, eq: ipc::Equalizer, device_id: Option<&str>) {
     let _write = ctx.settings_write.lock().unwrap();
     let driver = ctx.driver_cell.lock().unwrap().clone();
     let token = {
         let mut pending = ctx.settings_pending.lock().unwrap();
         let mut state = ctx.state.lock().unwrap();
+        if !command_targets_selected_pair(device_id, &state.device_id) {
+            return;
+        }
         let error = if !device_settings::valid_equalizer(eq) {
             Some("EQ mode must be recommended or custom, with each band between 0 and 100.")
         } else if !device_models::equalizer(&state) {
             Some("Custom EQ is not supported by this model and firmware.")
         } else if !state.connected
+            || state.link_stale
             || ctx.user_disconnected.load(Ordering::Acquire)
             || ctx.shutting_down.load(Ordering::Acquire)
             || driver.is_none()
@@ -1948,12 +2298,14 @@ fn set_equalizer(ctx: &Ctx, eq: ipc::Equalizer) {
     ctx.push_state();
 }
 
-fn loud_sound_request(ctx: &Ctx, requested: Option<bool>) {
+fn loud_sound_request(ctx: &Ctx, requested: Option<bool>, device_id: Option<&str>) {
     let work = {
         let _write = ctx.settings_write.lock().unwrap();
         let driver = ctx.driver_cell.lock().unwrap().clone();
         let mut state = ctx.state.lock().unwrap();
-        if state.loud_sound_reduction_pending {
+        if !command_targets_selected_pair(device_id, &state.device_id)
+            || state.loud_sound_reduction_pending
+        {
             return;
         }
         let error = if !device_models::loud_sound_reduction(&state) {
@@ -1966,7 +2318,9 @@ fn loud_sound_request(ctx: &Ctx, requested: Option<bool>) {
         {
             Some("Connect the AirPods before changing Loud Sound Reduction.")
         } else if requested.is_some() && state.loud_sound_reduction.is_none() {
-            Some("Read Loud Sound Reduction from the AirPods before changing it.")
+            Some("Loud Sound Reduction has not loaded yet.")
+        } else if requested.is_some() && !state.loud_sound_reduction_writable {
+            Some("Loud Sound Reduction is read-only on this connection.")
         } else {
             None
         };
@@ -1992,16 +2346,185 @@ fn loud_sound_request(ctx: &Ctx, requested: Option<bool>) {
                 state.loud_sound_reduction_pending = false;
                 match result {
                     Ok(Some(value)) => {
-                        state.loud_sound_reduction = Some(value);
+                        state.loud_sound_reduction = Some(value.enabled);
+                        state.loud_sound_reduction_writable = value.writable;
                         state.loud_sound_reduction_error =
-                            requested.filter(|requested| *requested != value).map(|_| {
-                                "AirPods did not apply Loud Sound Reduction. Try again.".into()
+                            requested.filter(|requested| *requested != value.enabled).map(|_| {
+                                "AirPods did not confirm the change to Loud Sound Reduction.".into()
                             });
                     }
-                    Err(error) => state.loud_sound_reduction_error = Some(error),
+                    Err(error) => {
+                        state.loud_sound_reduction_writable = false;
+                        state.loud_sound_reduction_error = Some(error);
+                    }
                     Ok(None) => return,
                 }
             }
+            ctx.push_state();
+        });
+    }
+}
+
+fn accommodations_confirmation_current(ctx: &Ctx, token: HearingConfirmation) -> bool {
+    token.matches(*ctx.accommodations_confirmation.lock().unwrap(), ctx.mac(), ctx.connect_requested.snapshot())
+        && !ctx.user_disconnected.load(Ordering::Acquire)
+        && !ctx.shutting_down.load(Ordering::Acquire)
+}
+
+fn accommodations_owner(ctx: &Ctx) -> accommodations_control::Owner {
+    accommodations_control::Owner { address: ctx.mac(), connection: ctx.connect_requested.snapshot(),
+        pme_reception: hearing::pme_reception() }
+}
+
+fn finish_accommodations(ctx: &Ctx, token: HearingConfirmation, phase: ipc::AccommodationsResult,
+    result: &Result<Option<ipc::TransparencySettings>, String>, source_reception: Option<u64>) -> bool {
+    let _write = ctx.settings_write.lock().unwrap();
+    let owned = {
+        let mut pending = ctx.accommodations_confirmation.lock().unwrap();
+        if *pending == Some(token) { pending.take(); true } else { false }
+    };
+    if !owned { return false; }
+    let fresh_received = source_reception.is_some_and(|source| hearing::pme_reception() != source);
+    let received_available = fresh_received && hearing::accommodations_received().is_ok();
+    let mut state = ctx.state.lock().unwrap();
+    if ctx.mac() != token.address { return false; }
+    let current = ctx.connect_requested.is_current(token.connection)
+        && !ctx.user_disconnected.load(Ordering::Acquire) && !ctx.shutting_down.load(Ordering::Acquire);
+    let view = state.headphone_accommodations.get_or_insert_with(Default::default);
+    view.pending = false;
+    if current && fresh_received {
+        view.result = received_available.then_some(ipc::AccommodationsResult::Reported);
+        view.error = None;
+        return current;
+    }
+    view.result = Some(if current { phase } else if matches!(phase, ipc::AccommodationsResult::Sent | ipc::AccommodationsResult::Unconfirmed | ipc::AccommodationsResult::Confirmed) {
+        ipc::AccommodationsResult::Unconfirmed
+    } else { ipc::AccommodationsResult::NotSent });
+    view.error = current.then(|| result.as_ref().err().cloned()).flatten();
+    if current {
+        if let Ok(Some(transparency)) = result { state.transparency = Some(*transparency); }
+    }
+    current
+}
+
+fn settings_microphone_idle(state: &Snapshot, capturing: bool, mic_on: bool, streams: Option<u32>) -> bool {
+    !capturing && !mic_on && !state.mic_capture_active && !state.mic_uplink_active && !state.mic_recording
+        && matches!(state.mic_state.as_str(), "idle" | "unavailable")
+        && (streams == Some(0) || streams.is_none() && !state.mic_available)
+}
+
+fn accommodations_write_current(ctx: &Ctx, token: HearingConfirmation, session: u64) -> bool {
+    let modes = hearing::mode_state();
+    accommodations_confirmation_current(ctx, token)
+        && hearing::is_current(token.generation) && hearing::session() == session
+        && modes.hearing_enabled == Some(false) && modes.assist_enabled == Some(false)
+        && !ctx.capture_active.load(Ordering::Acquire) && !ctx.mic_on.load(Ordering::Acquire)
+}
+
+#[derive(Clone, Copy)]
+struct AccommodationsRequest {
+    request_id: u64,
+    session: u64,
+    revision: u64,
+    edit_version: u64,
+    audiogram: bool,
+    phone: Option<bool>,
+    media: Option<bool>,
+    preset: Option<ipc::AccommodationsPreset>,
+}
+
+fn accommodations_request(ctx: &Ctx, device_id: &str, requested: Option<AccommodationsRequest>) {
+    let work = {
+        let _write = ctx.settings_write.lock().unwrap();
+        let _preference = ctx.mic_preference.lock().unwrap();
+        let driver = ctx.driver_cell.lock().unwrap().clone();
+        let report = hearing::accommodations_report();
+        let received = hearing::accommodations_received();
+        let mut state = ctx.state.lock().unwrap();
+        if !command_targets_selected_pair(Some(device_id), &state.device_id) { return; }
+        let live = state.connected && !state.link_stale;
+        let mut view = accommodations_control::project(state.headphone_accommodations.take(), hearing::session(),
+            received.as_ref().ok().filter(|_| live), report.as_ref().ok().filter(|_| live));
+        ctx.accommodations_edits.lock().unwrap().project(live.then(|| accommodations_owner(ctx)),
+            report.as_ref().ok().filter(|_| live), &mut view);
+        let report_error = if requested.is_some() { report.as_ref().err() } else { received.as_ref().err() };
+        let error = if requested.is_some_and(|request| request.audiogram && request.preset.is_some()) {
+            Some("Choose either Audiogram or a stock tuning.".to_owned())
+        } else if requested.is_some_and(|request| request.audiogram) && hearing::mode_state().hearing_enrolled != Some(true) {
+            Some("A saved, enrolled hearing profile is required for Audiogram.".to_owned())
+        } else if !state.connected || state.link_stale || driver.is_none()
+            || ctx.user_disconnected.load(Ordering::Acquire) || ctx.shutting_down.load(Ordering::Acquire) {
+            Some("Connect the AirPods before reading or changing Headphone Accommodations.".to_owned())
+        } else if requested.is_some() && (view.pending || state.hearing_aid_pending || state.transparency_pending
+            || state.hardware_diagnostics_pending || state.hearing_metadata_pending || diagnostic_controls::active(&state)) {
+            Some("Wait for the current settings request to finish.".to_owned())
+        } else if requested.is_some() && !settings_microphone_idle(&state,
+            ctx.capture_active.load(Ordering::Acquire), ctx.mic_on.load(Ordering::Acquire), ctx.pipe.status()) {
+            Some("Stop recording and wait for microphone recovery before changing Headphone Accommodations.".to_owned())
+        } else if let Some(error) = report_error { Some(error.clone()) }
+        else if requested.is_some_and(|request| report.as_ref().is_ok_and(|report|
+            request.session != report.session() || request.revision != report.revision())) {
+            Some("Headphone Accommodations changed. Try your change again.".to_owned())
+        } else { None };
+        let edit = requested.filter(|_| error.is_none()).map(|request|
+            ctx.accommodations_edits.lock().unwrap().prepare(accommodations_owner(ctx), report.as_ref().unwrap(),
+                request.edit_version, request.phone, request.media, request.preset.map(accommodations_control::preset)));
+        let error = error.or_else(|| edit.as_ref().and_then(|edit| edit.as_ref().err().cloned()));
+        let work = if let Some(request) = requested.filter(|_| error.is_none()) {
+            let token = HearingConfirmation { generation: hearing::next_gen(), address: ctx.mac(), connection: ctx.connect_requested.snapshot() };
+            *ctx.accommodations_confirmation.lock().unwrap() = Some(token);
+            view.pending = true;
+            view.editable = false;
+            view.error = None;
+            Some((driver.unwrap(), edit.unwrap().unwrap(), token, request))
+        } else {
+            view.error = error.clone();
+            if let Some(request) = requested {
+                view.result = Some(ipc::AccommodationsResult::NotSent);
+                ctx.send_event(&Event::CommandResult { command: "set_headphone_accommodations".into(), request_id: request.request_id,
+                    ok: false, message: error.unwrap_or_default() });
+            }
+            None
+        };
+        state.headphone_accommodations = Some(view);
+        work
+    };
+    ctx.push_state();
+    if requested.is_none() { settings_read::poll(ctx); }
+    if let Some((driver, edit, token, request)) = work {
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let reserved = std::cell::Cell::new(false);
+            let io_started = std::cell::Cell::new(false);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let current = || Instant::now() < deadline && accommodations_write_current(&ctx, token, edit.original.session())
+                && ctx.accommodations_edits.lock().unwrap().current(&edit, accommodations_owner(&ctx),
+                    hearing::accommodations_report().as_ref().ok());
+            let result = hearing::att_transaction(&driver, &current, |exchange| {
+                let mut exchange = |packet: &[u8]| { io_started.set(true); exchange(packet) };
+                let change = accommodations_control::execute_edit(&edit,
+                    request.preset.map(accommodations_control::preset), request.audiogram, &current,
+                    |_| { hearing::reserve_accommodations(&edit.original, false)?; reserved.set(true); Ok(()) },
+                    |packet| { io_started.set(true); driver.send_settings(packet).map_err(|error| error.to_string()) }, &mut exchange)?;
+                let transparency = change.verify_sent(&current, &mut exchange)?;
+                Ok((change, transparency))
+            });
+            let mut phase = if reserved.get() { ipc::AccommodationsResult::Unconfirmed } else { ipc::AccommodationsResult::NotSent };
+            let result = match result {
+                Ok(Some((change, transparency))) => {
+                    let _write = ctx.settings_write.lock().unwrap();
+                    if current() {
+                        ctx.accommodations_edits.lock().unwrap().complete(&edit, &change)
+                            .map(|result| { phase = result; transparency })
+                    } else { Err("The connection changed before Headphone Accommodations finished.".into()) }
+                }
+                Err(error) => Err(error),
+                Ok(None) => Err("The connection changed before Headphone Accommodations finished.".into()),
+            };
+            if result.is_err() && io_started.get() { ctx.accommodations_edits.lock().unwrap().fail(&edit); }
+            let current = finish_accommodations(&ctx, token, phase, &result, Some(edit.source_reception()));
+            ctx.send_event(&Event::CommandResult { command: "set_headphone_accommodations".into(), request_id: request.request_id,
+                ok: current && result.is_ok(), message: if current { result.err().unwrap_or_default() } else { String::new() } });
             ctx.push_state();
         });
     }
@@ -2013,6 +2536,7 @@ struct HearingRequest {
     on: bool,
     mode: Option<hearing::Mode>,
     expected: Option<ipc::HearingAidSettings>,
+    expected_boost_request: Option<bool>,
     settings: Option<ipc::HearingAidSettings>,
 }
 
@@ -2083,11 +2607,8 @@ fn confirm_hearing_mode(
         }
         let _preference = ctx.mic_preference.lock().unwrap();
         let mut state = ctx.state.lock().unwrap();
-        if ctx.capture_active.load(Ordering::Acquire)
-            || ctx.mic_on.load(Ordering::Acquire)
-            || !matches!(state.mic_state.as_str(), "idle" | "unavailable")
-            || ctx.pipe.status() != Some(0)
-        {
+        if !settings_microphone_idle(&state, ctx.capture_active.load(Ordering::Acquire),
+            ctx.mic_on.load(Ordering::Acquire), ctx.pipe.status()) {
             ctx.wants_settings_refresh.lock().unwrap().take();
             return Err("The mode change was sent. Finish recording and refresh device settings to confirm it.".into());
         }
@@ -2146,16 +2667,39 @@ impl HearingRequest {
     }
 }
 
-fn hearing_request(ctx: &Ctx, requested: Option<HearingRequest>) {
+fn hearing_write(ctx: &Ctx, device_id: &str, request: HearingRequest) {
+    hearing_request_if(ctx, Some(request), || {
+        // hearing_request_if holds settings_write through reservation. Pair
+        // selection holds it too. Equal fittings do not identify a pair.
+        if command_targets_selected_pair(Some(device_id), &ctx.state.lock().unwrap().device_id) {
+            return true;
+        }
+        ctx.send_event(&Event::CommandResult {
+            command: request.command().into(),
+            request_id: request.request_id,
+            ok: false,
+            message: "Check the selected AirPods before changing hearing settings.".into(),
+        });
+        false
+    });
+}
+
+fn hearing_request_if(ctx: &Ctx, requested: Option<HearingRequest>, current: impl FnOnce() -> bool) {
     let disabling = requested.is_some_and(|request| !request.on);
+    let fitting = requested.is_some_and(|request| request.on && request.mode.is_none());
     let work = {
         let _write = ctx.settings_write.lock().unwrap();
+        if !current() { return; }
         // Reserve the idle check through pending publication against microphone START.
         let _preference = ctx.mic_preference.lock().unwrap();
         let driver = ctx.driver_cell.lock().unwrap().clone();
         let authorized = hearing::authorization();
         let mut state = ctx.state.lock().unwrap();
-        let error = if !state.connected
+        let error = if state.headphone_accommodations.as_ref().is_some_and(|s| s.pending) {
+            Some("Wait for Headphone Accommodations to finish before changing hearing assistance.")
+        } else if requested.is_some_and(|request| request.on) && ctx.accommodations_edits.lock().unwrap().has_sent() {
+            Some("Reconnect the AirPods to confirm Headphone Accommodations before enabling hearing assistance.")
+        } else if !state.connected
             || state.link_stale
             || !device_models::hearing_aid(&state)
             || ctx.user_disconnected.load(Ordering::Acquire)
@@ -2163,14 +2707,10 @@ fn hearing_request(ctx: &Ctx, requested: Option<HearingRequest>) {
             || driver.is_none()
         {
             Some("Connect supported AirPods before changing hearing assistance.")
-        } else if !disabling && state.hearing_aid_pending {
+        } else if !disabling && (state.hearing_aid_pending || state.transparency_pending) {
             Some("Wait for the current hearing-settings request to finish.")
-        } else if !disabling
-            && (ctx.capture_active.load(Ordering::Acquire)
-                || ctx.mic_on.load(Ordering::Acquire)
-                || !matches!(state.mic_state.as_str(), "idle" | "unavailable")
-                || ctx.pipe.status().is_some_and(|streams| streams != 0))
-        {
+        } else if !disabling && !settings_microphone_idle(&state,
+            ctx.capture_active.load(Ordering::Acquire), ctx.mic_on.load(Ordering::Acquire), ctx.pipe.status()) {
             Some("Stop recording and wait for microphone recovery before reading or changing hearing settings.")
         } else if requested.is_some_and(|request| {
             request.mode.is_none()
@@ -2179,24 +2719,21 @@ fn hearing_request(ctx: &Ctx, requested: Option<HearingRequest>) {
                     || request.expected.is_none_or(|s| !s.is_valid()))
         }) {
             Some("Complete, valid audiograms and hearing settings are required.")
-        } else if requested.is_some_and(|request| request.on && request.mode.is_none())
-            && (state.hearing_aid_settings.is_none() || !hearing::has_current_read())
-        {
-            Some("Read the existing audiograms before enabling or editing hearing assistance.")
-        } else if requested.is_some_and(|request| request.on && request.mode.is_none())
-            && !hearing::can_edit_current_read()
-        {
+        } else if fitting && (state.hearing_aid_settings.is_none() || !hearing::has_current_read()) {
+            Some("The hearing profile has not loaded yet.")
+        } else if fitting && !hearing::can_edit_current_read() {
             Some("These hearing settings are read-only in NTPods.")
         } else if requested.is_some_and(|request| {
             request.mode.is_none()
                 && request.on
-                && !request.matches_baseline(state.hearing_aid_settings)
+                && (!request.matches_baseline(state.hearing_aid_settings)
+                    || request.expected_boost_request != hearing::boost_requested())
         }) {
-            Some("Hearing settings changed since this edit began. Read them again before editing.")
-        } else if requested.is_some_and(|request| request.on && request.mode.is_none())
-            && hearing::reported_state().0.is_none()
-        {
-            Some("Reconnect to confirm whether hearing assistance is enabled before changing it.")
+            Some("Hearing settings changed. Try your change again.")
+        } else if fitting && hearing::reported_state().0 != Some(true) {
+            Some("Turn on Hearing Aid before editing its settings.")
+        } else if fitting {
+            hearing::fitting_media_enabled().err()
         } else {
             None
         };
@@ -2208,7 +2745,11 @@ fn hearing_request(ctx: &Ctx, requested: Option<HearingRequest>) {
                 None => Ok(hearing::next_gen()),
             },
         };
-        state.hearing_aid_error = generation.as_ref().err().cloned();
+        // A rejected edit has its own command result. A profile error would also
+        // discard the last valid fitting in every connected editor.
+        if generation.is_ok() || !fitting {
+            state.hearing_aid_error = generation.as_ref().err().cloned();
+        }
         if let Err(error) = generation {
             if requested.is_none() {
                 state.hearing_aid_settings = None;
@@ -2254,6 +2795,7 @@ fn hearing_request(ctx: &Ctx, requested: Option<HearingRequest>) {
                     authorized,
                     request.expected,
                     request.settings,
+                    request.expected_boost_request,
                 ),
                 None => {
                     hearing::read(&driver, gen).map(|value| value.map(hearing::Applied::Settings))
@@ -2305,8 +2847,12 @@ fn hearing_request(ctx: &Ctx, requested: Option<HearingRequest>) {
                 Ok(Some(hearing::Applied::Requested(_))) => unreachable!(),
                 Err(error) => {
                     log(&format!("Hearing settings: {error}"));
-                    state.hearing_aid_settings = None;
-                    state.hearing_aid_error = Some(error.clone());
+                    // apply invalidates the read after a failed ATT transaction.
+                    // Earlier authorization failures leave the profile intact.
+                    if !fitting || !hearing::has_current_read() || !hearing::att_available() {
+                        state.hearing_aid_settings = None;
+                        state.hearing_aid_error = Some(error.clone());
+                    }
                     Err(error)
                 }
                 Ok(None) => return,
@@ -2604,6 +3150,7 @@ fn hardware_diagnostics_read_error(
     {
         Some("Stop recording and wait for microphone recovery before reading hardware checks.")
     } else if state.hearing_aid_pending
+        || state.headphone_accommodations.as_ref().is_some_and(|s| s.pending)
         || state.transparency_pending
         || state.loud_sound_reduction_pending
         || state.hearing_metadata_pending
@@ -2618,11 +3165,22 @@ fn transparency_request(
     ctx: &Ctx,
     requested: Option<ipc::TransparencySettings>,
     expected: Option<ipc::TransparencySettings>,
+    device_id: Option<&str>,
 ) {
     let work = {
         let _write = ctx.settings_write.lock().unwrap();
         let driver = ctx.driver_cell.lock().unwrap().clone();
         let mut state = ctx.state.lock().unwrap();
+        if !command_targets_selected_pair(device_id, &state.device_id) {
+            return;
+        }
+        if state.headphone_accommodations.as_ref().is_some_and(|s| s.pending) {
+            state.transparency_error = Some("Wait for Headphone Accommodations to finish before changing Custom Transparency.".into());
+            drop(state);
+            drop(_write);
+            ctx.push_state();
+            return;
+        }
         if state.transparency_pending {
             return;
         }
@@ -2637,10 +3195,12 @@ fn transparency_request(
             || driver.is_none()
         {
             Some("Connect the AirPods before changing Custom Transparency.")
+        } else if state.hearing_aid_pending {
+            Some("Wait for the Hearing Aid adjustment to finish.")
         } else if requested.is_some() && state.transparency.is_none() {
-            Some("Read Custom Transparency from the AirPods before changing it.")
+            Some("Custom Transparency has not loaded yet.")
         } else if requested.is_some() && (expected.is_none() || expected != state.transparency) {
-            Some("Custom Transparency changed since this edit began. Read the settings again.")
+            Some("Custom Transparency changed. Try your change again.")
         } else {
             None
         };
@@ -2678,7 +3238,7 @@ fn transparency_request(
                     Ok(Some(value)) => {
                         state.transparency = Some(value);
                         state.transparency_error = requested.filter(|s| *s != value)
-                            .map(|_| "AirPods did not apply Custom Transparency. Read the settings and try again.".into());
+                            .map(|_| "AirPods did not apply Custom Transparency. Reconnect before trying again.".into());
                     }
                     Err(error) => {
                         log(&format!("Custom Transparency: {error}"));
@@ -2694,6 +3254,7 @@ fn transparency_request(
 
 fn reset_device_settings(ctx: &Ctx) {
     hearing::invalidate_session();
+    ctx.accommodations_edits.lock().unwrap().clear();
     ctx.case_observed_tick.store(0, Ordering::Release);
     ctx.hr_generation.fetch_add(1, Ordering::AcqRel);
     let saved_allow_off = companion_prefs::allow_off_choice(ctx, ctx.mac(), device_settings::load_allow_off_choice(ctx.mac()));
@@ -2707,6 +3268,10 @@ fn reset_device_settings(ctx: &Ctx) {
             ctx.mac() == token.address && ctx.connect_requested.is_current(token.connection)
         });
     pending.reset(&mut state);
+    if let Some(accommodations) = &mut state.headphone_accommodations {
+        accommodations.pending = ctx.accommodations_confirmation.lock().unwrap().is_some_and(|token|
+            ctx.mac() == token.address && ctx.connect_requested.is_current(token.connection));
+    }
     state.aacp_capabilities.clear();
     state.hearing_aid_pending = confirming;
     if device_settings::supports_silent_allow_off(&state.model) {
@@ -2805,8 +3370,9 @@ fn take_settings_refresh(ctx: &Ctx, mic: &mic_lifecycle::Lifecycle) -> bool {
         ctx.capture_active.load(Ordering::Acquire),
     );
     let mut state = ctx.state.lock().unwrap();
+    let confirmation = *ctx.hearing_confirmation.lock().unwrap();
     let confirming = requested.bypasses_cooldown(
-        *ctx.hearing_confirmation.lock().unwrap(),
+        confirmation,
         ctx.mac(),
         ctx.connect_requested.snapshot(),
     );
@@ -2831,7 +3397,7 @@ fn take_settings_refresh(ctx: &Ctx, mic: &mic_lifecycle::Lifecycle) -> bool {
     } else if !confirming && last.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
         Some("Wait a few seconds before refreshing settings again.".into())
     } else {
-        // Hearing confirmation retains its driver handle, so it only reopens AACP/ATT.
+        // The disconnect IOCTL also closes playback, even with a retained driver handle.
         *last = Some(Instant::now());
         state.connected = false;
         None
@@ -2847,9 +3413,21 @@ fn take_settings_refresh(ctx: &Ctx, mic: &mic_lifecycle::Lifecycle) -> bool {
 struct ControlLinkStatus {
     stale: bool,
     disconnected_checks: u32,
+    accepted: bool,
 }
 
 impl ControlLinkStatus {
+    fn peer_closed(&mut self, data: &[u8], close: impl FnOnce(bool)) -> bool {
+        if aap::is_service_close(data) {
+            close(self.accepted);
+            return true;
+        }
+        if !self.accepted {
+            self.accepted = aap::service_accepted(data);
+        }
+        false
+    }
+
     fn observe(
         &mut self,
         driver_state: Option<u32>,
@@ -2914,27 +3492,6 @@ fn update_auto_pause(
     result
 }
 
-fn update_conversation_volume(
-    duck: &Mutex<volume::ConvDuck>,
-    state: &Mutex<Snapshot>,
-    percent: u8,
-    persist: impl FnOnce() -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    if percent > 100 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "percent must be 0..=100",
-        ));
-    }
-    let mut duck = duck.lock().unwrap();
-    duck.set_limit(percent);
-    state.lock().unwrap().conversation_volume = percent;
-    // Serialize persistence with the preference so two clients cannot save out of order.
-    let result = persist();
-    drop(duck);
-    result
-}
-
 fn send_name_request(
     name: &str,
     send: impl FnOnce() -> io::Result<()>,
@@ -2970,6 +3527,7 @@ fn request_audio_connection(ctx: &Ctx, state: &mut Snapshot, why: &'static str) 
         return false;
     };
     companion::local_connected(ctx);
+    ctx.case_wake.lock().unwrap().connected();
     ctx.case_return.lock().unwrap().cancel();
     ctx.user_disconnected.store(false, Ordering::Release);
     ctx.connect_requested.store(true, Ordering::Release);
@@ -2981,54 +3539,121 @@ fn request_audio_connection(ctx: &Ctx, state: &mut Snapshot, why: &'static str) 
     true
 }
 
-fn resume_case_return(ctx: &Ctx, address: u64, received_ms: u64) {
-    if dongle::inhibits(ctx, false) { return; }
-    let _companion_action = ctx.companion_actions.lock().unwrap();
+#[cfg(feature = "experimental-playback")]
+fn automatic_route_available(ctx: &Ctx, address: u64) -> bool {
+    !ctx.manually_disconnected(address)
+        && ctx.companion.lock().unwrap().allows_windows_audio(address)
+        && media::allows_endpoint_setup(ctx)
+}
+
+// A healthy control session and a *current* Classic link can authorize native
+// audio without an outgoing Windows Connect. A BLE sighting cannot do this.
+// Retry deferred adoption on the next status tick (notably late driver binding).
+#[cfg(feature = "experimental-playback")]
+fn adopt_windows_audio(
+    ctx: &Ctx,
+    address: u64,
+    request: u64,
+    classic_connected: impl FnOnce(u64) -> bool,
+    reserve: impl FnOnce() -> Option<u64>,
+) -> bool {
+    if request & 3 != 1 || !ctx.connect_requested.is_current(request)
+        || address == 0 || ctx.mac() != address || !classic_connected(address)
+    {
+        return false;
+    }
+    let _action = ctx.companion_actions.lock().unwrap();
     #[cfg(feature = "hearing-test-research")]
-    let Ok(probe) = HEARING_TEST_PROBE.try_lock() else {
-        return;
-    };
+    let Ok(probe) = HEARING_TEST_PROBE.try_lock() else { return false };
     #[cfg(feature = "hearing-test-research")]
-    if probe.is_some() {
-        return;
+    if probe.is_some() { return false; }
+    if !automatic_route_available(ctx, address) {
+        return false;
     }
     let finder = ctx.nearby_finder.lock().unwrap();
-    if finder.active() {
-        return;
-    }
     let _preference = ctx.mic_preference.lock().unwrap();
     let mut state = ctx.state.lock().unwrap();
-    if dongle::inhibits_native(&state.dongle, false)
-        || ctx.mac() != address
-        || ctx.connect_requested.explicit()
+    if finder.active() || ctx.mac() != address || !state.connected || state.link_stale
+        || !state.playback_native_driver || !state.playback_available
+        || state.playback_mode == ipc::PlaybackMode::Windows
+        || ctx.shutting_down.load(Ordering::Acquire)
+        || ctx.user_disconnected.load(Ordering::Acquire)
+        || ctx.wants_reconnect.load(Ordering::Acquire)
+        || ctx.dongle.inhibits(&state.dongle, false)
+        || ctx.paired_target.lock().unwrap().is_some()
+        || ctx.pending_audio_disconnect.lock().unwrap().blocks_playback()
+        || diagnostic_controls::active(&state)
+        || !native_reconnect_allowed(&state, ctx.mic_on.load(Ordering::Acquire))
+        || !ctx.connect_requested.is_current(request)
+        || !ctx.case_wake.lock().unwrap().may_start_audio(ctx.mic_clock.elapsed().as_millis() as u64)
+        || reserve().is_none()
+        || !ctx.connect_requested.adopt_windows_audio(request)
+    {
+        return false;
+    }
+    // The playback manager rechecks Classic, arms signaling and opens the
+    // provider. Don't send another service connect or reset companion ownership.
+    ctx.case_wake.lock().unwrap().connected();
+    ctx.case_return.lock().unwrap().cancel();
+    reserve_native_playback_transition(&mut state);
+    true
+}
+
+// A fresh removal gets one control-only connection. Recheck all vetoes
+// immediately before the receiver actually pages the selected Bluetooth peer.
+#[cfg(feature = "experimental-playback")]
+fn wake_controls(
+    ctx: &Ctx,
+    address: u64,
+    request: Option<u64>,
+    paired: impl FnOnce(u64) -> bool,
+) -> bool {
+    if request.is_none() && !ctx.case_wake.lock().unwrap().ready(ctx.mic_clock.elapsed().as_millis() as u64) {
+        return false;
+    }
+    if address == 0 || !paired(address) || devnode::recovering() {
+        return false;
+    }
+    let _action = ctx.companion_actions.lock().unwrap();
+    #[cfg(feature = "hearing-test-research")]
+    let Ok(probe) = HEARING_TEST_PROBE.try_lock() else { return false };
+    #[cfg(feature = "hearing-test-research")]
+    if probe.is_some() { return false; }
+    if !automatic_route_available(ctx, address) || playback::route_hold(ctx).is_some() {
+        return false;
+    }
+    let finder = ctx.nearby_finder.lock().unwrap();
+    let _preference = ctx.mic_preference.lock().unwrap();
+    let state = ctx.state.lock().unwrap();
+    if finder.active() || ctx.dongle.inhibits(&state.dongle, false)
+        || ctx.mac() != address || state.connected
         || ctx.user_disconnected.load(Ordering::Acquire)
         || ctx.shutting_down.load(Ordering::Acquire)
-        || !state.playback_native_driver
+        || ctx.wants_reconnect.load(Ordering::Acquire)
+        || !state.playback_native_driver || !state.playback_available
+        || state.playback_mode == ipc::PlaybackMode::Windows
         || diagnostic_controls::active(&state)
         || !pairing_handoff_allowed(
             &state,
             ctx.capture_active.load(Ordering::Acquire),
             ctx.mic_on.load(Ordering::Acquire),
         )
-        || ctx.pending_audio_disconnect.lock().unwrap().is_pending()
+        || ctx.pending_audio_disconnect.lock().unwrap().blocks_playback()
         || ctx.paired_target.lock().unwrap().is_some()
-        || !ctx.case_return.lock().unwrap().take_open(
-            address,
-            ctx.connect_requested.snapshot(),
-            true,
-            received_ms,
-            ctx.mic_clock.elapsed().as_millis() as u64,
-        )
     {
-        return;
+        return false;
     }
-    if request_audio_connection(ctx, &mut state, "case return") {
-        log("connection: resuming the previous PC session after case wake");
+    let now = ctx.mic_clock.elapsed().as_millis() as u64;
+    let mut wake = ctx.case_wake.lock().unwrap();
+    if let Some(request) = request {
+        return ctx.connect_requested.is_current(request) && wake.may_page(request, now);
     }
-    drop(state);
-    drop(_preference);
-    drop(finder);
-    ctx.push_state();
+    if !wake.ready(now) || !ctx.connect_requested.claim() {
+        return false;
+    }
+    wake.begin(ctx.connect_requested.snapshot());
+    log("connection: paired earbud removal, opening controls only");
+    true
 }
 
 fn native_reconnect_allowed(state: &Snapshot, mic_on: bool) -> bool {
@@ -3071,6 +3696,16 @@ fn microphone_toggle_starts(
     stream_active: bool,
 ) -> bool {
     !demand.wanted(now, enabled, capture, true) && !stream_active
+}
+
+#[cfg(feature = "experimental-playback")]
+fn unchanged_game_mode(cmd: &Command, selected: &playback::Selection) -> bool {
+    let Command::SetPlaybackGameMode { enabled, target_ms, adaptive } = cmd else {
+        return false;
+    };
+    // An adaptive hold may temporarily use a different target from the saved preference.
+    selected.game_mode.requested(*enabled, *target_ms, *adaptive)
+        .is_ok_and(|next| next == selected.game_mode)
 }
 
 #[cfg(feature = "experimental-playback")]
@@ -3146,13 +3781,18 @@ fn audio_change_error(ctx: &Ctx, reason: BufferPauseFor, message: String) {
     ctx.push_state();
 }
 
-fn disconnect_device(ctx: &Ctx) {
+fn disconnect_device(ctx: &Ctx, manual: bool) {
     clear_nearby_finder(ctx);
     cancel_microphone_request(ctx);
     hearing::invalidate_session();
     silence_mic(ctx);
     {
         let _state = ctx.state.lock().unwrap();
+        if manual {
+            ctx.save_disconnect(ctx.mac(), true);
+        }
+        ctx.case_wake.lock().unwrap().connected();
+        ctx.wants_reconnect.store(false, Ordering::Release);
         ctx.case_return.lock().unwrap().cancel();
         ctx.wants_settings_refresh.lock().unwrap().take();
         ctx.user_disconnected.store(true, Ordering::Release);
@@ -3179,69 +3819,14 @@ fn disconnect_device(ctx: &Ctx) {
     }
 }
 
-fn native_media_route(ctx: &Ctx, address: u64) -> bool {
-    let state = ctx.state.lock().unwrap();
-    ctx.mac() == address
-        && state.connected
-        && !state.link_stale
-        && state.audio_output_ready
-        && !ctx.shutting_down.load(Ordering::Acquire)
-        && (state.playback_mode == ipc::PlaybackMode::Windows || ctx.connect_requested.explicit())
-}
-
-fn native_ear_media(
-    ctx: &Ctx,
-    address: u64,
-    paused: &mut Option<(u64, u64, u64, media::SelectedPause)>,
-    previous: [aap::EarStatus; 2],
-    current: [aap::EarStatus; 2],
-) {
-    if paused.as_ref().is_some_and(|(_, request, intent, ticket)| {
-        !ctx.connect_requested.is_current(*request)
-            || bt::playback_intent() != *intent
-            || matches!(ticket.poll(), Some(media::PauseReceipt::Quiet
-                | media::PauseReceipt::Failed | media::PauseReceipt::Resumed(_)))
-    }) {
-        *paused = None;
-    }
-    let policy = ctx.auto_pause.lock().unwrap();
-    let Some(permission) = policy.permission(native_media_route(ctx, address)) else {
-        *paused = None;
-        return;
-    };
-    let action = aap::ear_media_action(previous, current);
-    if action == Some(aap::EarAction::Resume) {
-        if let Some((recorded, request, intent, ticket)) = paused.as_mut() {
-            if *recorded == permission {
-                let recorded = *recorded;
-                let current = ctx.clone();
-                let request = *request;
-                let intent = *intent;
-                ticket.resume(move || {
-                    let route = native_media_route(&current, address)
-                        && current.connect_requested.is_current(request)
-                        && bt::playback_intent() == intent;
-                    current.auto_pause.lock().unwrap().permission(route) == Some(recorded)
-                });
-            } else {
-                *paused = None;
-            }
-        }
-    } else if action == Some(aap::EarAction::Pause) && paused.is_none() {
-        *paused = Some((
-            permission,
-            ctx.connect_requested.snapshot(),
-            bt::playback_intent(),
-            media::SelectedPause::start(address),
-        ));
-    }
-}
+use media::native_ear_media;
 
 fn apply_command(ctx: &Ctx, cmd: Command) {
     // Commands may contain personal settings; do not log payloads.
     if ctx.shutting_down.load(Ordering::Acquire) {
         return;
     }
+    companion::pairing_override(ctx, &cmd);
     if dongle::apply(ctx, &cmd) { return; }
     if dongle_health::apply(ctx, &cmd) { return; }
     if companion_prefs::apply_local(ctx, &cmd) || companion::apply_local(ctx, &cmd) {
@@ -3284,6 +3869,15 @@ fn apply_command(ctx: &Ctx, cmd: Command) {
             let reason = buffer_pause_for(&cmd, capture, toggle_starts);
             let (microphone, playback) = if reason.is_some() {
                 let selected = ctx.playback_selection.lock().unwrap();
+                // Reserving a pause cancels an automatic hold before the setting is applied.
+                if unchanged_game_mode(&cmd, &selected)
+                    && !ctx.audio_change_busy.load(Ordering::Acquire)
+                {
+                    drop(selected);
+                    drop(_preference);
+                    ctx.push_state();
+                    return;
+                }
                 (
                     Some(MicrophoneRequest::read(ctx)),
                     Some((bt::playback_intent(), selected.revision, selected.bitrates)),
@@ -3434,17 +4028,24 @@ fn apply_prepared_command(
         None
     };
     match cmd {
-        Command::DongleControl { .. } | Command::DongleHealth { .. } => unreachable!(),
-        Command::SetDongleAudioProfile { .. } | Command::GetDonglePerformance => {},
+        Command::SelectDongle { .. } | Command::DongleControl { .. } | Command::DongleHealth { .. } => unreachable!(),
+        Command::DongleLoudSoundReduction { .. } => {},
+        Command::SetDongleAudioProfile { .. } | Command::SetDongleEq { .. }
+        | Command::GetDonglePerformance => {},
         Command::CompanionLink { .. } | Command::CompanionStatus
-        | Command::CompanionSwitch { .. } | Command::CompanionForget
-        | Command::CompanionSetPreference { .. } | Command::CompanionCallConsent { .. } => unreachable!(),
-        Command::GetLoudSoundReduction => loud_sound_request(ctx, None),
-        Command::GetTransparency => transparency_request(ctx, None, None),
-        Command::SetTransparency { settings, expected } => {
-            transparency_request(ctx, Some(settings), expected)
+        | Command::CompanionBeginPairing { .. } | Command::CompanionCancelPairing { .. }
+        | Command::CompanionSwitch { .. } | Command::CompanionForget { .. }
+        | Command::CompanionSetPreference { .. } | Command::CompanionCallConsent { .. }
+        | Command::SetAutoPause { .. } | Command::SetConversationVolume { .. } => unreachable!(),
+        Command::ChargeToFull { device_id, session } => charge_to_full::request(ctx, &device_id, session),
+        Command::GetLoudSoundReduction => loud_sound_request(ctx, None, None),
+        Command::GetTransparency => transparency_request(ctx, None, None, None),
+        Command::SetTransparency { settings, expected, device_id } => {
+            transparency_request(ctx, Some(settings), expected, device_id.as_deref())
         }
-        Command::SetLoudSoundReduction { on } => loud_sound_request(ctx, Some(on)),
+        Command::SetLoudSoundReduction { on, device_id } => {
+            loud_sound_request(ctx, Some(on), device_id.as_deref())
+        }
         Command::Ping => {}
         Command::Hello { .. } | Command::GetState => ctx.push_state(),
         Command::SetAnc { mode, device_id } => {
@@ -3472,6 +4073,9 @@ fn apply_prepared_command(
             if let Err(message) = result {
                 ctx.overlay(message);
             }
+        }
+        cmd @ (Command::SetSpatial { .. } | Command::SetSpatialRoom { .. } | Command::RecenterSpatial { .. }) => {
+            spatial_settings::apply(ctx, cmd)
         }
         Command::SetPlaybackMode { mode } => {
             #[cfg(feature = "experimental-playback")]
@@ -3559,12 +4163,16 @@ fn apply_prepared_command(
                 ctx.push_state();
             }
         }
-        Command::SetPlaybackGameMode { enabled } => {
+        Command::SetPlaybackGameMode {
+            enabled,
+            target_ms,
+            adaptive,
+        } => {
             #[cfg(feature = "experimental-playback")]
-            playback::set_game_mode(ctx, enabled, playback_request.unwrap());
+            playback::set_game_mode(ctx, enabled, target_ms, adaptive, playback_request.unwrap());
             #[cfg(not(feature = "experimental-playback"))]
             {
-                let _ = enabled;
+                let _ = (enabled, target_ms, adaptive);
                 ctx.state.lock().unwrap().playback_error =
                     Some("Playback codecs are unavailable in this build.".into());
                 ctx.push_state();
@@ -3598,6 +4206,7 @@ fn apply_prepared_command(
             low,
             mid,
             high,
+            device_id,
         } => {
             set_equalizer(
                 ctx,
@@ -3607,16 +4216,8 @@ fn apply_prepared_command(
                     mid,
                     high,
                 },
+                device_id.as_deref(),
             );
-        }
-        Command::SetAutoPause { on } => {
-            let saved = update_auto_pause(&ctx.auto_pause, &ctx.state, on, || {
-                persist_preference("auto-pause", on.to_string().as_bytes())
-            });
-            if saved.is_err() {
-                ctx.overlay("Could not save automatic pause for the next start.");
-            }
-            ctx.push_state();
         }
         Command::SetBleScanWhileConnected { enabled } => {
             let saved = {
@@ -3632,48 +4233,35 @@ fn apply_prepared_command(
             }
             ctx.push_state();
         }
-        Command::SetConversationVolume { percent } => {
-            let saved = update_conversation_volume(&ctx.conv_duck, &ctx.state, percent, || {
-                persist_preference("conversation-volume", percent.to_string().as_bytes())
-            });
-            if saved.is_err() {
-                ctx.overlay("Could not save conversation volume for the next start.");
-            }
-            ctx.push_state();
+        Command::StepVolume { delta, device_id } => {
+            ctx.change_volume(device_id.as_deref(), |target| volume::step(target, delta));
         }
-        Command::StepVolume { delta } => {
-            let target = ctx.volume_target();
-            {
-                let mut duck = ctx.conv_duck.lock().unwrap();
-                duck.manual_override(volume::step(target, delta).as_deref());
-            }
-            ctx.sync_volume();
+        Command::SetVolume { percent, device_id } => {
+            ctx.change_volume(device_id.as_deref(), |target| volume::set(target, percent.min(100)));
         }
-        Command::SetVolume { percent } => {
-            let target = ctx.volume_target();
-            {
-                let mut duck = ctx.conv_duck.lock().unwrap();
-                duck.manual_override(volume::set(target, percent.min(100)).as_deref());
-            }
-            ctx.sync_volume();
+        Command::ToggleMute { device_id } => {
+            ctx.change_volume(device_id.as_deref(), volume::toggle_mute);
         }
-        Command::ToggleMute => {
-            let target = ctx.volume_target();
-            {
-                let mut duck = ctx.conv_duck.lock().unwrap();
-                duck.manual_override(volume::toggle_mute(target).as_deref());
-            }
-            ctx.sync_volume();
-        }
-        Command::SetHeartRate { on } => set_heart_rate(ctx, on),
+        Command::SetHeartRate { on } => set_heart_rate(ctx, on, None),
         Command::SetHeadTracking { on } => {
             set_head_tracking(ctx, on);
         }
         // These require command-pipe ownership and are handled by ipc_server.
-        Command::StartNearbyFinder { .. } | Command::StopNearbyFinder { .. } => {}
+        Command::StartNearbyFinder { .. } | Command::StopNearbyFinder { .. }
+        | Command::CalibrateSpatial { .. } => {}
+        Command::SetCaseKeepAwake { device_id, enabled, request_id } => {
+            case_awake::set(ctx, &device_id, enabled, request_id);
+        }
         Command::ProbeHearingTestMode { .. } => {}
-        Command::GetHearingAid => hearing_request(ctx, None),
+        Command::GetHearingAid => hearing_request_if(ctx, None, || true),
+        Command::GetHeadphoneAccommodations { device_id } => accommodations_request(ctx, &device_id, None),
+        Command::SetHeadphoneAccommodations { request_id, device_id, session, revision, edit_version, phone, media, preset, audiogram } => {
+            accommodations_request(ctx, &device_id, Some(AccommodationsRequest {
+                request_id, session, revision, edit_version, phone, media, preset, audiogram,
+            }));
+        }
         Command::GetHardwareDiagnostics => hardware_diagnostics_request(ctx),
+        Command::ReadBatteryHealth { device_id, session } => battery_health::request(ctx, &device_id, session),
         Command::GetHearingMetadata { device_id } => {
             diagnostic_controls::read_metadata(ctx, &device_id)
         }
@@ -3686,43 +4274,49 @@ fn apply_prepared_command(
             request_id,
             device_id,
         } => diagnostic_controls::cancel_check(ctx, request_id, &device_id),
-        Command::SetHearingAidMode { request_id, on } => hearing_request(
+        Command::SetHearingAidMode { request_id, device_id, on } => hearing_write(
             ctx,
-            Some(HearingRequest {
+            &device_id,
+            HearingRequest {
                 request_id,
                 on,
                 mode: Some(hearing::Mode::HearingAid),
                 expected: None,
+                expected_boost_request: None,
                 settings: None,
-            }),
+            },
         ),
-        Command::SetMediaAssist { request_id, on } => hearing_request(
+        Command::SetMediaAssist { request_id, device_id, on } => hearing_write(
             ctx,
-            Some(HearingRequest {
+            &device_id,
+            HearingRequest {
                 request_id,
                 on,
                 mode: Some(hearing::Mode::MediaAssist),
                 expected: None,
+                expected_boost_request: None,
                 settings: None,
-            }),
+            },
         ),
         Command::SetHearingAid {
             request_id,
+            device_id,
             on,
             expected,
+            expected_boost_request,
             settings,
-        } => {
-            hearing_request(
-                ctx,
-                Some(HearingRequest {
-                    request_id,
-                    on,
-                    mode: None,
-                    expected,
-                    settings,
-                }),
-            );
-        }
+        } => hearing_write(
+            ctx,
+            &device_id,
+            HearingRequest {
+                request_id,
+                on,
+                mode: None,
+                expected,
+                expected_boost_request,
+                settings,
+            },
+        ),
         Command::PairingCompleted { address } => {
             begin_pairing_handoff(ctx, &address);
         }
@@ -3733,7 +4327,9 @@ fn apply_prepared_command(
                 if playback_request.is_some_and(|request| bt::playback_intent() != request.0) {
                     return;
                 }
-                request_audio_connection(ctx, &mut state, "user");
+                if request_audio_connection(ctx, &mut state, "user") {
+                    ctx.save_disconnect(ctx.mac(), false);
+                }
             }
             drop(reconnect_guard.take());
             if ctx.receiver_done.load(Ordering::Acquire) {
@@ -3746,6 +4342,10 @@ fn apply_prepared_command(
             ctx.overlay("Rebuilding the audio route…");
             let (mac, intent) = {
                 let mut state = ctx.state.lock().unwrap();
+                if ctx.manually_disconnected(ctx.mac()) {
+                    ctx.overlay("Select Connect before rebuilding audio.");
+                    return;
+                }
                 #[cfg(feature = "experimental-playback")]
                 if playback_request.is_some_and(|request| bt::playback_intent() != request.0) {
                     return;
@@ -3773,6 +4373,10 @@ fn apply_prepared_command(
             });
         }
         Command::RepairConnection => {
+            if ctx.manually_disconnected(ctx.mac()) {
+                ctx.overlay("Select Connect before repairing the connection.");
+                return;
+            }
             // Repeated handle reopens can leave the devnode in Code 38; debounce repairs.
             // The receiver reopens AAP and ATT after microphone cleanup.
             {
@@ -3830,7 +4434,7 @@ fn apply_prepared_command(
             ctx.push_state();
         }
         Command::Disconnect => {
-            disconnect_device(ctx);
+            disconnect_device(ctx, true);
         }
         Command::SetName { name, request_id } => {
             let driver = ctx.driver_cell.lock().unwrap().clone();
@@ -3859,7 +4463,7 @@ fn apply_prepared_command(
             hearing::invalidate_session();
             clear_nearby_finder(ctx);
             ctx.shutting_down.store(true, Ordering::Release);
-            ctx.case_return.lock().unwrap().cancel();
+            ctx.case_return.lock().unwrap().shutdown(ctx.mic_clock.elapsed().as_millis() as u64);
             bt::begin_audio_shutdown();
             set_microphone_enabled(ctx, false, false, None);
             silence_mic(ctx);
@@ -3871,6 +4475,8 @@ fn apply_prepared_command(
             while Instant::now() < deadline {
                 if ctx.receiver_done.load(Ordering::Acquire)
                     && ctx.playback_done.load(Ordering::Acquire)
+                    && ctx.case_awake_done.load(Ordering::Acquire)
+                    && ctx.wx_host_done.load(Ordering::Acquire)
                 {
                     audio_done = bt::finish_audio_shutdown();
                     if audio_done {
@@ -3880,7 +4486,9 @@ fn apply_prepared_command(
                 thread::sleep(Duration::from_millis(50));
             }
             let receiver_done = ctx.receiver_done.load(Ordering::Acquire)
-                && ctx.playback_done.load(Ordering::Acquire);
+                && ctx.playback_done.load(Ordering::Acquire)
+                && ctx.case_awake_done.load(Ordering::Acquire)
+                && ctx.wx_host_done.load(Ordering::Acquire);
             if !receiver_done || !audio_done {
                 log("shutdown: recovery deadline expired; closing process handles");
             }
@@ -3888,6 +4496,7 @@ fn apply_prepared_command(
             if !matches!(playback_pending, Ok(false)) {
                 log("shutdown: playback restoration is still pending");
             }
+            daemon_log::drain();
             std::process::exit(shutdown_exit_code(
                 receiver_done,
                 audio_done,
@@ -4061,6 +4670,8 @@ fn reset_pair_snapshot(state: &mut Snapshot, mac: u64, name: &str) {
         playback_aac_eld_bitrate: state.playback_aac_eld_bitrate,
         playback_link: state.playback_link,
         playback_game_mode: state.playback_game_mode,
+        playback_game_target_ms: state.playback_game_target_ms,
+        playback_game_adaptive: state.playback_game_adaptive,
         playback_available: false,
         playback_state: if state.playback_mode == ipc::PlaybackMode::Windows {
             "windows"
@@ -4076,6 +4687,10 @@ fn begin_pairing_handoff(ctx: &Ctx, address: &str) {
     let Some(address) = bt::parse_pairing_address(address) else {
         return;
     };
+    if ctx.manually_disconnected(address) {
+        ctx.overlay("Select Connect to use these AirPods again.");
+        return;
+    }
     let request = {
         let _state = ctx.state.lock().unwrap();
         ctx.case_return.lock().unwrap().cancel();
@@ -4193,12 +4808,16 @@ fn select_paired_device(ctx: &Ctx, mac: u64, name: &str, request: Option<u64>) -
     let connected = bt::is_connected(mac);
     let _companion_action = ctx.companion_actions.lock().unwrap();
     let _write = ctx.settings_write.lock().unwrap();
+    #[cfg(feature = "experimental-playback")]
+    let spatial = ctx.spatial.load(mac);
     let _mic = ctx.mic_preference.lock().unwrap();
     let _hr = ctx.hr_commands.lock().unwrap();
     let mut pending = ctx.settings_pending.lock().unwrap();
     let mut diagnostic_job = ctx.hardware_check.lock().unwrap();
     let mut state = ctx.state.lock().unwrap();
-    if state.connected
+    let held = ctx.manually_disconnected(mac);
+    if (held && request.is_some())
+        || state.connected
         || ctx.driver_cell.lock().unwrap().is_some()
         || ctx.shutting_down.load(Ordering::Acquire)
         || (ctx.user_disconnected.load(Ordering::Acquire) && request.is_none())
@@ -4220,6 +4839,7 @@ fn select_paired_device(ctx: &Ctx, mac: u64, name: &str, request: Option<u64>) -
         return false;
     }
     ctx.case_return.lock().unwrap().cancel();
+    *ctx.case_wake.lock().unwrap() = case_wake::Wake::default();
     // Passive pair selection only cancels old audio work; it never authorizes playback.
     let intent = bt::begin_audio_request(request.is_some());
     if request.is_some() {
@@ -4227,7 +4847,7 @@ fn select_paired_device(ctx: &Ctx, mac: u64, name: &str, request: Option<u64>) -
     }
     ctx.connect_requested
         .store(request.is_some(), Ordering::Release);
-    if request.is_none() && connected {
+    if request.is_none() && connected && !held {
         ctx.connect_requested.claim();
     }
     let dispatch = if request.is_some() {
@@ -4252,6 +4872,7 @@ fn select_paired_device(ctx: &Ctx, mac: u64, name: &str, request: Option<u64>) -
     reset_pair_snapshot(&mut state, mac, name);
     #[cfg(feature = "experimental-playback")]
     {
+        state.spatial = ctx.spatial.select(mac, spatial);
         state.playback_native_driver = native_bound;
         state.playback_available = native_bound;
     }
@@ -4275,7 +4896,7 @@ fn select_paired_device(ctx: &Ctx, mac: u64, name: &str, request: Option<u64>) -
     drop(_mic);
     drop(_write);
     companion_prefs::initialize(ctx);
-    refresh_nearby_identity(ctx, mac, finder_identity_available);
+    refresh_nearby_identity(ctx, mac, finder_identity_available, false);
     rename::apply(name);
     ctx.push_state();
     if let Some(intent) = dispatch {
@@ -4455,10 +5076,8 @@ fn run_receiver(ctx: Ctx) {
     volume::init(); // COM for the CA volume duck (same MTA)
     log("run_receiver: media init done");
     let mut last_anc = 0u8;
-    // Match local radios against AAP 0x2E reports to identify this PC.
+    // Keep host history across reconnects to detect a newly joined peer.
     let mut last_devices: Option<(u64, Vec<(u64, [u8; 2])>)> = None;
-    let local_radios = bt::local_radio_addresses();
-    log(&format!("bt: local radio count={}", local_radios.len()));
     // Bound connection retries, then require a fresh request or an existing Windows link.
     let mut reach_fails = 0u32;
     // Throttle checks for a restored Windows connection.
@@ -4541,19 +5160,26 @@ fn run_receiver(ctx: Ctx) {
         }
         let mac = ctx.mac();
         // Reopen AAP when Windows reconnects, even if a phone call exhausted retries.
-        // BLE presence alone cannot signal return while the buds keep advertising.
-        // Explicit Disconnect blocks this until Connect or Repair.
+        // A fresh earbud removal can open controls even if Windows missed
+        // the connection. Disconnect persists until the user chooses Connect.
         if dongle::inhibits(&ctx, ctx.connect_requested.explicit()) {
             thread::sleep(Duration::from_millis(500));
             continue;
         }
         if !ctx.connect_requested.load(Ordering::Relaxed) {
             if !ctx.user_disconnected.load(Ordering::Relaxed)
+                && !ctx.manually_disconnected(mac)
                 && !devnode::restart_required(mac)
-                && cooldown_elapsed(resume_poll, Instant::now(), Duration::from_secs(5))
+                && cooldown_elapsed(resume_poll, Instant::now(), Duration::from_secs(1))
             {
                 resume_poll = Some(Instant::now());
                 let windows_connected = bt::is_connected(mac);
+                #[cfg(feature = "experimental-playback")]
+                if !windows_connected
+                    && wake_controls(&ctx, mac, None, |mac| bt::paired_aap_name(mac).is_some())
+                {
+                    continue;
+                }
                 if windows_connected {
                     let _companion_action = ctx.companion_actions.lock().unwrap();
                     let _state = ctx.state.lock().unwrap();
@@ -4612,6 +5238,7 @@ fn run_receiver(ctx: Ctx) {
             }
             ctx.connect_requested.snapshot()
         };
+        let case_page = ctx.case_wake.lock().unwrap().probing(connection_request);
         if previous_request != Some(connection_request) {
             reach_fails = 0;
             previous_request = Some(connection_request);
@@ -4635,6 +5262,11 @@ fn run_receiver(ctx: Ctx) {
                 ctx.state.lock().unwrap().connected = false;
                 *ctx.driver_cell.lock().unwrap() = None;
                 ctx.push_state();
+                if case_page {
+                    ctx.case_wake.lock().unwrap().defer(connection_request, true);
+                    ctx.connect_requested.release(connection_request);
+                    continue;
+                }
                 // A disconnected device may have no devnode. With a Windows link,
                 // request a rate-limited Code 38 check; the task leaves healthy nodes alone.
                 open_fails += 1;
@@ -4716,24 +5348,28 @@ fn run_receiver(ctx: Ctx) {
             }
             *ctx.driver_cell.lock().unwrap() = Some(driver.clone());
         }
+        // Only this one removal generation can initiate AAP without a Classic
+        // link. It is still passive for media, hands-free and microphone use.
         // A passive native link may have vanished while the driver was opening.
         if !ctx.connect_requested.may_open_controls(
             connection_request,
-            ctx.connect_requested.explicit() || bt::is_connected(mac),
+            case_page || ctx.connect_requested.explicit() || bt::is_connected(mac),
         ) {
             *ctx.driver_cell.lock().unwrap() = None;
             ctx.connect_requested.release(connection_request);
             continue;
         }
-        let startup_current = || {
+        let startup_requested = || {
             !ctx.user_disconnected.load(Ordering::Acquire)
                 && !ctx.shutting_down.load(Ordering::Acquire)
                 && ctx.mac() == mac
                 && ctx.connect_requested.may_open_controls(
                     connection_request,
-                    ctx.connect_requested.explicit() || bt::is_connected(mac),
+                    case_page || ctx.connect_requested.explicit() || bt::is_connected(mac),
                 )
         };
+        let startup_current = || startup_requested()
+            && !dongle::inhibits(&ctx, ctx.connect_requested.explicit());
         #[cfg(feature = "experimental-playback")]
         {
             let audio_intent = bt::playback_intent();
@@ -4753,7 +5389,8 @@ fn run_receiver(ctx: Ctx) {
                     audio_intent,
                     || {
                         let state = ctx.state.lock().unwrap();
-                        if !startup_current()
+                        if !startup_requested()
+                            || ctx.dongle.inhibits(&state.dongle, ctx.connect_requested.explicit())
                             || !ctx.connect_requested.explicit()
                             || !bt::audio_request_is_current(audio_intent)
                             || !state.playback_native_driver
@@ -4795,18 +5432,35 @@ fn run_receiver(ctx: Ctx) {
                 }
             }
         }
-        if !startup_current() {
+        #[cfg(feature = "experimental-playback")]
+        let current = startup_current()
+            && (!case_page || (
+                wake_controls(&ctx, mac, Some(connection_request), |mac| bt::paired_aap_name(mac).is_some())
+                && ctx.case_wake.lock().unwrap().take_page(connection_request, clock.elapsed().as_millis() as u64)
+            ));
+        #[cfg(not(feature = "experimental-playback"))]
+        let current = startup_current();
+        if !current {
             *ctx.driver_cell.lock().unwrap() = None;
+            if case_page {
+                ctx.case_wake.lock().unwrap().defer(connection_request, false);
+                ctx.connect_requested.release(connection_request);
+                log("connection: deferred earbud wake before opening controls");
+            }
             continue;
         }
         let connected = driver.connect(mac, aap::PSM_AACP).unwrap_or(false);
-        log(&format!("run_receiver: connect({mac:#x}) = {connected}"));
+        log(&format!("run_receiver: AAP connect={connected}"));
         if !connected {
             *ctx.driver_cell.lock().unwrap() = None;
             let _ = driver.disconnect();
             ctx.state.lock().unwrap().connected = false;
             ctx.push_state();
-            give_up(&ctx, &mut reach_fails, connection_request);
+            if case_page {
+                ctx.connect_requested.release(connection_request);
+            } else {
+                give_up(&ctx, &mut reach_fails, connection_request);
+            }
             thread::sleep(Duration::from_millis(1500));
             continue;
         }
@@ -4820,17 +5474,18 @@ fn run_receiver(ctx: Ctx) {
         );
         {
             let mut st = ctx.state.lock().unwrap();
-            if !initialized || !startup_current() {
+            let retry = startup_requested()
+                && !ctx.dongle.inhibits(&st.dongle, ctx.connect_requested.explicit());
+            if !initialized || !retry {
                 *ctx.driver_cell.lock().unwrap() = None;
-                let retry = startup_current();
-                if retry {
+                if retry && !case_page {
                     st.connected = false;
                 } else {
                     ctx.connect_requested.release(connection_request);
                 }
                 drop(st);
                 let _ = driver.disconnect();
-                if retry {
+                if retry && !case_page {
                     ctx.push_state();
                     give_up(&ctx, &mut reach_fails, connection_request);
                     thread::sleep(Duration::from_millis(1500));
@@ -4851,10 +5506,22 @@ fn run_receiver(ctx: Ctx) {
                 *target = None;
             }
         }
+        // Windows may have had no radio at startup or switched adapters since
+        // the last session. Reclassify even an unchanged first host list.
+        let local_radios = bt::local_radio_addresses();
+        log(&format!("bt: local radio count={}", local_radios.len()));
+        let mut first_host_report = true;
+        let case_session = hearing::session();
+        let mut battery_health = battery_health::Session::new(mac, case_session);
         let mut pending_card = true;
         load_control_choices_async(&ctx);
         ctx.push_state();
+        let control_started = Instant::now();
+        let aap_generation = driver.aap_close().filter(|info| info.state == 2).map(|info| info.generation);
+        let mut received_caps = false;
+        let mut logged_close = false;
         log("run_receiver: handshake done, connected=true");
+        settings_read::poll(&ctx);
         // Opt-in GATT probe: wakes hearing assistance and blocks AAP while scanning.
         // Keep it out of normal operation; run at most once per daemon process.
         if std::env::var_os("NTPODS_GATT_PROBE").is_some() {
@@ -4867,6 +5534,7 @@ fn run_receiver(ctx: Ctx) {
         }
         let mut sensors = rtbuddy::Discovery::default();
         let mut accessory_reports: HashMap<u8, Vec<u8>> = HashMap::new();
+        let mut stem_shortcuts = stems::Session::new(mac);
         let mut host_clock_sent = false;
         hr_decoder.reset(); // Device mappings belong to this connection.
                             // Reuse bounded retries when heart-rate monitoring survives a reconnect.
@@ -4882,19 +5550,53 @@ fn run_receiver(ctx: Ctx) {
 
         let head_worker =
             HeadTrackingWorker::start(ctx.clone(), driver.clone(), mic_ears.allows_capture());
+        let mut head_primary = head_tracking::Primary::default();
 
+        media::reset_route(&ctx);
+        #[cfg(feature = "experimental-playback")]
+        let passive_send = |packet: &[u8]| {
+            // Recheck between writes. A newer Connect or Disconnect supersedes the whole batch.
+            if ctx.connect_requested.is_current(connection_request)
+                && connection_request & 3 == 1
+                && ctx.mac() == mac
+                && !ctx.user_disconnected.load(Ordering::Acquire)
+                && !ctx.shutting_down.load(Ordering::Acquire)
+                && !ctx.wants_reconnect.load(Ordering::Acquire)
+                && !ctx.manually_disconnected(mac)
+            {
+                if packet == aap::REQUEST_NOTIFS {
+                    log("connection: missing host inventory, refreshing passive notifications once");
+                }
+                if let Err(error) = driver.send(packet) {
+                    log(&format!("connection: passive request 0x{:02X} failed: {error}", packet[4]));
+                }
+            }
+        };
+        #[cfg(feature = "experimental-playback")]
+        let mut route_checks = case_wake::RouteChecks::default();
+        #[cfg(feature = "experimental-playback")]
+        if connection_request & 3 == 1
+            && ctx.case_wake.lock().unwrap().control_opened(clock.elapsed().as_millis() as u64)
+        {
+            passive_send(&aap::REQUEST_SOURCE);
+            route_checks.begin();
+        }
         let mut we_paused: Option<(u64, u64, u64, media::SelectedPause)> = None;
         let mut prev_ear = [false; 2]; // last [primary, secondary] in-ear state
         let mut last_status = Instant::now();
         let mut heartbeat = Instant::now();
         let mut established_request = connection_request;
         let mut control_link = ControlLinkStatus::default();
+        let close_service = |accepted| driver.close_service(accepted);
+        let mut peer_closed = false;
+        let mut link_lost = false;
         let mut low_warned = false; // low-battery overlay fired (hysteresis)
         let mut case_low_warned = false; // case low-battery overlay fired
                                          // Per-bud ear status, to notify on the transition into the case.
         let mut prev_status = [aap::EarStatus::Disconnected; 2];
         // HR diagnostics (logged every ~3s while monitoring).
         let mut hr_last_log = Instant::now();
+        let mut hr_owner = None;
         let (mut hr_bytes, mut hr_frames, mut hr_samples) = (0usize, 0u32, 0u32);
         // Count heart-rate signatures separately from motion on the same transport.
         let mut hr_type19 = 0u32;
@@ -4914,16 +5616,7 @@ fn run_receiver(ctx: Ctx) {
             {
                 break;
             }
-            if !native_media_route(&ctx, mac)
-                || we_paused.as_ref().is_some_and(|(_, request, intent, ticket)| {
-                    !ctx.connect_requested.is_current(*request)
-                        || bt::playback_intent() != *intent
-                        || matches!(ticket.poll(), Some(media::PauseReceipt::Quiet
-                            | media::PauseReceipt::Failed | media::PauseReceipt::Resumed(_)))
-                })
-            {
-                we_paused = None;
-            }
+            media::poll_ear_media(&ctx, mac, &mut we_paused);
             #[cfg(feature = "experimental-playback")]
             if playback::startup_repair_pending(mac, bt::playback_intent()) {
                 let disconnecting = ctx
@@ -4935,7 +5628,7 @@ fn run_receiver(ctx: Ctx) {
                 let mut state = ctx.state.lock().unwrap();
                 let intent = bt::playback_intent();
                 if ctx.mac() == mac
-                    && ctx.connect_requested.explicit()
+                    && ctx.connect_requested.audio_requested()
                     && !ctx.user_disconnected.load(Ordering::Acquire)
                     && !ctx.shutting_down.load(Ordering::Acquire)
                     && !disconnecting
@@ -5006,11 +5699,22 @@ fn run_receiver(ctx: Ctx) {
                 *ctx.driver_cell.lock().unwrap() = None;
                 break;
             }
+            stem_shortcuts.poll(&ctx, &driver);
+            battery_health.poll(&ctx, &driver);
             let mut got_data = false;
-            // Zero asks the driver for its default timeout, so keep a 1 ms floor.
-            let receive_wait = mic.wait_ms(clock.elapsed().as_millis() as u64, 100).max(1);
-            if let Ok(n) = driver.recv(receive_wait, &mut buf) {
+            let hr_generation = ctx.hr_generation.load(Ordering::Acquire);
+            if let Ok((n, capture_revision)) = receive_control_packet(
+                &mut mic,
+                &ctx.pipe,
+                clock.elapsed().as_millis() as u64,
+                |wait| driver.recv(wait, &mut buf),
+            ) {
                 if n > 0 {
+                    let data = &buf[..n];
+                    if control_link.peer_closed(data, close_service) {
+                        peer_closed = true;
+                        break;
+                    }
                     got_data = true;
                     last_data = Instant::now();
                     if control_link.stale {
@@ -5019,7 +5723,7 @@ fn run_receiver(ctx: Ctx) {
                         ctx.push_state();
                         log("run_receiver: AAP channel talking again — link_stale cleared");
                     }
-                    let data = &buf[..n];
+                    battery_health.receive(&ctx, &driver, data);
                     if battery_ble::is_key_response(data) {
                         let next = battery_ble::parse_keys(mac, data);
                         let available = next.is_some();
@@ -5045,21 +5749,20 @@ fn run_receiver(ctx: Ctx) {
                                 false
                             }
                         };
-                        refresh_nearby_identity(&ctx, mac, available);
+                        refresh_nearby_identity(&ctx, mac, available, changed);
                         if changed {
                             ctx.push_state();
                         }
                         buf[..n].fill(0);
                         continue;
                     }
-                    if aap::is_audio_packet(data) {
+                    if mic.observe_audio_packet(clock.elapsed().as_millis() as u64, data) {
                         ctx.hq_mic_quiet.store(false, Ordering::Release);
-                        mic.audio_packet(clock.elapsed().as_millis() as u64);
                     }
                     // Hi-res mic: decode the 0x58 uplink AUs → feed the virtual mic.
-                    if ctx.mic_on.load(Ordering::Relaxed) {
-                        if aap::is_audio_packet(data) {
-                            let prepared = (|| -> Result<bool, ()> {
+                    if ctx.mic_on.load(Ordering::Acquire) {
+                        if current_mic_packet(&ctx.pipe, capture_revision, data) {
+                            let prepared = (|| -> Result<(), ()> {
                                 let fresh = decoder.is_none();
                                 if fresh {
                                     decoder = Some(eld::Decoder::new().ok_or(())?);
@@ -5067,53 +5770,39 @@ fn run_receiver(ctx: Ctx) {
                                 let interrupted = decoder
                                     .as_mut()
                                     .unwrap()
-                                    .prepare_packet(clock.elapsed().as_millis() as u64)?;
+                                    .prepare_packet(clock.elapsed().as_millis() as u64, capture_revision)?;
                                 if fresh || interrupted {
                                     ctx.pipe.flush()?;
                                     if interrupted {
-                                        log("mic: packet gap; decoder and queued PCM reset");
+                                        log("mic: packet gap or capture change; decoder and queued PCM reset");
                                     }
-                                    ctx.pipe.write(&[0i16; 3840])?;
+                                    ctx.pipe.write(capture_revision, &[0i16; 3840])?;
                                 }
-                                Ok(true)
+                                Ok(())
                             })();
-                            match prepared {
-                                Ok(true) => {}
-                                Ok(false) => {
-                                    decoder = None;
-                                    continue;
-                                }
-                                Err(()) => {
-                                    decoder = None;
-                                    fail_mic_audio(
-                                        &ctx,
-                                        &driver,
-                                        &mut mic,
-                                        clock.elapsed().as_millis() as u64,
-                                        &mut mic_stats,
-                                        "decoder-reset-failed",
-                                    );
-                                    continue;
-                                }
+                            if prepared.is_err() {
+                                decoder = None;
+                                fail_mic_audio(
+                                    &ctx,
+                                    &driver,
+                                    &mut mic,
+                                    clock.elapsed().as_millis() as u64,
+                                    &mut mic_stats,
+                                    "decoder-reset-failed",
+                                );
+                                continue;
                             }
-                            let mut out: Vec<i16> = Vec::new();
+                            let mut out = Vec::new();
                             let mut aus = 0u32;
-                            let mut decode_failed = false;
-                            let framed = aap::for_each_au(data, |timestamp, au| {
-                                mic_stats.access_unit(timestamp);
-                                aus += 1;
-                                if !decode_failed {
-                                    if let Some(dec) = decoder.as_mut() {
-                                        match dec.decode(au) {
-                                            Ok(samples) => out.extend_from_slice(samples),
-                                            Err(()) => decode_failed = true,
-                                        }
-                                    }
-                                }
-                            });
-                            let valid = framed && !decode_failed;
+                            let valid = decoder
+                                .as_mut()
+                                .unwrap()
+                                .decode_packet(data, &mut out, |timestamp| {
+                                    mic_stats.access_unit(timestamp);
+                                    aus += 1;
+                                })
+                                .is_ok();
                             if !valid {
-                                out.clear();
                                 decoder = None;
                                 if ctx.pipe.flush().is_err() {
                                     fail_mic_audio(
@@ -5129,8 +5818,14 @@ fn run_receiver(ctx: Ctx) {
                             }
                             mic_stats.packet(valid, aus, out.len());
                             if !out.is_empty() {
-                                let delivered = match ctx.pipe.write(&out) {
-                                    Ok(delivered) => delivered,
+                                match ctx.pipe.write(capture_revision, &out) {
+                                    Ok(micpipe::PcmWrite::Submitted) => mic_stats.pcm_delivered(out.len()),
+                                    Ok(micpipe::PcmWrite::NoRecorder) => {}
+                                    // A capture can change during decode. Only current PCM proves readiness.
+                                    Ok(micpipe::PcmWrite::Stale) => {
+                                        decoder = None;
+                                        continue;
+                                    }
                                     Err(()) => {
                                         fail_mic_audio(
                                             &ctx,
@@ -5142,9 +5837,6 @@ fn run_receiver(ctx: Ctx) {
                                         );
                                         continue;
                                     }
-                                };
-                                if delivered {
-                                    mic_stats.pcm_delivered(out.len());
                                 }
                                 mic.pcm_received(clock.elapsed().as_millis() as u64);
                                 publish_mic(&ctx, &mic, mic_ears.allows_capture());
@@ -5163,7 +5855,7 @@ fn run_receiver(ctx: Ctx) {
                                                // this capture's counters until service_mic logs STOP.
                     }
                     if !aap::is_microphone_message(data) {
-                        let old_motion = sensors.motion;
+                        sensors.remote_enabled = device_models::remote_motion(&ctx.state.lock().unwrap().model);
                         let old_heart_rate = sensors.heart_rate;
                         let old_generation = sensors.generation;
                         if sensors.feed(data) {
@@ -5175,11 +5867,15 @@ fn run_receiver(ctx: Ctx) {
                                 sensors.sound_level,
                             ));
                             let restarted = old_generation != sensors.generation;
-                            if restarted || old_motion != sensors.motion {
-                                head_worker.motion_refresh.publish(sensors.motion);
+                            if restarted || sensors.motion_changed {
+                                head_worker.motion_refresh.publish(sensors.motion_sources());
                             }
+                            hr_decoder.set_report_services(
+                                sensors.heart_rate,
+                                sensors.heart_rate_seen,
+                                |id| sensors.retired(id),
+                            );
                             if restarted || old_heart_rate != sensors.heart_rate {
-                                hr_decoder.set_report_service(sensors.heart_rate);
                                 if !ctx.hr_retrying.load(Ordering::Acquire) {
                                     head_worker.heart_rate_refresh.store(
                                         ctx.hr_generation.load(Ordering::Acquire).wrapping_add(1),
@@ -5188,16 +5884,23 @@ fn run_receiver(ctx: Ctx) {
                                 }
                             }
                         }
+                        head_primary.observe(data);
                         if !head_worker.motion_refresh.is_pending() {
-                            receive_head_tracking(&ctx, data);
+                            receive_head_tracking(&ctx, data, head_primary);
                         }
                         // Heart rate (opt-in): feed each chunk into the RTBuddy
                         // decoder; publish the latest validated BPM. Inert when off.
                         if ctx.hr_on.load(Ordering::Relaxed) {
+                            let owner = (established_request, hr_generation);
+                            if hr_owner != Some(owner) {
+                                // Keep the advertised service, but never join fragments across requests.
+                                hr_decoder.clear_partial();
+                                hr_owner = Some(owner);
+                            }
                             hr_bytes += data.len();
-                            if hr::contains_frame_prefix(data) {
+                            let stream_frame = hr::contains_frame_prefix(data);
+                            if stream_frame {
                                 hr_frames += 1;
-                                ctx.hr_stream_live.store(true, Ordering::Relaxed);
                                 // Count activity-classifier (type 14: `08 0e 1a`) frames
                                 // too — diagnostic only; they don't block heart rate.
                                 if data.windows(3).any(|w| w == [0x08, 0x0e, 0x1a]) {
@@ -5210,20 +5913,10 @@ fn run_receiver(ctx: Ctx) {
                             }
                             let samples = hr_decoder.feed(data);
                             hr_samples += samples.len() as u32;
-                            if !samples.is_empty() {
-                                // Rendezvous with the retry thread: the stream is live.
-                                ctx.hr_got_sample.store(true, Ordering::Relaxed);
-                            }
-                            if let Some(sample) = samples.last() {
-                                let mut state = ctx.state.lock().unwrap();
-                                if ctx.hr_on.load(Ordering::Acquire) {
-                                    for sample in &samples {
-                                        ctx.hr_db.sample(ctx.mac(), *sample);
-                                    }
-                                    record_heart_rate(&mut state, sample.bpm, unix_millis());
-                                    drop(state);
-                                    ctx.push_state();
-                                }
+                            if accept_heart_rate(
+                                &ctx, mac, established_request, hr_generation, stream_frame, &samples,
+                            ) {
+                                ctx.push_state();
                             }
                             if hr_last_log.elapsed() >= Duration::from_secs(3) {
                                 log(&format!(
@@ -5259,9 +5952,12 @@ fn run_receiver(ctx: Ctx) {
                                 }
                                 request
                             };
-                            if last_devices.as_ref().is_none_or(|(old_request, old)| {
-                                *old_request != request || *old != devs
-                            }) {
+                            if first_host_report
+                                || last_devices.as_ref().is_none_or(|(old_request, old)| {
+                                    *old_request != request || *old != devs
+                                })
+                            {
+                                first_host_report = false;
                                 let list: Vec<ipc::ConnectedDevice> = devs
                                     .iter()
                                     .map(|(a, _)| describe_device(*a, &local_radios))
@@ -5279,6 +5975,13 @@ fn run_receiver(ctx: Ctx) {
                                 accessory_reports.insert(opcode, data.to_vec());
                             }
                         }
+                        media::observe_route(&ctx, data, &local_radios);
+                        if let Some((_radio, activity)) = aap::parse_audio_source(data) {
+                            ctx.case_wake.lock().unwrap().route(activity, clock.elapsed().as_millis() as u64);
+                            #[cfg(feature = "experimental-playback")]
+                            route_checks.source(activity == 2 && _radio != 0
+                                && !local_radios.is_empty() && !local_radios.contains(&_radio));
+                        }
                         if let Some((op, detail)) = aap::route_diag(data) {
                             log(&format!(
                                 "route: 0x{op:02X} {} ({} bytes): {detail}",
@@ -5286,7 +5989,10 @@ fn run_receiver(ctx: Ctx) {
                                 data.len()
                             ));
                         }
+                        stem_shortcuts.receive(&ctx, data);
                         if let Some(values) = capabilities::parse(data) {
+                            received_caps = true;
+                            control_link.accepted = true;
                             let changed = {
                                 let mut state = ctx.state.lock().unwrap();
                                 let values = values.into_iter().collect();
@@ -5351,6 +6057,7 @@ fn run_receiver(ctx: Ctx) {
                         }
                         if hearing::observe_packet(data) {
                             ctx.push_state();
+                            settings_read::poll(&ctx);
                         }
                         if let Some((id, value)) = aap::parse_device_control(data) {
                             let changed = {
@@ -5370,7 +6077,12 @@ fn run_receiver(ctx: Ctx) {
                             if changed {
                                 ctx.push_state();
                             }
-                            if id == 0x0D {
+                            if id == 0x28 && value == 2 {
+                                ctx.conv_duck.lock().unwrap().restore();
+                            } else if id == 0x0A && value == 1 {
+                                ctx.auto_pause.lock().unwrap().cancel_pending();
+                            }
+                            if id == 0x0D && device_settings::valid_control(id, value) {
                                 let mode = value as u8;
                                 if last_anc != 0 && mode != last_anc {
                                     ctx.overlay(aap::anc_name(mode));
@@ -5388,21 +6100,9 @@ fn run_receiver(ctx: Ctx) {
                             }
                         }
                         if let Some(status) = aap::parse_conversational_awareness(data) {
-                            // Preserve call volume during capture and undo any active duck.
-                            if ctx.mic_on.load(Ordering::Acquire)
-                                && ctx.capture_active.load(Ordering::Acquire)
-                            {
-                                ctx.conv_duck.lock().unwrap().restore();
-                            } else {
-                                let target = ctx.volume_target();
-                                let guard = companion::ResumeGuard::capture(&ctx);
-                                let resume_ctx = ctx.clone();
-                                ctx.conv_duck
-                                    .lock()
-                                    .unwrap()
-                                    .on_status(status, ctx.mac(), target, move || guard.is_some_and(|g| g.current(&resume_ctx)));
-                            }
+                            media::conversation_status(&ctx, mac, status);
                         }
+                        case_signal::information(&ctx, mac, case_session, data);
                         if let Some((model, firmware, serial)) = aap::parse_metadata(data) {
                             let saved_allow_off = companion_prefs::allow_off_choice(&ctx, ctx.mac(), device_settings::load_allow_off_choice(ctx.mac()));
                             let changed = {
@@ -5421,11 +6121,12 @@ fn run_receiver(ctx: Ctx) {
                                     {
                                         if let Some(&value) = s.device_controls.get(&0x34) {
                                             // A report can arrive before the model identity.
-                                            if device_settings::save_allow_off_choice(
-                                                ctx.mac(),
-                                                value == 1,
-                                            )
-                                            .is_err()
+                                            if device_settings::valid_control(0x34, value)
+                                                && device_settings::save_allow_off_choice(
+                                                    ctx.mac(),
+                                                    value == 1,
+                                                )
+                                                .is_err()
                                             {
                                                 log("Could not save the reported Allow Off preference");
                                             }
@@ -5436,12 +6137,15 @@ fn run_receiver(ctx: Ctx) {
                                         }
                                     }
                                 }
-                                c
+                                let identified = ctx.mac() == mac && hearing::session() == case_session
+                                    && battery_health.identify(&mut s, c);
+                                c || identified
                             };
                             if changed {
                                 log(&format!("device metadata: model={model}"));
                                 load_control_choices_async(&ctx);
                                 ctx.push_state();
+                                settings_read::poll(&ctx);
                                 if ctx.hr_on.load(Ordering::Acquire)
                                     && device_models::heart_rate(&ctx.state.lock().unwrap())
                                 {
@@ -5473,19 +6177,26 @@ fn run_receiver(ctx: Ctx) {
                             // AAP ear detection reports both buds, so case notifications need no BLE scan.
                             let now = [primary, secondary];
                             diagnostic_controls::observe_case(&ctx, now);
-                            {
+                            let _refresh_source = {
                                 let _state = ctx.state.lock().unwrap();
+                                let in_case = diagnostic_controls::in_case(now);
                                 ctx.case_return.lock().unwrap().observe_case(
                                     mac,
                                     ctx.connect_requested.snapshot(),
-                                    diagnostic_controls::in_case(now),
+                                    in_case,
                                     clock.elapsed().as_millis() as u64,
                                 );
+                                ctx.case_wake.lock().unwrap().control_position(in_case)
+                            };
+                            #[cfg(feature = "experimental-playback")]
+                            if _refresh_source && connection_request & 3 == 1
+                                && ctx.connect_requested.is_current(connection_request)
+                            {
+                                passive_send(&aap::REQUEST_SOURCE);
+                                route_checks.begin();
                             }
-                            // A fresh paired AAP session can wake before BLE scanning resumes.
-                            if now.iter().any(|ear| ear.in_ear()) {
-                                resume_case_return(&ctx, mac, clock.elapsed().as_millis() as u64);
-                            }
+                            // If Windows connected first, the normal passive adoption
+                            // path will check the current route before enabling stereo.
                             for i in 0..2 {
                                 if now[i] == aap::EarStatus::InCase
                                     && prev_status[i] != aap::EarStatus::InCase
@@ -5536,8 +6247,8 @@ fn run_receiver(ctx: Ctx) {
             if !got_data {
                 // The idle delay would otherwise collect 50 Hz motion in bursts.
                 let mic_on = ctx.mic_on.load(Ordering::Relaxed);
-                let head_tracking_enabled =
-                    !mic_on && ctx.state.lock().unwrap().head_tracking_enabled;
+                let head_tracking_enabled = !mic_on
+                    && ctx.head_tracking.try_lock().map_or(true, |t| t.enabled);
                 // Capture changes wake this wait; recovery keeps its existing deadlines.
                 thread::park_timeout(receiver_idle_wait(
                     mic_on,
@@ -5564,6 +6275,8 @@ fn run_receiver(ctx: Ctx) {
             }
             if last_status.elapsed() >= Duration::from_secs(1) {
                 last_status = Instant::now();
+                settings_read::poll(&ctx);
+                case_signal::poll(&ctx, mac, case_session);
                 let st = driver.status();
                 if !matches!(st, Ok(2)) && status_diag.elapsed() >= Duration::from_secs(2) {
                     let both_out = !prev_ear[0] && !prev_ear[1];
@@ -5578,6 +6291,17 @@ fn run_receiver(ctx: Ctx) {
                 let was_stale = control_link.stale;
                 // Keep working audio through AAP failures; retire a dead idle link below.
                 let windows_connected = driver_connected || bt::is_connected(mac);
+                if matches!(st, Ok(0)) && !logged_close {
+                    logged_close = true;
+                    let reason = aap_generation.and_then(|generation| {
+                        driver.aap_close().map(|info| info.reason_for(generation))
+                    }).unwrap_or("unavailable");
+                    log(&format!(
+                        "connection: AAP down reason={reason} age_ms={} windows={windows_connected} hosts={} capabilities={received_caps} audio_requested={}",
+                        control_started.elapsed().as_millis(), !first_host_report,
+                        ctx.connect_requested.audio_requested(),
+                    ));
+                }
                 let playback_active = {
                     let state = ctx.state.lock().unwrap();
                     let windows = state.playback_mode == ipc::PlaybackMode::Windows
@@ -5595,6 +6319,20 @@ fn run_receiver(ctx: Ctx) {
                 };
                 // A dead AAP channel cannot acknowledge a newer Connect.
                 if driver_connected {
+                    #[cfg(feature = "experimental-playback")]
+                    if adopt_windows_audio(
+                        &ctx, mac, connection_request, bt::is_connected,
+                        || bt::begin_audio_request(true),
+                    ) {
+                        log("connection: adopting verified Windows link for native audio");
+                        ctx.push_state();
+                    } else if connection_request & 3 == 1
+                        && ctx.connect_requested.is_current(connection_request)
+                        && !playback_active && !ctx.mic_on.load(Ordering::Acquire)
+                        && !mic.cleanup_pending()
+                    {
+                        route_checks.tick(first_host_report, !received_caps, passive_send);
+                    }
                     established_request = ctx.connect_requested.snapshot();
                 }
                 let release = control_link.observe(
@@ -5614,38 +6352,46 @@ fn run_receiver(ctx: Ctx) {
                     });
                 }
                 if release {
-                    log("run_receiver: AirPods connection lost — releasing");
-                    ctx.overlay("Disconnected");
-                    ctx.hr_db.end_session();
-                    {
-                        let _companion_action = ctx.companion_actions.lock().unwrap();
-                        let mut s = ctx.state.lock().unwrap();
-                        s.connected = false;
-                        clear_heart_rate(&mut s);
-                        // Preserve only the exact case-close retirement, never a newer command.
-                        if ctx.connect_requested.release(established_request) {
-                            if ctx.case_return.lock().unwrap().link_lost(
-                                mac,
-                                established_request,
-                                ctx.connect_requested.snapshot(),
-                                clock.elapsed().as_millis() as u64,
-                            ) {
-                                log("connection: previous PC session may return on verified case wake");
-                            }
-                        }
-                    }
-                    *ctx.driver_cell.lock().unwrap() = None;
-                    hr_decoder.reset(); // drop HR carry across the reconnect
-                    last_anc = 0;
-                    ctx.push_state();
+                    link_lost = true;
                     break;
                 }
             }
         }
+        if link_lost || peer_closed {
+            log("run_receiver: AirPods control connection lost — releasing");
+            ctx.overlay("Disconnected");
+            ctx.hr_db.end_session();
+            {
+                let _companion_action = ctx.companion_actions.lock().unwrap();
+                let mut s = ctx.state.lock().unwrap();
+                s.connected = false;
+                clear_heart_rate(&mut s);
+                // Preserve only the exact case-close retirement, never a newer command.
+                if ctx.connect_requested.release(established_request)
+                    && ctx.case_return.lock().unwrap().link_lost(
+                        mac,
+                        established_request,
+                        ctx.connect_requested.snapshot(),
+                        clock.elapsed().as_millis() as u64,
+                    )
+                {
+                    log("connection: previous PC session may return on verified case wake");
+                }
+            }
+            *ctx.driver_cell.lock().unwrap() = None;
+            hr_decoder.reset(); // drop HR carry across the reconnect
+            last_anc = 0;
+            ctx.push_state();
+        }
+        if !peer_closed {
+            stem_shortcuts.close(&driver);
+        }
+        drop(stem_shortcuts);
+        drop(we_paused);
+        media::reset_route(&ctx);
         head_worker.stop();
-        ctx.conv_duck.lock().unwrap().restore();
         silence_mic(&ctx);
-        if ctx.shutting_down.load(Ordering::Acquire) && mic.cleanup_pending() {
+        if !peer_closed && ctx.shutting_down.load(Ordering::Acquire) && mic.cleanup_pending() {
             // Quitting must restore playback too. Drain packets while the same
             // stop state machine performs its one reset and optional reconnect.
             // Do not decode, publish payloads or run unrelated session logic.
@@ -5667,11 +6413,18 @@ fn run_receiver(ctx: Ctx) {
                 ) {
                     break;
                 }
-                let receive_wait = mic.wait_ms(clock.elapsed().as_millis() as u64, 100).max(1);
-                match driver.recv(receive_wait, &mut buf) {
-                    Ok(n) if aap::is_audio_packet(&buf[..n]) => {
+                match receive_control_packet(
+                    &mut mic,
+                    &ctx.pipe,
+                    clock.elapsed().as_millis() as u64,
+                    |wait| driver.recv(wait, &mut buf),
+                ) {
+                    Ok((n, _)) if control_link.peer_closed(&buf[..n], close_service) => {
+                        peer_closed = true;
+                        break;
+                    }
+                    Ok((n, _)) if mic.observe_audio_packet(clock.elapsed().as_millis() as u64, &buf[..n]) => {
                         ctx.hq_mic_quiet.store(false, Ordering::Release);
-                        mic.audio_packet(clock.elapsed().as_millis() as u64)
                     }
                     Err(_) => thread::sleep(Duration::from_millis(50)),
                     _ => {}
@@ -5685,6 +6438,7 @@ fn run_receiver(ctx: Ctx) {
             {
                 let mut state = ctx.state.lock().unwrap();
                 ctx.user_disconnected.store(true, Ordering::Release);
+                ctx.case_return.lock().unwrap().cancel();
                 ctx.connect_requested.store(false, Ordering::Release);
                 ctx.wants_reconnect.store(false, Ordering::Release);
                 if mic.phase != mic_lifecycle::Phase::Error || state.mic_error.is_none() {
@@ -5726,7 +6480,7 @@ fn run_receiver(ctx: Ctx) {
                 .unwrap_or_else(|error| error.into_inner())
         });
         let (stop_result, close_result, rebuild_failed) = close_control_session(
-            mic.uplink_active,
+            mic.uplink_active && !peer_closed,
             || driver.send(&aap::STOP_AUDIO),
             || driver.disconnect(),
             || finish_audio_disconnect(&ctx),
@@ -5807,16 +6561,19 @@ fn run_receiver(ctx: Ctx) {
 
 /// Track real Windows capture clients independently of the selected uplink policy.
 fn poll_mic(ctx: Ctx, receiver: Option<thread::Thread>) {
+    volume::init();
+    let mut previous_driver_error = None;
     loop {
         if ctx.shutting_down.load(Ordering::Acquire) {
             return;
         }
-        ctx.conv_duck.lock().unwrap().poll();
         let settings_expired = {
             let mut pending = ctx.settings_pending.lock().unwrap();
             pending.expire(&mut ctx.state.lock().unwrap(), Instant::now())
         };
-        if settings_expired {
+        let charge_changed = ctx.charge_requests.lock().unwrap()
+            .refresh(&mut ctx.state.lock().unwrap(), unix_millis() / 1000);
+        if settings_expired || charge_changed {
             ctx.push_state();
         }
         let hr_expired = expire_heart_rate(&mut ctx.state.lock().unwrap(), unix_millis());
@@ -5828,9 +6585,12 @@ fn poll_mic(ctx: Ctx, receiver: Option<thread::Thread>) {
         if battery_expired {
             ctx.push_state();
         }
-        let status = ctx.pipe.status();
+        let driver = ctx.pipe.checked_status();
+        let status = driver.ok();
         let active = status.is_some_and(|streams| streams > 0);
-        let availability_changed = ctx.state.lock().unwrap().mic_available != status.is_some();
+        let availability_changed = ctx.state.lock().unwrap().mic_available != status.is_some()
+            || previous_driver_error != driver.err();
+        previous_driver_error = driver.err();
         let capture_changed = {
             let _companion_action = active.then(|| ctx.companion_actions.lock().unwrap());
             let _preference = ctx.mic_preference.lock().unwrap();
@@ -5839,9 +6599,9 @@ fn poll_mic(ctx: Ctx, receiver: Option<thread::Thread>) {
             if changed && active {
                 companion::microphone_started(&ctx);
             }
-            let permitted = microphone_permitted(&ctx);
+            let retain = status.is_some() && microphone_permission(&ctx) != MicPermission::Blocked;
             let mut demand = ctx.mic_demand.lock().unwrap();
-            if permitted {
+            if retain {
                 demand.observe_capture(ctx.mic_clock.elapsed().as_millis() as u64, active);
             } else {
                 demand.clear();
@@ -5850,27 +6610,30 @@ fn poll_mic(ctx: Ctx, receiver: Option<thread::Thread>) {
                 && !active
                 && demand.mode == ntpods_ipc::MicMode::Automatic
                 && demand.stop_delay_secs == 0;
-            if status.is_none() || stop_immediately {
-                if status.is_none() {
-                    demand.clear();
-                }
+            if status.is_none() {
+                ctx.mic_on.store(false, Ordering::Release);
+                ctx.pipe.revoke_after_failed_poll();
+            } else if stop_immediately {
                 ctx.mic_on.store(false, Ordering::Release);
                 ctx.pipe.revoke_stream();
             }
             changed
         };
         if capture_changed {
-            if active && ctx.mic_on.load(Ordering::Acquire) {
-                ctx.conv_duck.lock().unwrap().restore();
+            if active {
+                ctx.auto_pause.lock().unwrap().cancel_pending();
+                ctx.conv_duck.lock().unwrap().cancel();
             }
             log(&format!("capture demand: active={active}"));
             if let Some(receiver) = &receiver {
                 receiver.unpark();
             }
         }
-        if capture_changed || availability_changed {
+        media::poll_conversation(&ctx);
+        if spatial_settings::poll(&ctx) || capture_changed || availability_changed {
             ctx.push_state();
         }
+        spatial_settings::publish_pose(&ctx);
         thread::sleep(Duration::from_millis(100));
     }
 }
@@ -5899,7 +6662,15 @@ fn main() {
     if let Ok(la) = std::env::var("LOCALAPPDATA") {
         let _ = std::fs::create_dir_all(format!("{la}\\NTPods"));
     }
+    #[cfg(not(test))]
+    daemon_log::start();
     log("=== ntpodsd start ===");
+    #[cfg(feature = "experimental-playback")]
+    let mut wx_host = {
+        let mut host = wx_host::Host::default();
+        host.refresh();
+        host
+    };
     if let Err(error) = hfp_guard::recover() {
         log(&format!("hands-free profile restoration: {error}"));
     }
@@ -5956,6 +6727,7 @@ fn main() {
     log(&format!("mic driver: {}", micpipe::driver_kind()));
     let companion_state = companion::State::load();
     let companion_held = companion_state.holds(mac);
+    let spatial = Arc::new(spatial_settings::Settings::new());
     let ctx = Ctx {
         dongle: Arc::new(dongle::Controller::default()),
         dongle_health: Arc::new(dongle_health::Controller::default()),
@@ -5982,6 +6754,8 @@ fn main() {
             },
             mic_available: pipe.is_open(),
             mic_state: "idle".into(),
+            #[cfg(feature = "experimental-playback")]
+            spatial: spatial.select(mac, spatial.load(mac)),
             playback_mode,
             playback_preferred_mode: Some(playback_mode),
             playback_available: false,
@@ -5993,8 +6767,10 @@ fn main() {
             .into(),
             ..Default::default()
         })),
+        state_publication: Arc::default(),
         clients: Arc::new(Mutex::new(Vec::new())),
         settings_pending: Arc::new(Mutex::new(device_settings::PendingSettings::default())),
+        charge_requests: Arc::default(),
         settings_write: Arc::new(Mutex::new(())),
         #[cfg(feature = "experimental-playback")]
         playback_buffer: Arc::new(Mutex::new(None)),
@@ -6009,6 +6785,7 @@ fn main() {
         case_observed_tick: Arc::new(AtomicU64::new(0)),
         hr_commands: Arc::new(Mutex::new(())),
         hr_generation: Arc::new(AtomicU64::new(0)),
+        spatial,
         head_tracking: Arc::new(Mutex::new(head_tracking::Tracker::default())),
         nearby_finder: Arc::new(Mutex::new(nearby_finder::Finder::new(
             if mac == 0 {
@@ -6019,6 +6796,8 @@ fn main() {
             finder_identity_available,
         ))),
         nearby_last_heard_tick: Arc::new(AtomicU64::new(0)),
+        case_last_heard_tick: Arc::new(AtomicU64::new(0)),
+        case_awake_done: Arc::new(AtomicBool::new(false)),
         auto_pause: Arc::new(Mutex::new(media::AutoPausePolicy::new(auto_pause))),
         driver_cell: Arc::new(Mutex::new(None)),
         shared_driver: Arc::new(driver::Shared::default()),
@@ -6028,6 +6807,7 @@ fn main() {
         capture_active: Arc::new(AtomicBool::new(false)),
         shutting_down: Arc::new(AtomicBool::new(false)),
         receiver_done: Arc::new(AtomicBool::new(false)),
+        wx_host_done: Arc::new(AtomicBool::new(!cfg!(feature = "experimental-playback"))),
         playback_done: Arc::new(AtomicBool::new(!cfg!(feature = "experimental-playback"))),
         shutdown_cleanup_failed: Arc::new(AtomicBool::new(handsfree_restore_failed)),
         auto_mode: Arc::new(AtomicBool::new(microphone_enabled)),
@@ -6036,11 +6816,16 @@ fn main() {
         hr_stream_live: Arc::new(AtomicBool::new(false)),
         hr_retrying: Arc::new(AtomicBool::new(false)),
         connect_requested: Arc::new(ConnectionRequest::new(false)),
-        case_return: Arc::new(Mutex::new(case_return::CaseReturn::default())),
+        case_return: Arc::new(Mutex::new(case_return::CaseReturn::load(mac, 0))),
+        case_wake: Arc::default(),
+        manual_disconnect: Arc::new(Mutex::new(manual_disconnect::ManualDisconnect::load())),
         paired_target: Arc::new(Mutex::new(None)),
         wants_reconnect: Arc::new(AtomicBool::new(false)),
         wants_settings_refresh: Arc::new(Mutex::new(None)),
         hearing_confirmation: Arc::new(Mutex::new(None)),
+        accommodations_confirmation: Arc::new(Mutex::new(None)),
+        accommodations_edits: Arc::default(),
+        automatic_settings: Arc::default(),
         pipe,
         conv_duck: Arc::new(Mutex::new(volume::ConvDuck::new(conversation_volume))),
         user_disconnected: Arc::new(AtomicBool::new(companion_held)),
@@ -6058,7 +6843,11 @@ fn main() {
     }
 
     // IPC: two one-directional pipe servers (events out, commands in).
-    companion_prefs::initialize(&ctx);
+    case_awake::start(ctx.clone());
+    {
+        let _actions = ctx.companion_actions.lock().unwrap();
+        companion_prefs::initialize(&ctx);
+    }
     companion::start(ctx.clone());
     {
         let c = ctx.clone();
@@ -6073,21 +6862,26 @@ fn main() {
     {
         let c = ctx.clone();
         let c_scan = ctx.clone();
+        let c_case = ctx.clone();
         thread::spawn(move || {
             let last_published = Mutex::new(0u64);
             let lid_transitions = Mutex::new(battery_ble::PairedLidTransitions::default());
+            let last_routing_slots = Mutex::new(None);
             let invitations = Mutex::new(battery_ble::Invitations::default());
             let scan_clock = c.mic_clock;
             le::watch_nearby(
-                move |address, data, rssi, received_ms| {
-                    if !c.nearby_scan_allowed() {
-                        return;
-                    }
+                move |address, data, rssi, _received_ms, observed| {
+                    let normal = c.nearby_scan_allowed();
+                    if !normal && !case_awake::scanning(&c) { return; }
                     let paired_mac = c.mac();
                     // Case layouts only update battery history; even a coincidental
                     // IRK match must not authorize finder, pairing or audio return.
                     if battery_ble::is_case_advertisement(data) {
+                        if !normal { return; }
                         let now_ms = unix_millis();
+                        let Some(at_ms) = battery_ble::observation_time(observed, now_ms) else {
+                            return;
+                        };
                         let finder_scan = c.nearby_finder.lock().unwrap().scanning();
                         let mut published = last_published.lock().unwrap();
                         let (restored, changed) = {
@@ -6119,7 +6913,7 @@ fn main() {
                                 state.battery_freshness,
                             );
                             let mut cache = c.case_battery_cache.lock().unwrap();
-                            cache.observe(paired_mac, report, now_ms);
+                            cache.observe(paired_mac, report, at_ms);
                             let restored = cache.restore(paired_mac, &mut state, now_ms);
                             let changed = before
                                 != (
@@ -6145,6 +6939,13 @@ fn main() {
                         )
                     };
                     let paired = owned && bt::paired_aap_name(paired_mac).is_some();
+                    if paired && rssi.is_some_and(|db| (-126..=20).contains(&db)) {
+                        if let Some(closed) = report.as_ref().and_then(|r| r.lid_closed) {
+                            case_awake::lid(&c, paired_mac, closed, observed);
+                        }
+                    }
+                    // A case-only scan must never invite pairing or restore audio.
+                    if !normal { return; }
                     if let Some((model, lid_open)) = invitations.lock().unwrap().observe(
                         data,
                         c.mic_clock.elapsed().as_millis() as u64,
@@ -6158,8 +6959,9 @@ fn main() {
                     // The rotating address must resolve with this pair's stored IRK.
                     if let Some(rssi) = rssi.filter(|_| owned) {
                         let mut finder = c.nearby_finder.lock().unwrap();
-                        if finder.observe_verified(&format!("{paired_mac:012x}"), rssi, received_ms)
-                        {
+                        if c.finder_report_time(observed).is_some_and(|at| {
+                            finder.observe_verified(&format!("{paired_mac:012x}"), rssi, at)
+                        }) {
                             publish_nearby_finder(&c, &finder);
                         }
                     }
@@ -6168,6 +6970,9 @@ fn main() {
                     };
                     let finder_scan = c.nearby_finder.lock().unwrap().scanning();
                     let now_ms = unix_millis();
+                    let Some(at_ms) = battery_ble::observation_time(observed, now_ms) else {
+                        return;
+                    };
                     let mut published = last_published.lock().unwrap();
                     let bonded = report.lid_closed.is_some() && paired;
                     let (restored, changed, lid_edge) = {
@@ -6188,7 +6993,7 @@ fn main() {
                             if let Some((lid_open, sequence)) = lid_transitions
                                 .lock()
                                 .unwrap()
-                                .observe(paired_mac, report.lid_closed, bonded)
+                                .observe(paired_mac, report.lid_closed, bonded, at_ms)
                             {
                                 // Queue a close before its battery snapshot replaces the island payload.
                                 c.send_event(&Event::PairedLid {
@@ -6211,7 +7016,7 @@ fn main() {
                         };
                         let before = visible_battery(&state);
                         let mut cache = c.battery_cache.lock().unwrap();
-                        cache.observe(report.battery, now_ms);
+                        cache.observe(report.battery, at_ms);
                         let restored = cache.restore(&mut state, now_ms);
                         let changed = before != visible_battery(&state);
                         (restored, changed, lid_edge)
@@ -6221,25 +7026,62 @@ fn main() {
                         c.push_state();
                     }
                     drop(published);
-                    if bonded && report.both_in_case && report.lid_closed == Some(true) {
-                        let _state = c.state.lock().unwrap();
-                        if c.mac() == paired_mac
-                            && c.case_return.lock().unwrap().observe_closed(
-                                paired_mac,
-                                c.connect_requested.snapshot(),
-                                true,
-                                received_ms,
-                                c.mic_clock.elapsed().as_millis() as u64,
-                            )
-                        {
-                            log("connection: case close confirmed by the paired BLE report");
+                    // Out-of-case reports commonly have no lid bit. Use the
+                    // selected pair's original WinRT timestamp, never a cached
+                    // battery update or the delivery time of a queued callback.
+                    if !paired || report.headset { return; }
+                    let Some(at) = c.finder_report_time(observed) else { return };
+                    let state = c.state.lock().unwrap();
+                    if c.mac() == paired_mac && state.connected
+                        && device_models::pro_three_9b47(&state.model, &state.firmware)
+                    {
+                        // Reuse ordinary paired scans. Do not assign either slot to
+                        // the PC or use these values to open or resume a stream.
+                        if let Some(slots) = report.routing_slots {
+                            let observation = (paired_mac, slots);
+                            if last_routing_slots.lock().unwrap().replace(observation) != Some(observation) {
+                                log(&format!("route: proximity slots={},{}", slots[0], slots[1]));
+                            }
                         }
                     }
-                    if bonded && report.lid_closed == Some(false) {
-                        resume_case_return(&c, paired_mac, received_ms);
+                    if c.mac() != paired_mac || state.connected
+                        || c.user_disconnected.load(Ordering::Acquire)
+                        || c.manually_disconnected(paired_mac)
+                    {
+                        return;
+                    }
+                    let request = c.connect_requested.snapshot();
+                    let now = c.mic_clock.elapsed().as_millis() as u64;
+                    let mut wake = c.case_wake.lock().unwrap();
+                    if !wake.accepts(at, now) { return; }
+                    let mut previous = c.case_return.lock().unwrap();
+                    if report.removed() == Some(false) && report.lid_closed == Some(true)
+                        && previous.observe_closed(paired_mac, request, true, at.heard, now)
+                    {
+                        log("connection: case close confirmed by the paired BLE report");
+                    }
+                    let previous_case = report.removed() == Some(true)
+                        && previous.take_open(paired_mac, request, true, at.heard, now);
+                    wake.observe(
+                        at, now, report.removed(), report.worn(), report.audio_idle(), previous_case,
+                    );
+                },
+                move |address, rssi, observed, connectable| {
+                    if !c_case.nearby_scan_allowed() && !case_awake::scanning(&c_case) {
+                        return;
+                    }
+                    let mut finder = c_case.nearby_finder.lock().unwrap();
+                    let device = format!("{:012x}", c_case.mac());
+                    if connectable {
+                        case_awake::beacon(&mut finder, &device, address, rssi, observed);
+                    }
+                    if c_case.finder_report_time(observed).is_some_and(|at| {
+                        finder.observe_case(&device, address, rssi, at)
+                    }) {
+                        publish_nearby_finder(&c_case, &finder);
                     }
                 },
-                move || c_scan.nearby_scan_allowed(),
+                move || c_scan.nearby_scan_allowed() || case_awake::scanning(&c_scan),
                 scan_clock,
             );
         });
@@ -6267,7 +7109,10 @@ fn main() {
             let mut last_wake = None;
             loop {
                 c.sync_volume();
-                let playing = volume::any_render_active(c.volume_target());
+                let mac = c.mac();
+                let activity = volume::render_activity(c.volume_target());
+                case_awake::playback(&c, mac, matches!(activity, Ok(false)));
+                let playing = activity.unwrap_or(false);
                 if playing
                     && !was_playing
                     && cooldown_elapsed(last_wake, Instant::now(), Duration::from_secs(3))
@@ -6284,6 +7129,20 @@ fn main() {
     }
 
     log("threads spawned; serving events + cmds pipes");
+    #[cfg(feature = "experimental-playback")]
+    {
+        // Keep local SDP work off the receiver and playback threads. The
+        // shutdown command exits the process, so drop the owned record first.
+        while !ctx.shutting_down.load(Ordering::Acquire) {
+            wx_host.refresh();
+            for _ in 0..10 {
+                if ctx.shutting_down.load(Ordering::Acquire) { break; }
+                thread::sleep(Duration::from_millis(250));
+            }
+        }
+        drop(wx_host);
+        ctx.wx_host_done.store(true, Ordering::Release);
+    }
     loop {
         thread::sleep(Duration::from_secs(3600));
     }
@@ -6291,6 +7150,47 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "experimental-playback")]
+    #[test]
+    fn automatic_feedback_needs_the_current_fixed_native_game_stream() {
+        let state = ntpods_ipc::Snapshot {
+            connected: true,
+            model: "A3064".into(),
+            firmware: "9B47".into(),
+            playback_state: "ready".into(),
+            playback_mode: ntpods_ipc::PlaybackMode::AacEld,
+            playback_native_driver: true,
+            playback_game_mode: Some(true),
+            playback_game_target_ms: Some(15),
+            playback_game_adaptive: Some(false),
+            playback_buffer_target_ms: Some(15),
+            ..Default::default()
+        };
+        assert!(super::feedback_available(&state));
+        let blocked: &[fn(&mut ntpods_ipc::Snapshot)] = &[
+            |s| s.connected = false,
+            |s| s.link_stale = true,
+            |s| s.dongle.selected = true,
+            |s| s.model.clear(),
+            |s| s.firmware.clear(),
+            |s| s.playback_native_driver = false,
+            |s| s.playback_mode = ntpods_ipc::PlaybackMode::Windows,
+            |s| s.playback_state = "disconnected".into(),
+            |s| s.playback_buffer_error = Some("failed".into()),
+            |s| s.playback_game_mode = Some(false),
+            |s| s.playback_game_target_ms = Some(30),
+            |s| s.playback_buffer_target_ms = None,
+            |s| s.playback_game_adaptive = Some(true),
+            |s| s.mic_capture_active = true,
+            |s| s.mic_uplink_active = true,
+        ];
+        for change in blocked {
+            let mut s = state.clone();
+            change(&mut s);
+            assert!(!super::feedback_available(&s));
+        }
+    }
+
     #[test]
     fn windows_suspend_quiet_receipt_fences_a_start_reservation_without_blocking() {
         use std::sync::{
@@ -6629,6 +7529,26 @@ mod tests {
         assert!(!request.release(connecting));
         assert!(request.is_current(newer));
         assert!(request.explicit());
+    }
+
+    #[test]
+    fn a_returning_usb_board_retires_automatic_native_initialization() {
+        let state = std::cell::RefCell::new(ntpods_ipc::DongleState::default());
+        let sent = std::cell::Cell::new(0);
+        assert!(!super::initialize_control_session(
+            || !super::dongle::inhibits_native(&state.borrow(), false),
+            |_| {
+                sent.set(sent.get() + 1);
+                state.borrow_mut().present = true;
+                Ok(())
+            },
+            |_| panic!("retired native startup must not request sensors"),
+            || panic!("retired native startup must not publish a connected transport"),
+            |_| {},
+            1,
+        ));
+        assert_eq!(sent.get(), 1);
+        assert!(!super::dongle::inhibits_native(&state.borrow(), true));
     }
 
     #[test]
@@ -7042,6 +7962,32 @@ mod tests {
 
     #[cfg(feature = "experimental-playback")]
     #[test]
+    fn duplicate_game_mode_commands_skip_restoration_only_for_the_saved_preference() {
+        use super::{playback::Selection, unchanged_game_mode, Command};
+        use ntpods_ipc::PlaybackMode;
+
+        let mut selected = Selection::new(PlaybackMode::AacEld);
+        let game = |enabled, target_ms, adaptive| Command::SetPlaybackGameMode {
+            enabled,
+            target_ms,
+            adaptive,
+        };
+        // At the maximum target, adaptive is normalized to off.
+        assert!(unchanged_game_mode(&game(true, Some(60), Some(true)), &selected));
+        for adaptive in [false, true] {
+            selected.change_game_mode(true, Some(30), Some(adaptive), false, |_| Ok(())).unwrap();
+            assert!(unchanged_game_mode(&game(true, None, None), &selected));
+            assert!(unchanged_game_mode(&game(true, Some(30), Some(adaptive)), &selected));
+            assert!(!unchanged_game_mode(&game(false, None, None), &selected));
+            assert!(!unchanged_game_mode(&game(true, None, Some(!adaptive)), &selected));
+            assert!(!unchanged_game_mode(&game(true, Some(60), None), &selected));
+            assert!(!unchanged_game_mode(&game(true, Some(16), None), &selected));
+        }
+        assert!(!unchanged_game_mode(&Command::RetryPlayback, &selected));
+    }
+
+    #[cfg(feature = "experimental-playback")]
+    #[test]
     fn buffer_restoration_precedes_start_and_route_changes_but_never_stop_controls() {
         use super::{buffer_pause_for, BufferPauseFor, Command};
         use ntpods_ipc::{MicMode, PlaybackMode};
@@ -7063,8 +8009,26 @@ mod tests {
             Command::SetPlaybackLink {
                 settings: ntpods_ipc::PlaybackLinkSettings::default(),
             },
-            Command::SetPlaybackGameMode { enabled: false },
-            Command::SetPlaybackGameMode { enabled: true },
+            Command::SetPlaybackGameMode {
+                enabled: false,
+                target_ms: None,
+                adaptive: None,
+            },
+            Command::SetPlaybackGameMode {
+                enabled: true,
+                target_ms: None,
+                adaptive: None,
+            },
+            Command::SetPlaybackGameMode {
+                enabled: true,
+                target_ms: Some(15),
+                adaptive: None,
+            },
+            Command::SetPlaybackGameMode {
+                enabled: true,
+                target_ms: None,
+                adaptive: Some(true),
+            },
             Command::SetPlaybackBuffer {
                 target_ms: Some(120),
                 restore_ms: Some(150),
@@ -7124,12 +8088,34 @@ mod tests {
                         target_ms: None,
                         restore_ms: None,
                     },
-                    Command::SetVolume { percent: 10 },
-                    Command::ToggleMute,
+                    Command::SetVolume { percent: 10, device_id: None },
+                    Command::ToggleMute { device_id: None },
                 ] {
                     assert_eq!(buffer_pause_for(&command, capture, toggle_starts), None);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn manual_start_survives_local_playback_recovery_unless_revoked() {
+        use super::{mic_lifecycle::Demand, MicPermission::*};
+        use ntpods_ipc::MicMode;
+
+        let mut demand = Demand::default();
+        demand.configure(MicMode::Manual, 0);
+        demand.set_manual(true);
+        assert!(Allowed.wanted(&mut demand, 0, false, true));
+        assert!(!Restarting.wanted(&mut demand, 1, false, true));
+        assert!(Allowed.wanted(&mut demand, 2, false, true));
+
+        assert!(!Restarting.wanted(&mut demand, 3, false, true));
+        demand.set_manual(false);
+        assert!(!Allowed.wanted(&mut demand, 4, true, true));
+        for (permission, worn) in [(Blocked, true), (Restarting, false)] {
+            demand.set_manual(true);
+            assert!(!permission.wanted(&mut demand, 5, true, worn));
+            assert!(!Allowed.wanted(&mut demand, 6, true, true));
         }
     }
 
@@ -7307,9 +8293,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn hearing_edits_keep_the_callers_baseline_across_other_clients_reads() {
-        let baseline: ntpods_ipc::HearingAidSettings = serde_json::from_value(serde_json::json!({
+    fn hearing_profile_fixture() -> ntpods_ipc::HearingAidSettings {
+        serde_json::from_value(serde_json::json!({
             "left_eq": [5,10,15,20,25,30,35,40], "right_eq": [10,15,20,25,30,35,40,45],
             "left_amplification": -0.25, "right_amplification": 0.5,
             "left_tone": -0.5, "right_tone": 0.25,
@@ -7317,7 +8302,151 @@ mod tests {
             "left_ambient_noise_reduction": 0.25, "right_ambient_noise_reduction": 0.75,
             "own_voice": 0.5,
         }))
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn native_editor_waits_for_media_assist_without_losing_the_loaded_profile() {
+        use super::hearing;
+        let _guard = hearing::HEARING_STATE.lock().unwrap();
+        let media_report = hearing::tests::load_fitting_without_media_report();
+        let ctx = super::Ctx::for_test();
+        let profile = hearing_profile_fixture();
+        *ctx.state.lock().unwrap() = ntpods_ipc::Snapshot {
+            connected: true,
+            model: "A3063".into(),
+            hearing_aid_settings: Some(profile),
+            ..Default::default()
+        };
+        ctx.push_state();
+        {
+            let state = ctx.state.lock().unwrap();
+            assert_eq!(state.hearing_aid_enabled, Some(true));
+            assert_eq!(state.media_assist_enabled, None);
+            assert!(!state.hearing_aid_editable);
+            assert!(hearing::fitting_media_enabled().unwrap_err().contains("Media Assist"));
+        }
+
+        // The test context has no driver. Reject the edit before starting a worker.
+        let request = super::HearingRequest {
+            request_id: 1,
+            on: true,
+            mode: None,
+            expected: Some(profile),
+            expected_boost_request: None,
+            settings: Some(ntpods_ipc::HearingAidSettings { left_tone: 0.5, ..profile }),
+        };
+        super::hearing_request_if(&ctx, Some(request), || true);
+        {
+            let state = ctx.state.lock().unwrap();
+            assert_eq!(state.hearing_aid_settings, Some(profile));
+            assert!(state.hearing_aid_error.is_none());
+            assert!(!state.hearing_aid_pending);
+        }
+        hearing::observe_packet(&media_report);
+        ctx.push_state();
+        let state = ctx.state.lock().unwrap();
+        assert_eq!(hearing::fitting_media_enabled(), Ok(false));
+        assert!(state.hearing_aid_editable);
+        assert_eq!(state.hearing_aid_settings, Some(profile));
+        hearing::invalidate_session();
+    }
+
+    #[test]
+    fn queued_audio_controls_cannot_follow_selection_to_another_pair() {
+        use ntpods_ipc::{Command, Equalizer, PlaybackMode, Snapshot, TransparencySettings};
+        use std::sync::atomic::Ordering;
+
+        let ctx = super::Ctx::for_test();
+        let mut response = [0; 105];
+        response[0] = 0x0b;
+        let (_, baseline) = super::transparency::parse_read_response(&response).unwrap();
+        let first = Some("123456789abc".to_owned());
+        let commands = [
+            Command::SetVolume { percent: 31, device_id: first.clone() },
+            Command::StepVolume { delta: -2, device_id: first.clone() },
+            Command::ToggleMute { device_id: first.clone() },
+            Command::SetEq { mode: 2, low: 25, mid: 60, high: 70, device_id: first.clone() },
+            Command::SetLoudSoundReduction { on: false, device_id: first.clone() },
+            Command::SetTransparency {
+                settings: TransparencySettings { enabled: true, ..baseline },
+                expected: Some(baseline),
+                device_id: first.clone(),
+            },
+        ];
+        let selected = Snapshot {
+            connected: true,
+            device_id: "23456789abcd".into(),
+            model: "A3063".into(),
+            firmware: "9B47".into(),
+            playback_mode: PlaybackMode::AacEld,
+            volume: 64,
+            muted: true,
+            eq: Some(Equalizer { mode: 1, low: 50, mid: 50, high: 50 }),
+            loud_sound_reduction: Some(true),
+            transparency: Some(baseline),
+            ..Default::default()
+        };
+        ctx.mac.store(0x23456789abcd, Ordering::Release);
+        *ctx.state.lock().unwrap() = selected.clone();
+        ctx.change_volume(first.as_deref(), |_| panic!("mismatched target reached Core Audio"));
+        for command in commands {
+            super::apply_command(&ctx, command);
+            assert_eq!(*ctx.state.lock().unwrap(), selected);
+        }
+    }
+
+    #[test]
+    fn queued_hearing_writes_cannot_follow_selection_even_with_identical_fittings() {
+        use ntpods_ipc::{Command, Event};
+
+        let ctx = super::Ctx::for_test();
+        let (sender, events) = std::sync::mpsc::sync_channel(2);
+        ctx.clients.lock().unwrap().push(super::ipc_server::ClientTx::new(sender));
+        let baseline = hearing_profile_fixture();
+        let draft = ntpods_ipc::HearingAidSettings { left_tone: 0.5, ..baseline };
+        // The user selected B before the command pipe delivered A's edits.
+        ctx.mac.store(0x23456789ABCD, Ordering::Release);
+        {
+            let mut state = ctx.state.lock().unwrap();
+            state.device_id = "23456789abcd".into();
+            state.connected = true;
+            state.model = "A3063".into();
+            state.hearing_aid_settings = Some(baseline);
+            state.hearing_aid_error = Some("Pair B's status".into());
+        }
+        for id in ["123456789abc", "", "invalid"] {
+            for on in [true, false] {
+                for (name, request, command) in [
+                    ("set_hearing_aid_mode", 11, Command::SetHearingAidMode {
+                        request_id: 11, device_id: id.into(), on,
+                    }),
+                    ("set_media_assist", 12, Command::SetMediaAssist {
+                        request_id: 12, device_id: id.into(), on,
+                    }),
+                    ("set_hearing_aid", 13, Command::SetHearingAid {
+                        request_id: 13, device_id: id.into(), on, expected: Some(baseline),
+                        settings: Some(draft), expected_boost_request: None,
+                    }),
+                ] {
+                    super::apply_command(&ctx, command);
+                    let reply = events.try_recv().unwrap().bytes();
+                    assert!(matches!(serde_json::from_slice::<Event>(&reply).unwrap(),
+                        Event::CommandResult { command, request_id, ok: false, message }
+                            if command == name && request_id == request && !message.is_empty()));
+                    assert!(events.try_recv().is_err(), "must not republish B's snapshot");
+                    let state = ctx.state.lock().unwrap();
+                    assert_eq!(state.hearing_aid_error.as_deref(), Some("Pair B's status"));
+                    assert_eq!(state.hearing_aid_settings, Some(baseline));
+                    assert!(!state.hearing_aid_pending);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hearing_edits_keep_the_callers_baseline_across_other_clients_reads() {
+        let baseline = hearing_profile_fixture();
         let draft = ntpods_ipc::HearingAidSettings {
             left_tone: 0.5,
             ..baseline
@@ -7327,6 +8456,7 @@ mod tests {
             on: true,
             mode: None,
             expected: Some(baseline),
+            expected_boost_request: None,
             settings: Some(draft),
         };
         assert!(request.matches_baseline(Some(baseline)));
@@ -7379,6 +8509,74 @@ mod tests {
                 super::Duration::from_millis(expected_ms)
             );
         }
+    }
+
+    #[test]
+    fn a_multi_frame_read_cannot_follow_a_recorder_into_its_next_capture() {
+        let pipe = super::micpipe::MicPipeCell::for_test();
+        pipe.set_capture_active(true);
+        let mut mic = super::mic_lifecycle::Lifecycle::default();
+        mic.tick(0, true, true);
+        mic.start_attempted();
+        let mut packet = vec![4, 0, 4, 0, 0x58, 0, 1, 0];
+        packet.resize(22, 0);
+        packet.extend_from_slice(&[1, 0, 0, 0, 2, 42, 0, 2, 0, 0, 0, 2, 43, 0]);
+        let mut decoded = Vec::new();
+        for restart in [true, false] {
+            let (n, revision) = super::receive_control_packet(&mut mic, &pipe, 10, |_| {
+                let n = packet.len();
+                if restart {
+                    // The driver finished the old packet before the receiver woke.
+                    pipe.set_capture_active(false);
+                    pipe.set_capture_active(true);
+                }
+                Ok(n)
+            })
+            .unwrap();
+            assert!(mic.observe_audio_packet(11, &packet[..n]));
+            if super::current_mic_packet(&pipe, revision, &packet[..n]) {
+                assert!(super::aap::for_each_au(&packet[..n], |_, au| {
+                    decoded.extend_from_slice(au);
+                }));
+            }
+            if restart {
+                assert!(decoded.is_empty());
+                assert_eq!(pipe.write(revision, &[42]), Ok(super::micpipe::PcmWrite::Stale));
+            }
+        }
+        assert_eq!(decoded, [42, 0, 43, 0]);
+    }
+
+    #[test]
+    fn windows_handoff_needs_a_full_observed_window_after_failed_control_reads() {
+        use super::mic_lifecycle::{Action, Lifecycle};
+        let pipe = super::micpipe::MicPipeCell::for_test();
+        let mut mic = Lifecycle::default();
+        mic.tick(0, true, true);
+        mic.start_attempted();
+        mic.set_windows_suspended(true);
+        assert_eq!(mic.tick(1, true, true), Action::Stop);
+        // A failed STOP does not establish silence. The control reads fail too.
+        for now in (1..=601).step_by(100) {
+            assert!(super::receive_control_packet(&mut mic, &pipe, now, |_| {
+                Err(std::io::Error::other("read failed"))
+            })
+            .is_err());
+            assert_eq!(mic.tick(now, true, true), Action::None);
+            assert_eq!(mic.quiet_for_windows(), Some(false));
+        }
+        // A delayed worker must not count the unobserved gap as quiet.
+        assert_eq!(mic.tick(1201, true, true), Action::None);
+        assert_eq!(mic.quiet_for_windows(), Some(false));
+        for now in (1201..=1601).step_by(100) {
+            let (n, _) = super::receive_control_packet(&mut mic, &pipe, now, |_| Ok(0)).unwrap();
+            assert_eq!(n, 0);
+            assert_eq!(mic.tick(now + 99, true, true), Action::None);
+            assert_eq!(mic.quiet_for_windows(), Some(false));
+        }
+        assert_eq!(mic.wait_ms(1700, 100), 1);
+        assert_eq!(mic.tick(1701, true, true), Action::None);
+        assert_eq!(mic.quiet_for_windows(), Some(true));
     }
 
     #[test]
@@ -7527,6 +8725,21 @@ mod tests {
     }
 
     #[test]
+    fn peer_close_ends_an_open_link_without_refreshing_it() {
+        for accepted in [false, true] {
+            let mut link = super::ControlLinkStatus::default();
+            let mut reply = [1, 0, 4, 0, 0, 0, 1, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            reply[4] = u8::from(!accepted);
+            assert!(!link.peer_closed(&reply, |_| panic!("connect response")));
+            link.stale = true;
+            let mut closed = None;
+            assert!(link.peer_closed(&[2, 0, 4, 0, 1, 2], |ack| closed = Some(ack)));
+            assert_eq!(closed, Some(accepted));
+            assert!(link.stale);
+        }
+    }
+
+    #[test]
     fn quiet_connected_control_link_remains_usable_without_echoes() {
         let mut link = super::ControlLinkStatus::default();
         for seconds in 1..=300 {
@@ -7657,6 +8870,9 @@ mod tests {
             volume: 43,
             playback_mode: ntpods_ipc::PlaybackMode::Aac,
             playback_preferred_mode: Some(ntpods_ipc::PlaybackMode::AacEld),
+            playback_game_mode: Some(true),
+            playback_game_target_ms: Some(15),
+            playback_game_adaptive: Some(true),
             playback_available: true,
             playback_state: "ready".into(),
             ..Default::default()
@@ -7674,6 +8890,9 @@ mod tests {
             state.playback_preferred_mode,
             Some(ntpods_ipc::PlaybackMode::AacEld)
         );
+        assert_eq!(state.playback_game_mode, Some(true));
+        assert_eq!(state.playback_game_target_ms, Some(15));
+        assert_eq!(state.playback_game_adaptive, Some(true));
         assert!(!state.playback_available);
         assert_eq!(state.playback_state, "disconnected");
         assert!(!state.connected);
@@ -7816,6 +9035,8 @@ mod tests {
         assert_eq!(state.heart_rate_timestamp_ms, Some(9_000));
         assert!(super::expire_heart_rate(&mut state, 19_000));
         assert!(state.heart_rate.is_none() && state.heart_rate_timestamp_ms.is_none());
+        super::record_heart_rate(&mut state, 75, 20_000);
+        assert!(super::expire_heart_rate(&mut state, 19_999));
         assert!(state.heart_rate_enabled);
     }
 
@@ -7888,6 +9109,30 @@ mod tests {
             assert_eq!(state.mic_state == "error", !superseded);
             assert_eq!(state.mic_error.is_some(), !superseded);
         }
+    }
+
+    #[test]
+    fn missing_mic_polls_preserve_a_deferred_repair_but_stop_cancels_it() {
+        let pipe = super::micpipe::MicPipeCell::for_test();
+        let request = super::MicrophoneRequest {
+            revision: pipe.permission_revision(),
+            address: 1,
+            enabled: false,
+            mode: ntpods_ipc::MicMode::Automatic,
+            stop_delay_secs: 0,
+            manual_active: false,
+        };
+        let current = || request.matches(super::MicrophoneRequest {
+            revision: pipe.permission_revision(),
+            ..request
+        }, false);
+        for _ in 0..20 {
+            assert!(pipe.checked_status().is_err());
+            pipe.revoke_after_failed_poll();
+            assert!(current());
+        }
+        pipe.revoke_stream();
+        assert!(!current());
     }
 
     #[test]
@@ -8241,31 +9486,6 @@ mod tests {
     }
 
     #[test]
-    fn conversation_volume_validates_and_serializes_state_with_persistence() {
-        let duck = Mutex::new(super::volume::ConvDuck::default());
-        let state = Mutex::new(Snapshot::default());
-        assert!(super::update_conversation_volume(&duck, &state, 101, || {
-            panic!("invalid input must not be persisted")
-        })
-        .is_err());
-        assert_eq!(state.lock().unwrap().conversation_volume, 25);
-        super::update_conversation_volume(&duck, &state, 0, || {
-            assert!(
-                duck.try_lock().is_err(),
-                "keep preference updates ordered until saved"
-            );
-            assert_eq!(state.lock().unwrap().conversation_volume, 0);
-            Ok(())
-        })
-        .unwrap();
-        assert!(super::update_conversation_volume(&duck, &state, 100, || {
-            Err(std::io::Error::other("fixture save failure"))
-        })
-        .is_err());
-        assert_eq!(state.lock().unwrap().conversation_volume, 100);
-    }
-
-    #[test]
     fn polling_starts_immediately_without_backdating_the_clock() {
         let first_poll = Instant::now();
         for seconds in [3, 5] {
@@ -8428,6 +9648,110 @@ mod tests {
         assert!(!settings_refresh_allowed(&mic, Some(0), true));
     }
 
+    fn pending_accommodations_context() -> (super::Ctx, super::HearingConfirmation) {
+        let ctx = super::Ctx::for_test();
+        ctx.mac.store(1, Ordering::Release);
+        ctx.connect_requested.store(true, Ordering::Release);
+        let token = super::HearingConfirmation { generation: 3, address: 1, connection: ctx.connect_requested.snapshot() };
+        {
+            let mut state = ctx.state.lock().unwrap();
+            state.device_id = "000000000001".into();
+            state.connected = true;
+            state.model = "A3063".into();
+            state.firmware = "9A348".into();
+            state.mic_state = "idle".into();
+            state.headphone_accommodations = Some(ntpods_ipc::HeadphoneAccommodationsState {
+                session: 17, pending: true, result: Some(ntpods_ipc::AccommodationsResult::Reported), ..Default::default()
+            });
+        }
+        *ctx.accommodations_confirmation.lock().unwrap() = Some(token);
+        (ctx, token)
+    }
+
+    #[test]
+    fn accommodations_terminal_cleanup_preserves_unrelated_refresh_after_mic_or_connection_change() {
+        use ntpods_ipc::AccommodationsResult;
+        let (ctx, token) = pending_accommodations_context();
+        ctx.capture_active.store(true, Ordering::Release);
+        assert!(super::finish_accommodations(&ctx, token, AccommodationsResult::Unconfirmed, &Err("Recording started".into()), None));
+        assert!(ctx.accommodations_confirmation.lock().unwrap().is_none());
+        assert!(ctx.wants_settings_refresh.lock().unwrap().is_none());
+        let view = ctx.state.lock().unwrap().headphone_accommodations.clone().unwrap();
+        assert!(!view.pending && view.result == Some(AccommodationsResult::Unconfirmed));
+
+        let (ctx, token) = pending_accommodations_context();
+        ctx.connect_requested.store(true, Ordering::Release);
+        assert!(!super::finish_accommodations(&ctx, token, AccommodationsResult::Confirmed, &Ok(None), None));
+        assert!(ctx.wants_settings_refresh.lock().unwrap().is_none());
+        let view = ctx.state.lock().unwrap().headphone_accommodations.clone().unwrap();
+        assert!(!view.pending && view.result != Some(AccommodationsResult::Confirmed));
+
+        let (ctx, token) = pending_accommodations_context();
+        *ctx.wants_settings_refresh.lock().unwrap() = Some(super::SettingsRefresh::Manual);
+        assert!(super::finish_accommodations(&ctx, token, AccommodationsResult::Unconfirmed, &Err("Driver unavailable".into()), None));
+        assert!(matches!(*ctx.wants_settings_refresh.lock().unwrap(), Some(super::SettingsRefresh::Manual)));
+    }
+
+    #[test]
+    fn accommodations_sent_completion_keeps_audio_ready_and_does_not_queue_a_refresh() {
+        let (ctx, token) = pending_accommodations_context();
+        ctx.wants_settings_refresh.lock().unwrap().take();
+        {
+            let mut state = ctx.state.lock().unwrap();
+            state.playback_state = "streaming".into();
+            state.audio_output_ready = true;
+        }
+        assert!(super::finish_accommodations(&ctx, token, ntpods_ipc::AccommodationsResult::Sent, &Ok(None), None));
+        assert!(ctx.wants_settings_refresh.lock().unwrap().is_none());
+        assert!(ctx.accommodations_confirmation.lock().unwrap().is_none());
+        let state = ctx.state.lock().unwrap();
+        assert!(state.connected && state.audio_output_ready);
+        assert_eq!(state.playback_state, "streaming");
+        let accommodations = state.headphone_accommodations.as_ref().unwrap();
+        assert!(!accommodations.pending);
+        assert_eq!(accommodations.result, Some(ntpods_ipc::AccommodationsResult::Sent));
+    }
+
+    #[test]
+    fn accommodations_cleanup_cannot_publish_into_a_new_pair_or_supersede_a_new_reservation() {
+        use ntpods_ipc::AccommodationsResult;
+        let (ctx, token) = pending_accommodations_context();
+        ctx.mac.store(2, Ordering::Release);
+        let before = ctx.state.lock().unwrap().headphone_accommodations.clone();
+        assert!(!super::finish_accommodations(&ctx, token, AccommodationsResult::Confirmed, &Ok(None), None));
+        assert_eq!(ctx.state.lock().unwrap().headphone_accommodations, before);
+
+        let (ctx, token) = pending_accommodations_context();
+        let newer = super::HearingConfirmation { generation: token.generation + 1, ..token };
+        *ctx.accommodations_confirmation.lock().unwrap() = Some(newer);
+        *ctx.wants_settings_refresh.lock().unwrap() = Some(super::SettingsRefresh::Hearing(newer));
+        assert!(!super::finish_accommodations(&ctx, token, AccommodationsResult::Confirmed, &Ok(None), None));
+        assert!(*ctx.accommodations_confirmation.lock().unwrap() == Some(newer));
+        assert!(matches!(*ctx.wants_settings_refresh.lock().unwrap(), Some(super::SettingsRefresh::Hearing(pending)) if pending == newer));
+        assert!(ctx.state.lock().unwrap().headphone_accommodations.as_ref().unwrap().pending);
+    }
+
+    #[test]
+    fn active_accommodations_blocks_hearing_transparency_metadata_and_microphone_admission() {
+        let (ctx, _) = pending_accommodations_context();
+        super::apply_command(&ctx, ntpods_ipc::Command::GetHearingAid);
+        assert!(ctx.state.lock().unwrap().hearing_aid_error.as_ref().unwrap().contains("Headphone Accommodations"));
+        ctx.state.lock().unwrap().hearing_aid_error = None;
+        super::apply_command(&ctx, ntpods_ipc::Command::SetHearingAidMode {
+            request_id: 1,
+            device_id: "000000000001".into(),
+            on: false,
+        });
+        assert!(ctx.state.lock().unwrap().hearing_aid_error.as_ref().unwrap().contains("Headphone Accommodations"));
+        assert!(!ctx.state.lock().unwrap().hearing_aid_pending);
+        super::transparency_request(&ctx, None, None, None);
+        assert!(ctx.state.lock().unwrap().transparency_error.as_ref().unwrap().contains("Headphone Accommodations"));
+        super::diagnostic_controls::read_metadata(&ctx, "000000000001");
+        assert!(ctx.state.lock().unwrap().hearing_metadata_error.as_ref().unwrap().contains("Wait for"));
+        assert!(!ctx.state.lock().unwrap().hearing_metadata_pending);
+        assert_eq!(super::manual_microphone_start_allowed(&ctx.state.lock().unwrap(), true, true), Err("Hearing settings are changing"));
+    }
+
     #[test]
     fn hearing_confirmation_survives_only_its_own_same_pair_refresh() {
         let token = super::HearingConfirmation {
@@ -8513,6 +9837,36 @@ mod tests {
             requested.lock().unwrap().is_none(),
             "a confirmation refresh is consumed once"
         );
+    }
+
+    #[test]
+    fn settings_allow_an_absent_optional_mic_but_not_unknown_or_active_capture() {
+        let mut state = Snapshot { mic_state: "idle".into(), ..Default::default() };
+        assert!(super::settings_microphone_idle(&state, false, false, None));
+        assert!(super::settings_microphone_idle(&state, false, false, Some(0)));
+        state.mic_available = true;
+        assert!(!super::settings_microphone_idle(&state, false, false, None));
+        assert!(super::settings_microphone_idle(&state, false, false, Some(0)));
+        for streams in [Some(1), Some(2)] {
+            assert!(!super::settings_microphone_idle(&state, false, false, streams));
+        }
+        for (capturing, mic_on) in [(true, false), (false, true)] {
+            assert!(!super::settings_microphone_idle(&state, capturing, mic_on, Some(0)));
+        }
+        for field in [0, 1, 2] {
+            state.mic_capture_active = field == 0;
+            state.mic_uplink_active = field == 1;
+            state.mic_recording = field == 2;
+            assert!(!super::settings_microphone_idle(&state, false, false, Some(0)));
+        }
+        state.mic_capture_active = false; state.mic_uplink_active = false; state.mic_recording = false;
+        for phase in ["starting", "capturing", "stopping", "recovering"] {
+            state.mic_state = phase.into();
+            assert!(!super::settings_microphone_idle(&state, false, false, Some(0)));
+        }
+        state.mic_available = false;
+        state.mic_state = "unavailable".into();
+        assert!(super::settings_microphone_idle(&state, false, false, None));
     }
 
     #[test]

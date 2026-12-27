@@ -28,7 +28,7 @@ Copy-Item -LiteralPath $msi -Destination (Join-Path $downloads 'NTPods.msi') -Fo
 Copy-Item -LiteralPath $manifestPath -Destination $downloads -Force
 $notes = Join-Path $downloads 'RELEASE-NOTES.md'
 Copy-Item -LiteralPath (Join-Path $repo 'docs/WINDOWS-RELEASE-NOTES.md') -Destination $notes -Force
-$text = (Get-Content -LiteralPath $notes -Raw).Replace('/blob/codex/windows-airpods-hardening/', "/blob/$commit/")
+$text = (Get-Content -LiteralPath $notes -Raw).Replace('/Ripthulhu/ntpods/blob/main/', "/Ripthulhu/ntpods/blob/$commit/")
 Set-Content -LiteralPath $notes -Value $text -Encoding UTF8
 Add-Content -LiteralPath $notes -Value "`nSource commit: $commit"
 if ($env:GITHUB_SERVER_URL -and $env:GITHUB_REPOSITORY -and $env:GITHUB_RUN_ID) {

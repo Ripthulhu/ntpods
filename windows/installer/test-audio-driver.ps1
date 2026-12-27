@@ -92,6 +92,7 @@ function Reset-Fixture([string]$name) {
         [pscustomobject]@{ InstanceId = 'BTHENUM\handsfree\other'; HardwareID = @($pro3.Replace('0000110b', '0000111e')); Present = $true; Published = 'oem91.inf'; Service = 'OtherAudio'; Problem = 0 }
     )
     $script:calls = @(); $script:failOperation = ''; $script:failBind = $false; $script:requireBackup = $false
+    $script:reconnectOnBind = $null
 }
 function Write-Backup($entries) {
     $path = Get-NativeAudioBackupPath
@@ -117,6 +118,7 @@ try {
         if ($script:failBind) { $script:failBind = $false; $global:LASTEXITCODE = 5; return }
         $package = Package-ForInf $Arguments[2]
         $device[0].Service = $package.Service; $device[0].Published = $package.Driver
+        if ($script:reconnectOnBind) { $script:reconnectOnBind.Present = $true }
     }
 
     $inf = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\drivers\audio\NTPodsAudio.inf') -Raw
@@ -285,6 +287,22 @@ try {
     Assert-True ($script:devices[2].Service -eq 'AltA2DP') 'Reconnected device did not receive its saved playback provider.'
     Assert-True (-not (Test-Path -LiteralPath (Get-NativeAudioBackupPath))) 'Completed absent-device restore kept its backup.'
     Write-Host 'PASS absent-device restore resumes after reconnect'
+
+    Reset-Fixture 'reconnect-during-restore'
+    Save-NativeAudioOriginals
+    Install-NativeAudioDriver $root $audioInf
+    $script:devices[0].Present = $false
+    $script:reconnectOnBind = $script:devices[0]
+    Uninstall-NativeAudioDriver $root
+    Assert-True ($script:devices[0].Present -and $script:devices[1].Service -eq 'BthA2dp') 'The skipped device did not reconnect during the other restore.'
+    $pendingPath = Join-Path (Get-NativeAudioBackupPath) 'restore-pending.json'
+    Assert-True (Test-Path -LiteralPath $pendingPath) 'A reconnect during restore discarded the skipped device.'
+    $pending = @(Get-Content -LiteralPath $pendingPath -Raw | ConvertFrom-Json)
+    Assert-True ($pending.Count -eq 1 -and $pending[0] -eq $script:devices[0].InstanceId) 'Only the skipped device should still need a restore.'
+    Uninstall-NativeAudioDriver $root
+    Assert-True ($script:devices[0].Service -eq 'AltA2DP') 'Retry lost the original driver for the reconnected device.'
+    Assert-True (-not (Test-Path -LiteralPath (Get-NativeAudioBackupPath))) 'Successful retry left the reconnect pending.'
+    Write-Host 'PASS reconnect during restore keeps only the skipped device pending'
 
     foreach ($bad in @(
         [pscustomobject]@{ Published = 'oem90.inf'; Inf = '..\outside.inf' },

@@ -19,7 +19,7 @@ Based on [arctumn/NTPods](https://github.com/arctumn/ntpods) and
 [Download](https://github.com/Ripthulhu/ntpods/releases) ·
 [Installation](#installing-on-windows) ·
 [Low-latency playback](#low-latency-playback) ·
-[Model support](docs/WINDOWS-MODEL-SUPPORT.md)
+[Model support](docs/WINDOWS-MODEL-SUPPORT.md) · [Guides](docs/README.md)
 
 ## Preview
 
@@ -43,47 +43,48 @@ https://github.com/user-attachments/assets/44b47894-22f6-49f1-a891-99ce0b7346bc
 
 ## Features
 
-For a Pico 2 W USB dongle, use the portable dongle edition. It uses the standard
-Windows USB drivers. On AirPods Pro 3, hardware tests confirmed head-tracked
-7.1 playback and automatic return to playing PC audio after phone media pauses.
-[Dongle setup](https://github.com/Ripthulhu/ntpods/tree/dongle-only) ·
-[Windows x64 dongle download](https://github.com/Ripthulhu/ntpods/releases/download/dongle-nightly/NTPods-Dongle-Windows-x64.zip)
+Choose how the AirPods connect before installing. Both options show battery
+levels and offer listening modes, Adaptive strength, Conversation Awareness,
+Personalized Volume and hearing settings on [supported pairs](docs/WINDOWS-MODEL-SUPPORT.md).
 
-The features below use the PC’s own Bluetooth connection.
+| Connection | Setup and features |
+| --- | --- |
+| [Pico 2 W over USB](docs/PICO-DONGLE.md) | Choose **app only** and pair the AirPods with the Pico. Windows uses its own USB drivers. Select the board, connect, change playback settings and check nearby earbud signals. Hardware validation is pending. |
+| [Direct Bluetooth](docs/WINDOWS-FEATURES.md) | Choose the optional drivers on a test PC. Get AAC/AAC-ELD playback, three-band EQ, automatic pause and a [48 kHz microphone](docs/WINDOWS-FEATURES.md#microphone) with stereo playback on compatible models. |
 
-- Listening-mode controls with an adjustable Adaptive slider.
-- Earbud and case battery levels, including nearby charging updates.
-- Find nearby with signal strength, trend and last-heard time for your paired AirPods.
-- Nearby charging-case information on Pro 3, without a separate Windows BLE bond.
-- A pairing popup when you open a nearby unpaired AirPods case.
-- Three-band EQ, Conversation Awareness and Personalized Volume.
-- Low-latency AAC-ELD and AAC playback through one AirPods output, with separate
-  bitrate settings.
-- Automatic pause when you remove an earbud. Manually paused audio stays paused.
-- A 48 kHz mono microphone on supported models, with stereo playback and a
-  keyboard shortcut.
-- Custom Transparency adjustments on supported models, under experimental settings.
-- Hearing Aid and Media Assist switches for a profile already set up on an iPhone, under experimental settings.
-- A live head-movement graph and heart-rate monitoring on supported models.
-- A Dynamic Island popup and Start with Windows.
-- Audio transfer and shared app preferences with a linked LibrePods phone.
-- Optional incoming mobile-call takeover and return to the interrupted PC player.
-  NTPods resumes only the same player it paused, with no newer user choice.
+For **USB head tracking**, [download the portable Windows x64 edition](https://github.com/Ripthulhu/ntpods/releases/download/dongle-nightly/NTPods-Dongle-Windows-x64.zip).
+Tests of this [dongle-only preview](https://github.com/Ripthulhu/ntpods/tree/dongle-only)
+on AirPods Pro 3 confirmed head-tracked 7.1 playback and automatic return to PC
+music after phone playback paused. It also includes a Game Mode buffer selector
+and an AirPods updater.
+Its experimental [heart rate view](https://github.com/Ripthulhu/ntpods/blob/dongle-only/docs/WINDOWS-FEATURES.md#heart-rate)
+requests live readings without saving them. USB delivery remains unverified.
 
-Update both apps together for companion v2. Call takeover requires an explicit
-opt-in in each app and phone-state permission on Android; synced preferences
-cannot grant consent or permissions. Return defaults on but stays inactive until
-takeover is enabled. The new v2 settings and call flow have not been validated on
-hardware. See [the companion contract](docs/COMPANION-PROTOCOL.md) for the shared
-settings, host-specific exclusions and transfer limits.
+With **Direct Bluetooth**, try these controls on the device page.
+
+- [Spatial Audio](docs/WINDOWS-FEATURES.md#spatial-audio) offers fixed and head-tracked listening. [Heart Rate](docs/WINDOWS-FEATURES.md#sensors-and-hearing) shows live and saved Pro 3 readings.
+- [Hearing Aid and Headphone Accommodations](docs/WINDOWS-FEATURES.md#hearing-settings) use supported settings on the AirPods. Enable experimental features to see them.
+- [Triple Press](docs/WINDOWS-FEATURES.md#triple-presses) assigns each stem independently. Defaults depend on the pair and its saved hearing profile.
+- [Find nearby](docs/WINDOWS-FEATURES.md#finding-the-case) shows separate signals for the earbuds and a matched Pro 3 case on 9B47. [Battery Health](docs/WINDOWS-FEATURES.md#battery-health-and-charging) reads component reports.
+- [About](docs/WINDOWS-FEATURES.md#firmware) can check for updates and verify an earbud download. Direct Bluetooth cannot install firmware.
+
+In Settings, choose whether to start with Windows and which Dynamic Island
+notices to show for connections, handoffs and listening modes.
+
+You can switch playback between paired hosts and change local settings,
+including stem shortcuts, without linking the apps. The current LibrePods
+build does not support new phone links. If a link is saved from an older
+version, **App Settings → Phone connection → Unlink phone** removes it.
+Your AirPods stay paired. This version cannot recreate the link.
 
 ### Low-latency playback
 
 AAC-ELD is the default, with AAC fallback for pairs without a supported AAC-ELD
 profile. **Game Mode** reduces the receiver buffer on supported devices and
-adjusts for microphone use; it is enabled by default. Choose the codec, bitrate,
-Game Mode and Wi-Fi coexistence under **Playback and microphone**. Choices are
-saved across restarts. See [audio latency](docs/WINDOWS-AUDIO-LATENCY.md)
+adjusts for microphone use. Toggle it under **Audio**. Choose the receiver target,
+codec, bitrate and Wi-Fi coexistence under **Audio → Advanced Audio**. The
+receiver target defaults to 60 ms. You can also save 30 or 15 ms. This covers
+only the AirPods buffer. See [audio latency](docs/WINDOWS-AUDIO-LATENCY.md)
 for supported devices, technical details and limits.
 
 ### Compatibility

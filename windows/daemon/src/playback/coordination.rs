@@ -444,6 +444,15 @@ mod tests {
 
     #[test]
     fn a_pending_suspend_blocks_every_restart_before_it_is_acknowledged() {
+        use super::super::protocol::{peer_response, PeerAction, StreamState, START};
+        let start = |coordinator: &Coordinator| {
+            peer_response(&[0x70, START, 4], StreamState::Open, &[], false, || {
+                Ok(coordinator.allows_playback())
+            })
+            .unwrap()
+            .unwrap()
+        };
+        let rejected = (vec![0x73, START, 4, 0x31], PeerAction::None);
         let mut coordinator = Coordinator {
             state: parse(&response(
                 4,
@@ -454,8 +463,14 @@ mod tests {
             applied_policy_suspended: false,
             producer_playing: true,
         };
+        let mut barrier = SuspendBarrier::default();
+        let now = Instant::now();
+        assert!(barrier.begin(1, now));
+        assert!(!barrier.ready(1, now, false).unwrap());
         assert!(!coordinator.suspended());
         assert!(!coordinator.allows_playback());
+        assert_eq!(start(&coordinator), rejected);
+        assert!(barrier.ready(1, now, true).unwrap());
         coordinator
             .accept_report(
                 parse(&response(4, 1, ENABLED | SUSPEND_REQUESTED)).unwrap(),
@@ -464,12 +479,15 @@ mod tests {
             )
             .unwrap();
         assert!(!coordinator.allows_playback());
+        assert_eq!(start(&coordinator), rejected);
         coordinator.state = parse(&response(4, 2, ENABLED | REQUEST_PENDING)).unwrap();
         assert!(!coordinator.allows_playback());
+        assert_eq!(start(&coordinator), rejected);
         coordinator
             .accept_report(parse(&response(4, 2, ENABLED)).unwrap(), false, false)
             .unwrap();
         assert!(coordinator.allows_playback());
+        assert_eq!(start(&coordinator), (vec![0x72, START], PeerAction::Start));
         assert!(!coordinator.producer_playing);
     }
 

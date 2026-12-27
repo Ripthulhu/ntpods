@@ -1,11 +1,9 @@
 # AAP definitions and historical observations
 
-The current Windows wire formats are documented in the
-[control reference](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md) and
-[audio reference](WINDOWS-AIRPODS-AUDIO-PROTOCOL.md). This page retains additional
-LibrePods observations from Pro 2 USB-C firmware 7A305 and iOS 26.5.2 / Pro 3
-firmware 8B41. Model-specific observations do not establish support on other
-firmware.
+These LibrePods observations cover Pro 2 USB-C firmware 7A305 and Pro 3
+firmware 8B41 with iOS 26.5.2. See the [research index](research/README.md)
+for later captures and the [Windows protocol](AIRPODS-PROTOCOL.md)
+for the current implementation.
 
 AAP uses Bluetooth Classic L2CAP PSM `0x1001` (4097). Most packets begin
 `04 00 04 00`, followed by a 16-bit little-endian opcode.
@@ -50,9 +48,11 @@ The captures contain both masks below. NTPods sends the all-ones mask.
 | Status | Meaning |
 | --- | --- |
 | `00` | Unknown |
-| `01`, `05` | Charging |
+| `01` | Charging |
 | `02` | Discharging |
 | `04` | Unavailable |
+| `05` | Optimized Charge Limit engaged |
+| `06` | Optimized Battery Charging engaged |
 
 Level `FF` also means unavailable. The following example reports right 100%
 discharging, left 99% charging, and case 17% discharging:
@@ -163,16 +163,18 @@ NTPods uses control `0x31` (1 enabled, 2 disabled) on supported models.
 <a id="headphone-accomodation"></a>
 ## Headphone accommodation
 
-Opcode `0x53` has a two-byte length followed by 132 bytes: a four-byte prefix
-and four eight-band float32 blocks. The historical template is:
+Opcode `0x53` has a two-byte length followed by 132 bytes. The historical
+template contains a four-byte prefix and four eight-band float32 blocks.
 
 ```text
 04 00 04 00 53 00 84 00 02 02 [flag1] [flag2] [four blocks of eight float32 values]
 ```
 
-The floats are little-endian. LibrePods' sender and receiver disagree on which
-flag is phone and which is media; captures with equal flags cannot resolve that.
-This format differs from NTPods' three-band EQ at `0x63`.
+The floats are little-endian. The historical sender and receiver disagreed
+on the flag order. In [isolated Pro 3 changes](research/MACOS-ACCOMMODATIONS-CAPTURE-2026-10-24.md#confirmed-controls),
+Phone changed body byte 2 and Media changed byte 3. See the
+[current PME layout](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#pme-record-aacp-0x53).
+The three-band EQ uses a separate packet at `0x63`.
 
 ## Customize Transparency mode
 
@@ -183,6 +185,10 @@ Amplification/tone ranges of 0–2 and a requirement to follow every write with
 `0x53` have not been established by controlled tests.
 
 ## Starting and stopping sensor streams
+
+For the shared Windows/Android motion model and AP3 RemoteHID client, use
+[sensor contract v1](SENSOR-PROTOCOL.md). The protobuf description below applies
+to SensorDataWX, not every RTBuddy client.
 
 RTBuddy uses opcode `0x17`, a length-delimited protobuf payload and nested
 service settings. The iOS / 8B41 observations include two forms:
@@ -195,9 +201,9 @@ service settings. The iOS / 8B41 observations include two forms:
 The settings record carries a service, report type 2 and five bytes
 `01 period_us_LE32`; period zero stops reporting. Sequence varints change the
 payload length. Form differences do not establish one universal startup form.
-NTPods' current HR writer includes top-level field 2 and addresses services
-84/19 after its HR initialization sequence. See
-[sensor activation and parsing](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#sensors).
+The [native heart-rate writer](../windows/daemon/src/aap.rs) includes
+top-level field 2 and addresses services 84 and 19 after initialization.
+See [sensor activation and parsing](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#sensors).
 
 Legacy captures labelled type 16 as raw PPG and type 18 as wear-related activity.
 Pro 3 firmware 9A348 descriptors instead identify service 16 as `devmotion6` and
@@ -230,24 +236,26 @@ and case-percentage availability do not predict which value appears.
 
 Control `0x3B=1` appeared 260 ms before one `05` → `01` change; opcode `0x59`
 also occurred in that session. Neither correlation establishes the cause.
-CaseInfo `0x22/0x23` has no verified battery or lid field. Treat `01` and `05`
-as charging without inferring the case's lid or charger state from them.
+CaseInfo `0x22/0x23` has no verified battery or lid field. On Pro 3 / 9B47,
+`05` and `06` identify charging policies. Neither confirms current flow.
+Only `01` lights the charging indicator.
 
 ## Other unresolved messages
 
 Opcode `0x44` has a little-endian length and a variable body. Observed four-byte
 bodies begin `02 00 03` and end in 1, 2, 6 or 7. The community dissector calls it
-Smart Routing 2.0 information; the captures do not establish a sensor-start
-command.
+Smart Routing 2.0 information. A Tahoe capture also ends in 8 with Smart
+Routing disabled. See the [Pro 3 routing handlers](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#smart-routing-and-audio-activity).
+No sensor-start command or notification category has been established.
 
 | Control | Captured values | Limit |
 | --- | --- | --- |
-| `0x0B` | 60, 150 | Reference name Jitter Buffer; [Tahoe's sender](MACOS-AUDIO-CAPTURE-2026-10-12.md#buffer-control-encoding-in-the-saved-daemon) uses millisecond targets and a four-byte value; effects on these captured models remain unverified |
+| `0x0B` | 60, 150 | Reference name Jitter Buffer; [Tahoe's sender](research/MACOS-AUDIO-CAPTURE-2026-10-12.md#buffer-control-encoding-in-the-saved-daemon) uses millisecond targets and a four-byte value; effects on these captured models remain unverified |
 | `0x38` | 82 | Reference name PPE cap level; units and writable range unverified |
 | `0x1A/0x32/0x3D` | `0E/01/01` | Observed together during setup; no additional semantics established |
 
 See the [opcode catalog](opcodes.md) and
-[Tahoe capture findings](MACOS-CASE-CAPTURE-2026-10-12.md) for other messages.
+[Tahoe capture findings](research/MACOS-CASE-CAPTURE-2026-10-12.md) for other messages.
 
 ## License
 

@@ -74,6 +74,29 @@ internal static class AppSettingsChecks
             check(File.Exists(abandoned[0]), "A successful save must not remove another writer's temporary file.");
             check(!AppSettings.SaveFile(null, _ => throw new InvalidOperationException()),
                 "An unavailable profile must report a save failure.");
+
+            var settings = new AppSettings.SettingsFile(() => path);
+            using (var locked = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                check(settings.Load().LanguageTag == "", "A locked first read must allow startup with defaults.");
+                check(!settings.SetLastModel("Pro", "pair"), "An unavailable file must reject automatic updates.");
+            }
+            check(settings.SetLastModel("Pro", "pair"), "The next device report must retry after the lock clears.");
+            var recovered = new AppSettings.SettingsFile(() => path).Load();
+            check(recovered.LanguageTag == "pt-PT" && recovered.ThemeIndex == 2 &&
+                  recovered.LastModel == "Pro" && recovered.LastDeviceId == "pair",
+                "A model update after a locked first read must retain existing preferences on disk.");
+
+            foreach (string invalid in new[] { "{", "null" })
+            {
+                File.WriteAllText(path, invalid);
+                var unreadable = new AppSettings.SettingsFile(() => path);
+                check(!unreadable.SetLastModel("Pro", "pair") && File.ReadAllText(path) == invalid,
+                    "Automatic updates must leave unreadable settings intact.");
+            }
+            File.Delete(path);
+            check(new AppSettings.SettingsFile(() => path).SetLastModel("Pro", "pair") && File.Exists(path),
+                "A missing preferences file must allow the first model update.");
         }
         finally
         {
@@ -83,6 +106,6 @@ internal static class AppSettingsChecks
                 Directory.Delete(directory);
             }
         }
-        Console.WriteLine("Atomic app settings and interrupted-write checks passed.");
+        Console.WriteLine("App settings read recovery, atomic save and interrupted-write checks passed.");
     }
 }

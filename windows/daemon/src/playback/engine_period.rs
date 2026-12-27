@@ -83,18 +83,20 @@ impl Drop for Format {
 }
 
 impl EnginePeriod {
-    pub(super) fn acquire(address: u64, cancelled: impl FnMut() -> bool) -> Result<Self> {
+    pub(super) fn acquire(address: u64, mut cancelled: impl FnMut() -> bool) -> Result<Self> {
         unsafe {
             let started = Instant::now();
             CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
             let apartment = Apartment(PhantomData);
             let endpoint = wait_for_endpoint(
                 || crate::volume::native_output_device(address),
-                cancelled,
+                &mut cancelled,
+                Instant::now,
                 std::thread::sleep,
             )?;
             let endpoint_ms = started.elapsed().as_millis();
             let client: IAudioClient3 = endpoint.Activate(CLSCTX_ALL, None)?;
+            check_cancelled(cancelled())?;
             let activated_ms = started.elapsed().as_millis();
             client.SetClientProperties(&AudioClientProperties {
                 cbSize: std::mem::size_of::<AudioClientProperties>() as u32,
@@ -120,10 +122,14 @@ impl EnginePeriod {
                 minimum,
                 maximum,
             )
-            .ok_or_else(|| Error::new(E_FAIL, "A compatible 5 ms audio period is unavailable"))?;
+            .ok_or_else(|| Error::new(E_FAIL, format!(
+                "Windows offers {minimum}..{maximum} frames in steps of {fundamental} at {rate} Hz, current={current_frames} at {current_rate} Hz"
+            )))?;
             let queried_ms = started.elapsed().as_millis();
+            check_cancelled(cancelled())?;
             // Starting this client would keep Bluetooth playback active when music is paused.
             client.InitializeSharedAudioStream(0, frames, format.0, None)?;
+            check_cancelled(cancelled())?;
             let (actual_rate, actual_frames) = current_period(&client)?;
             if !verified_period(rate, frames, actual_rate, actual_frames) {
                 return Err(Error::new(
@@ -183,29 +189,40 @@ fn verified_period(rate: u32, requested: u32, actual_rate: u32, actual: u32) -> 
         && u64::from(actual) * 1000 <= u64::from(rate) * 5
 }
 
+fn check_cancelled(cancelled: bool) -> Result<()> {
+    if cancelled {
+        return Err(Error::from_hresult(HRESULT::from_win32(ERROR_CANCELLED.0)));
+    }
+    Ok(())
+}
+
 fn wait_for_endpoint<T>(
     mut find: impl FnMut() -> Result<T>,
     mut cancelled: impl FnMut() -> bool,
+    mut now: impl FnMut() -> Instant,
     mut wait: impl FnMut(Duration),
 ) -> Result<T> {
-    for attempt in 0..5 {
-        if cancelled() {
-            return Err(Error::from_hresult(HRESULT::from_win32(ERROR_CANCELLED.0)));
+    // Include lookup time in the retry window and observe handoffs between probes.
+    let deadline = now() + Duration::from_millis(400);
+    check_cancelled(cancelled())?;
+    loop {
+        let retry = deadline.min(now() + Duration::from_millis(100));
+        let endpoint = find();
+        check_cancelled(cancelled())?;
+        let missing = match endpoint {
+            Err(error) if error.code() == HRESULT::from_win32(ERROR_NOT_FOUND.0) => error,
+            other => return other,
+        };
+        let mut at = now();
+        if at >= deadline {
+            return Err(missing);
         }
-        match find() {
-            Ok(endpoint) => {
-                if cancelled() {
-                    return Err(Error::from_hresult(HRESULT::from_win32(ERROR_CANCELLED.0)));
-                }
-                return Ok(endpoint);
-            }
-            Err(error) if error.code() == HRESULT::from_win32(ERROR_NOT_FOUND.0) && attempt < 4 => {
-                wait(Duration::from_millis(100));
-            }
-            Err(error) => return Err(error),
+        while at < retry {
+            wait((retry - at).min(Duration::from_millis(20)));
+            check_cancelled(cancelled())?;
+            at = now();
         }
     }
-    unreachable!()
 }
 
 #[cfg(test)]
@@ -258,34 +275,62 @@ mod tests {
     }
 
     #[test]
-    fn retries_only_missing_endpoints_and_stops_after_four_waits() {
+    fn retries_only_missing_endpoints_and_stops_after_four_intervals() {
         for (code, expected_calls) in [
             (HRESULT::from_win32(ERROR_NOT_FOUND.0), 5),
             (HRESULT::from_win32(ERROR_CANCELLED.0), 1),
             (E_FAIL, 1),
         ] {
             let calls = Cell::new(0);
-            let waits = Cell::new(0);
+            let start = Instant::now();
+            let now = Cell::new(start);
             let result = wait_for_endpoint::<()>(
                 || {
                     calls.set(calls.get() + 1);
                     Err(Error::from_hresult(code))
                 },
                 || false,
+                || now.get(),
                 |delay| {
-                    assert_eq!(delay, Duration::from_millis(100));
-                    waits.set(waits.get() + 1);
+                    assert_eq!(delay, Duration::from_millis(20));
+                    now.set(now.get() + delay);
                 },
             );
             assert_eq!(result.unwrap_err().code(), code);
             assert_eq!(calls.get(), expected_calls);
-            assert_eq!(waits.get(), expected_calls - 1);
+            assert_eq!(
+                now.get() - start,
+                Duration::from_millis(100 * (expected_calls - 1))
+            );
         }
+    }
+
+    #[test]
+    fn endpoint_lookup_time_counts_against_the_retry_window() {
+        let start = Instant::now();
+        let now = Cell::new(start);
+        let mut probes = Vec::new();
+        let result = wait_for_endpoint::<()>(
+            || {
+                probes.push((now.get() - start).as_millis());
+                now.set(now.get() + Duration::from_millis(75));
+                Err(Error::from_hresult(HRESULT::from_win32(ERROR_NOT_FOUND.0)))
+            },
+            || false,
+            || now.get(),
+            |delay| now.set(now.get() + delay),
+        );
+        assert_eq!(
+            result.unwrap_err().code(),
+            HRESULT::from_win32(ERROR_NOT_FOUND.0)
+        );
+        assert_eq!(probes, [0, 100, 200, 300, 400]);
     }
 
     #[test]
     fn a_late_endpoint_is_kept_after_one_successful_retry() {
         let calls = Cell::new(0);
+        let now = Cell::new(Instant::now());
         let result = wait_for_endpoint(
             || {
                 calls.set(calls.get() + 1);
@@ -296,7 +341,8 @@ mod tests {
                 }
             },
             || false,
-            |_| {},
+            || now.get(),
+            |delay| now.set(now.get() + delay),
         );
         assert_eq!(result.unwrap(), 7);
         assert_eq!(calls.get(), 2);
@@ -306,19 +352,42 @@ mod tests {
     fn cancellation_during_notification_wait_prevents_another_lookup() {
         let cancelled = Cell::new(false);
         let calls = Cell::new(0);
+        let start = Instant::now();
         let result = wait_for_endpoint::<()>(
             || {
                 calls.set(calls.get() + 1);
                 Err(Error::from_hresult(HRESULT::from_win32(ERROR_NOT_FOUND.0)))
             },
             || cancelled.get(),
-            |_| cancelled.set(true),
+            || start,
+            |delay| {
+                assert_eq!(delay, Duration::from_millis(20));
+                cancelled.set(true);
+            },
         );
         assert_eq!(
             result.unwrap_err().code(),
             HRESULT::from_win32(ERROR_CANCELLED.0)
         );
         assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn cancellation_during_a_failed_lookup_skips_the_retry_wait() {
+        let cancelled = Cell::new(false);
+        let result = wait_for_endpoint::<()>(
+            || {
+                cancelled.set(true);
+                Err(Error::from_hresult(HRESULT::from_win32(ERROR_NOT_FOUND.0)))
+            },
+            || cancelled.get(),
+            Instant::now,
+            |_| panic!("cancelled lookups must not sleep"),
+        );
+        assert_eq!(
+            result.unwrap_err().code(),
+            HRESULT::from_win32(ERROR_CANCELLED.0)
+        );
     }
 
     #[test]
@@ -331,6 +400,7 @@ mod tests {
                 Ok(endpoint.clone())
             },
             || cancelled.get(),
+            Instant::now,
             |_| panic!("resolved endpoints do not retry"),
         );
         assert_eq!(

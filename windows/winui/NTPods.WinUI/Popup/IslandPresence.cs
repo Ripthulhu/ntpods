@@ -9,7 +9,8 @@ internal sealed class IslandPresence
     private bool _connected;
     private bool _nearby;
 
-    public bool Update(Snapshot snapshot, bool sessionReady = true, bool allowPresentation = true)
+    public bool Update(Snapshot snapshot, bool sessionReady = true, bool allowPresentation = true,
+        bool nearbyVisible = false)
     {
         // A lost IPC pipe supplies an empty snapshot, not an AirPods disconnect.
         if (!sessionReady) return false;
@@ -21,7 +22,8 @@ internal sealed class IslandPresence
         }
         bool connected = allowPresentation && snapshot.AudioOutputReady;
         bool nearby = allowPresentation && !snapshot.AudioOutputReady && BatteryPresentation.IsLive(snapshot) && BatteryPresentation.HasData(snapshot);
-        bool show = connected && !_connected || nearby && !_nearby;
+        // An already visible nearby card can become connected without a new opening or hold.
+        bool show = connected && !_connected && !(_nearby && nearbyVisible) || nearby && !_nearby;
         _connected = connected;
         _nearby = nearby;
         return show;

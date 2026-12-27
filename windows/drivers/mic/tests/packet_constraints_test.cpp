@@ -1,9 +1,10 @@
 #define NOMINMAX
 #include <windows.h>
 #include <ks.h>
-#include <ksmedia.h>
 #include <mmreg.h>
+#include <ksmedia.h>
 #include <setupapi.h>
+#include "../Inc/AudioFormats.h"
 #include "../Common/PacketConstraints.h"
 #include "../Common/MicTiming.h"
 #include "../Common/RenderPackets.h"
@@ -23,7 +24,7 @@ static void constraints_checks(ULONG alignment, ULONG maximum, unsigned frameByt
     assert(constraints.MinPacketPeriodInHns == 40000);
     assert(constraints.PacketSizeFileAlignment == alignment);
     assert(constraints.MaxPacketSizeInBytes == maximum);
-    assert(maximum == (frameBytes == 8 ? 19200u : 9600u));
+    assert(maximum == (frameBytes == 2 ? 9600u : 19200u));
     assert(constraints.NumProcessingModeConstraints == 1);
     const auto& mode = constraints.ProcessingModeConstraints[0];
     assert(IsEqualGUID(mode.ProcessingMode, raw));
@@ -36,9 +37,16 @@ static void constraints_checks(ULONG alignment, ULONG maximum, unsigned frameByt
     assert(period == 50000 && period > constraints.MinPacketPeriodInHns);
     assert(packetBytes <= maximum);
     assert((packetBytes & alignment) == 0);
-    // Every advertised quantum up to the transport cap fits the existing engine.
+    const unsigned engineLimit = frameBytes == 2 ? MIC_RT_MAX_PACKET_BYTES : RenderSourcePacketLimit(frameBytes);
+    assert(maximum == engineLimit);
+    if (frameBytes != 2) {
+        assert(RenderPacketSizeValid(maximum, frameBytes));
+        assert(!RenderPacketSizeValid(maximum + frameBytes, frameBytes));
+    }
+    // Render validates the source format before the shared two-packet allocator.
     for (unsigned bytes = packetBytes; bytes <= maximum; bytes += packetBytes) {
-        assert(MicRtPacketLayoutValid(2, bytes, maximum));
+        if (frameBytes != 2) assert(RenderPacketSizeValid(bytes, frameBytes));
+        assert(MicRtPacketLayoutValid(2, bytes, engineLimit));
     }
 }
 
@@ -132,8 +140,10 @@ static void short_period_checks(unsigned milliseconds, unsigned frameBytes)
     const unsigned bytes = frames * frameBytes;
     const unsigned bytesPerSecond = 48000 * frameBytes;
     const uint64_t period = milliseconds * 10000;
-    assert(MicRtPacketLayoutValid(2, bytes));
-    assert(!MicRtPacketLayoutValid(1, bytes));
+    const unsigned maximum = frameBytes == 2 ? MIC_RT_MAX_PACKET_BYTES : RenderSourcePacketLimit(frameBytes);
+    if (frameBytes != 2) assert(RenderPacketSizeValid(bytes, frameBytes));
+    assert(MicRtPacketLayoutValid(2, bytes, maximum));
+    assert(!MicRtPacketLayoutValid(1, bytes, maximum));
     assert(MicBytesToHns(bytes, bytesPerSecond) == period);
     uint64_t glitch = 0;
     assert(MicPacketTimerDelay(period, 0, &glitch) == -static_cast<int64_t>(period));
@@ -150,7 +160,19 @@ static void short_period_checks(unsigned milliseconds, unsigned frameBytes)
 
     std::vector<unsigned char> input(bytes);
     for (unsigned i = 0; i < bytes; ++i) input[i] = static_cast<unsigned char>(i);
-    if (frameBytes == 4 || frameBytes == 8) {
+    if (frameBytes == 24 || frameBytes == 32) {
+        const unsigned mask = frameBytes == 24 ? KSAUDIO_SPEAKER_5POINT1_SURROUND : KSAUDIO_SPEAKER_7POINT1_SURROUND;
+        std::vector<unsigned char> output(16 + frames * 32);
+        RenderRing ring = {};
+        RenderPackets submitted = {};
+        assert(RenderSubmit(&submitted, 0, false, 0, 0, 0, bytes, frameBytes) == RenderSubmitResult::Accepted);
+        assert(RenderPacketLength(&submitted, 0, bytes, frameBytes) == bytes);
+        assert(RenderRingWrite(&ring, input.data(), bytes, frameBytes, mask));
+        assert(RenderRingQueuedFrames(&ring) == frames);
+        assert(RenderRingTakeMultichannel(&ring, output.data(), output.size(), ring.Generation, frames) == 16 + bytes);
+        assert(!memcmp(output.data() + 16, input.data(), bytes));
+        assert(ring.Count == 0 && ring.DroppedFrames == 0);
+    } else if (frameBytes == 4 || frameBytes == 8) {
         std::vector<unsigned char> output(frames * RENDER_FRAME_BYTES);
         RenderRing ring = {};
         RenderPackets submitted = {};
@@ -167,6 +189,13 @@ static void short_period_checks(unsigned milliseconds, unsigned frameBytes)
             assert(memcmp(output.data() + sample * 4, &expected, sizeof(expected)) == 0);
         }
     } else {
+        const auto& mic = Pcm48000c1.WaveFormatExt;
+        const GUID pcm = {STATIC_KSDATAFORMAT_SUBTYPE_PCM};
+        assert(IsEqualGUID(mic.SubFormat, pcm) && mic.Format.nChannels == 1);
+        assert(mic.dwChannelMask == KSAUDIO_SPEAKER_MONO);
+        assert(mic.Format.wBitsPerSample == 16 && mic.Samples.wValidBitsPerSample == 16);
+        assert(mic.Format.nSamplesPerSec == 48000 && mic.Format.nBlockAlign == frameBytes);
+        assert(mic.Format.nAvgBytesPerSec == bytesPerSecond);
         std::vector<unsigned char> output(bytes);
         MicRing ring = {};
         assert(MicRingWrite(&ring, input.data(), bytes, bytes));
@@ -183,13 +212,20 @@ int wmain(int argc, wchar_t** argv)
     assert(!MicRtPacketLayoutValid(2, RENDER_PACKET_MAX_BYTES));
     assert(MicRtPacketLayoutValid(2, RENDER_PACKET_MAX_BYTES, RENDER_PACKET_MAX_BYTES));
     assert(!MicRtPacketLayoutValid(1, RENDER_PACKET_MAX_BYTES, RENDER_PACKET_MAX_BYTES));
-    constraints_checks(3u, RENDER_PACKET_MAX_BYTES, 8); // FILE_LONG_ALIGNMENT
+    constraints_checks(3u, RENDER_PACKET_MAX_BYTES, 4); // FILE_LONG_ALIGNMENT
+    constraints_checks(3u, RENDER_PACKET_MAX_BYTES, 8);
+    constraints_checks(3u, RENDER_PACKET_MAX_BYTES, 24);
+    constraints_checks(3u, RENDER_PACKET_MAX_BYTES, 32);
+    assert(RenderSourceLayoutValid(24, KSAUDIO_SPEAKER_5POINT1_BACK));
+    assert(!RenderSourceLayoutValid(32, KSAUDIO_SPEAKER_7POINT1_WIDE));
     constraints_checks(1u, MIC_RT_MAX_PACKET_BYTES, 2); // FILE_WORD_ALIGNMENT
     inf_constraints_checks(argv[1], L"Audio.NT.Interfaces", L"Headphones0", 3u, RENDER_PACKET_MAX_BYTES);
     inf_constraints_checks(argv[2], L"Audio_Device.NT.Interfaces", L"Microphone0", 1u, MIC_RT_MAX_PACKET_BYTES);
     for (unsigned milliseconds : {4u, 5u, 10u}) {
         short_period_checks(milliseconds, 4);
         short_period_checks(milliseconds, 8);
+        short_period_checks(milliseconds, 24);
+        short_period_checks(milliseconds, 32);
         short_period_checks(milliseconds, 2);
     }
     std::puts("ACX constraints: RAW 5 ms runtime and INF blobs, packet timing and PCM delivery passed");

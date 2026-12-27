@@ -5,17 +5,21 @@ using Microsoft.UI.Xaml;
 
 namespace NTPods.WinUI.Services;
 
+public sealed record IslandPreferences(bool Connections = true, bool Handoffs = true, bool ListeningModes = true);
+
 /// JSON settings at %LOCALAPPDATA%\NTPods\winui-settings.json for the unpackaged app.
-/// Read failures use defaults; write failures leave the in-memory settings intact.
+/// A failed read supplies temporary defaults until an update can reload the file.
 public static class AppSettings
 {
-    private sealed class Model
+    internal sealed class Model
     {
+        public IslandPreferences Island { get; set; } = new();
         // 0 = System (Default), 1 = Light, 2 = Dark — the ThemeButtons indices.
         public int ThemeIndex { get; set; }
         public int? PendingThemeIndex { get; set; }
         public Dictionary<string, bool> ConnectionPopups { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         public Dictionary<string, bool> DisconnectedBatteryCache { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, byte> AccommodationsDestinations { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
         // Hearing assistance and Custom Transparency are opt-in.
         public bool EnableExperimental { get; set; }
@@ -30,7 +34,7 @@ public static class AppSettings
     }
 
     private static readonly object _gate = new();
-    private static Model? _cache;
+    private static readonly SettingsFile _settings = new(Path_);
 
     private static string? Path_()
     {
@@ -39,31 +43,53 @@ public static class AppSettings
         return System.IO.Path.Combine(local, "NTPods", "winui-settings.json");
     }
 
-    private static Model Load()
+    internal sealed class SettingsFile(Func<string?> resolvePath)
     {
-        lock (_gate)
+        private Model? _cache;
+        private readonly Model _unreadable = new();
+
+        private Model Read(string? path)
         {
-            if (_cache is not null) return _cache;
-            try
+            if (path is null) return _unreadable;
+            try { return JsonSerializer.Deserialize<Model>(File.ReadAllText(path)) ?? _unreadable; }
+            catch (FileNotFoundException) { return new Model(); }
+            catch (DirectoryNotFoundException) { return new Model(); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+            { return _unreadable; }
+        }
+
+        internal Model Load()
+        {
+            lock (_gate) return _cache ??= Read(resolvePath());
+        }
+
+        internal bool Update(Action<Model> update)
+        {
+            lock (_gate)
             {
-                var path = Path_();
-                if (path is not null && File.Exists(path))
-                    _cache = JsonSerializer.Deserialize<Model>(File.ReadAllText(path));
+                var path = resolvePath();
+                // Only a missing file can safely start from defaults.
+                if (_cache is null || _cache == _unreadable) _cache = Read(path);
+                if (_cache == _unreadable) return false;
+                update(_cache);
+                return SaveFile(path, stream => JsonSerializer.Serialize(stream, _cache));
             }
-            catch { }
-            return _cache ??= new Model();
+        }
+
+        internal bool SetLastModel(string model, string deviceId)
+        {
+            if (string.IsNullOrWhiteSpace(model)) return true;
+            lock (_gate)
+            {
+                var m = Load();
+                if (m.LastModel == model && m.LastDeviceId == deviceId) return true;
+                return Update(m => { m.LastModel = model; m.LastDeviceId = deviceId; });
+            }
         }
     }
 
-    private static bool Update(Action<Model> update)
-    {
-        lock (_gate)
-        {
-            var model = Load();
-            update(model);
-            return SaveFile(Path_(), stream => JsonSerializer.Serialize(stream, model));
-        }
-    }
+    private static Model Load() => _settings.Load();
+    private static bool Update(Action<Model> update) => _settings.Update(update);
 
     internal static bool SaveFile(string? path, Action<FileStream> write)
     {
@@ -127,6 +153,9 @@ public static class AppSettings
         m.ThemeIndex = index;
         if (m.PendingThemeIndex == index) m.PendingThemeIndex = null;
     });
+    public static IslandPreferences Island => Load().Island ?? new();
+    public static bool SetIsland(IslandPreferences value) => Update(m => m.Island = value);
+
     public static bool ConnectionPopupEnabled(string deviceId) => Load().ConnectionPopups is not { } popups ||
         !popups.TryGetValue(deviceId.Replace(":", "").ToUpperInvariant(), out bool enabled) || enabled;
     public static bool SetConnectionPopupEnabled(string deviceId, bool enabled) => Update(m =>
@@ -150,6 +179,32 @@ public static class AppSettings
         m.DisconnectedBatteryCache[key] = enabled;
     });
 
+    public static (bool Phone, bool Media)? HeadphoneAccommodationsDestinations(string deviceId)
+    {
+        string key = deviceId.Replace(":", "").ToUpperInvariant();
+        lock (_gate)
+            return Load().AccommodationsDestinations is { } choices && choices.TryGetValue(key, out byte value) && value <= 3
+                ? ((value & 1) != 0, (value & 2) != 0) : null;
+    }
+
+    public static bool SetHeadphoneAccommodationsDestinations(string deviceId, bool phone, bool media)
+    {
+        string key = deviceId.Replace(":", "").ToUpperInvariant();
+        if (key.Length != 12 || !key.All(Uri.IsHexDigit)) return false;
+        byte flags = (byte)((phone ? 1 : 0) | (media ? 2 : 0));
+        lock (_gate)
+        {
+            if (Load().AccommodationsDestinations?.GetValueOrDefault(key, (byte)255) == flags) return true;
+            return Update(m =>
+            {
+                m.AccommodationsDestinations ??= new(StringComparer.OrdinalIgnoreCase);
+                if (!m.AccommodationsDestinations.ContainsKey(key) && m.AccommodationsDestinations.Count >= 64)
+                    m.AccommodationsDestinations.Remove(m.AccommodationsDestinations.Keys.First());
+                m.AccommodationsDestinations[key] = flags;
+            });
+        }
+    }
+
     /// Whether experimental settings are shown (off by default).
     public static bool EnableExperimental => Load().EnableExperimental;
 
@@ -161,16 +216,7 @@ public static class AppSettings
     public static string LastDeviceId => Load().LastDeviceId ?? "";
 
     /// Persist the last-seen device model number.
-    public static bool SetLastModel(string model, string deviceId)
-    {
-        if (string.IsNullOrWhiteSpace(model)) return true;
-        lock (_gate)
-        {
-            var m = Load();
-            if (m.LastModel == model && m.LastDeviceId == deviceId) return true;
-            return Update(m => { m.LastModel = model; m.LastDeviceId = deviceId; });
-        }
-    }
+    public static bool SetLastModel(string model, string deviceId) => _settings.SetLastModel(model, deviceId);
 
     /// The saved UI language override (BCP-47, e.g. "pt-PT"); "" = follow the system.
     public static string LanguageTag => Load().LanguageTag ?? "";

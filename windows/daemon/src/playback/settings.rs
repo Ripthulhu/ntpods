@@ -2,6 +2,7 @@ use super::codec::{EldRtpClock, Mode};
 use std::{env, io, time::Duration};
 
 pub(super) struct Settings {
+    pub fractional: bool,
     pub eld_aus: usize,
     pub eld_rtp_clock: EldRtpClock,
     pub eld_rtp_ssrc: u32,
@@ -15,12 +16,14 @@ impl Settings {
         let reserve = read("NTPODS_PLAYBACK_RESERVE_MS")?;
         let clock = read("NTPODS_ELD_RTP_CLOCK")?;
         let ssrc = read("NTPODS_ELD_RTP_SSRC")?;
-        Self::parse(
+        let mut settings = Self::parse(
             units.as_deref(),
             reserve.as_deref(),
             clock.as_deref(),
             ssrc.as_deref(),
-        )
+        )?;
+        settings.fractional = clock_control(read("NTPODS_ELD_CLOCK_CONTROL")?.as_deref())?;
+        Ok(settings)
     }
 
     pub fn reserve(&self, mode: Mode) -> io::Result<Duration> {
@@ -70,12 +73,21 @@ impl Settings {
             _ => return Err(invalid("NTPODS_ELD_RTP_SSRC must be 0 or 0x11223344")),
         };
         Ok(Self {
+            fractional: false,
             eld_aus,
             eld_rtp_clock,
             eld_rtp_ssrc,
             reserve,
             startup_silence: Duration::from_millis(100),
         })
+    }
+}
+
+fn clock_control(value: Option<&str>) -> io::Result<bool> {
+    match value {
+        None | Some("off") => Ok(false),
+        Some("auto") => Ok(true),
+        _ => Err(invalid("NTPODS_ELD_CLOCK_CONTROL must be off or auto")),
     }
 }
 
@@ -94,6 +106,14 @@ fn invalid(message: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fractional_control_requires_explicit_opt_in() {
+        assert!(!clock_control(None).unwrap());
+        assert!(!clock_control(Some("off")).unwrap());
+        assert!(clock_control(Some("auto")).unwrap());
+        assert!(clock_control(Some("-1000")).is_err());
+    }
 
     #[test]
     fn startup_priming_is_always_enabled() {

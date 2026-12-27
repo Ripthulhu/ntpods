@@ -175,6 +175,9 @@ retry:
             WdfSpinLockRelease(ctx->Lock);
             goto retry;
         }
+        // A remote signaling close can leave no handle for the usual local
+        // close path to retire before this slot is reused.
+        if (input->Channel == LP_PLAYBACK_SIGNALING) ++channel->Generation;
         channel->Opening = TRUE;
         channel->Incoming = FALSE;
         channel->LastDisconnect = NULL;
@@ -242,6 +245,22 @@ retry:
     return status;
 }
 
+// A media reopen may keep the same listener token. Bind queued transfers before
+// forwarding, while the channel index still lives in an unvalidated input buffer.
+_Use_decl_annotations_
+VOID LpPlaybackCaptureChannels(PDEVICE_CONTEXT ctx, WDFREQUEST request)
+{
+    ULONG index;
+    LP_PACKET_CONTEXT* packet = LpPacketContext(request);
+    WdfSpinLockAcquire(ctx->Lock);
+    for (index = 0; index < LP_PLAYBACK_CHANNELS; ++index) {
+        LP_PLAYBACK_CHANNEL* channel = &ctx->Playback.Channels[index];
+        packet->PlaybackGeneration[index] = channel->Generation;
+        packet->PlaybackReady[index] = channel->Connected && !channel->Incoming;
+    }
+    WdfSpinLockRelease(ctx->Lock);
+}
+
 static NTSTATUS LpPlaybackTransfer(PDEVICE_CONTEXT ctx, ULONG index, BOOLEAN receive,
                                     PVOID buffer, ULONG length, ULONG timeout,
                                     PULONG transferred, WDFREQUEST request, ULONGLONG token)
@@ -250,11 +269,9 @@ static NTSTATUS LpPlaybackTransfer(PDEVICE_CONTEXT ctx, ULONG index, BOOLEAN rec
     WDFWAITLOCK lock = receive ? channel->ReceiveLock : channel->SendLock;
     BRB brb;
     NTSTATUS status;
-    ULONG generation;
+    LP_PACKET_CONTEXT* packet = LpPacketContext(request);
+    ULONG generation = packet->PlaybackGeneration[index];
     *transferred = 0;
-    WdfSpinLockAcquire(ctx->Lock);
-    generation = channel->Generation;
-    WdfSpinLockRelease(ctx->Lock);
     WdfWaitLockAcquire(lock, NULL);
     if (InterlockedCompareExchange(&ctx->Stopping, 0, 0) || !ctx->HasBthInterface) {
         WdfWaitLockRelease(lock);
@@ -265,7 +282,8 @@ static NTSTATUS LpPlaybackTransfer(PDEVICE_CONTEXT ctx, ULONG index, BOOLEAN rec
     WdfSpinLockAcquire(ctx->Lock);
     if (ctx->Playback.Aborted) {
         status = STATUS_CONNECTION_ABORTED;
-    } else if (!LpPlaybackOwner(ctx, token) || channel->Incoming ||
+    } else if (!packet->PlaybackReady[index] ||
+        !LpPlaybackOwner(ctx, token) || channel->Incoming ||
         generation != channel->Generation || !channel->Connected ||
         !ctx->Playback.Channels[LP_PLAYBACK_SIGNALING].Connected) {
         status = STATUS_DEVICE_NOT_CONNECTED;
@@ -298,6 +316,12 @@ static NTSTATUS LpPlaybackTransfer(PDEVICE_CONTEXT ctx, ULONG index, BOOLEAN rec
     WdfSpinLockAcquire(ctx->Lock);
     if (ctx->Playback.Aborted) {
         status = STATUS_CONNECTION_ABORTED;
+        *transferred = 0;
+    } else if (NT_SUCCESS(status) && (!LpPlaybackOwner(ctx, token) ||
+               generation != channel->Generation || !channel->Connected ||
+               !ctx->Playback.Channels[LP_PLAYBACK_SIGNALING].Connected)) {
+        // Close retires a channel before draining its in-flight BRBs.
+        status = STATUS_DEVICE_NOT_CONNECTED;
         *transferred = 0;
     }
     WdfSpinLockRelease(ctx->Lock);

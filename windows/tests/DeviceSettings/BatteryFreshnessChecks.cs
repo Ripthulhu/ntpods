@@ -6,6 +6,7 @@ internal static class BatteryFreshnessChecks
     public static void Run()
     {
         CheckArtworkAvailability();
+        CheckConnectedBud();
         CheckSharedAge();
         CheckCachePolicy();
         var state = new Snapshot
@@ -29,10 +30,10 @@ internal static class BatteryFreshnessChecks
             "Case help must use the case timestamp, not a newer bud report.");
         Check(BatteryPresentation.ReadingText(state, BatteryPart.Case, "Case").Contains("Battery.LastKnown"),
             "A mixed tray summary must identify its cached case value.");
-        Check(BatteryPresentation.LiveEarbudReading(state) == 70, "Only live earbuds contribute to the tray badge.");
+        Check(BatteryPresentation.DisplayedEarbudReading(state) == 70, "Only live earbuds contribute to the tray badge.");
         state.BatteryFreshness.Left.Live = state.BatteryFreshness.Right.Live = false;
         state.BatteryFreshness.Case.Live = true;
-        Check(BatteryPresentation.LiveEarbudReading(state) is null && BatteryPresentation.IsCharging(state),
+        Check(BatteryPresentation.DisplayedEarbudReading(state) is null && BatteryPresentation.IsCharging(state),
             "A fresh case must not rejuvenate cached earbuds.");
         var summaryPart = BatteryPresentation.EarbudSummaryPart(state);
         Check(summaryPart == BatteryPart.Left && BatteryPresentation.FreshnessText(state, summaryPart.Value)
@@ -68,8 +69,16 @@ internal static class BatteryFreshnessChecks
             "Hiding disconnected components must preserve live readings and a case omitted from a fresh packet.");
         Check(BatteryPresentation.Reading(state, BatteryPart.Right, true) == 72 && state.BatteryFreshness.Right.TimestampMs == 1_792_000_000_000,
             "Re-enabling retained readings must restore the original value and age without changing observations.");
+        state.BatteryFreshness.Case.Present = false;
+        state.Battery.CaseCharging = true;
+        Check(BatteryPresentation.Reading(state, BatteryPart.Case, false) == 90 &&
+            state.BatteryFreshness.Case.TimestampMs == 1_792_000_000_000 &&
+            !BatteryPresentation.IsLive(state, BatteryPart.Case) && !BatteryPresentation.IsCharging(state, BatteryPart.Case),
+            "Removing buds keeps the selected pair's case percentage and original age without stale charging.");
         state.Connected = false;
         state.BatteryLive = false;
+        Check(BatteryPresentation.Reading(state, BatteryPart.Case, false) is null,
+            "A full disconnect still honors the disabled cache preference.");
         Check(BatteryPresentation.Reading(state, BatteryPart.Left, false) is null && state.Battery.Left == 70 && state.Model == "AirPods Pro 3",
             "Hiding cached values on disconnect cannot delete battery samples or model metadata.");
         state.BatterySource = "ble";
@@ -117,6 +126,47 @@ internal static class BatteryFreshnessChecks
         state.BatteryFreshness.Headphone.TimestampMs = 1_792_000_000_000;
         Check(BatteryPresentation.SharedFreshnessText(state, true) == BatteryPresentation.FreshnessText(state, BatteryPart.Headphone),
             "Headphone age must not depend on earbud readings.");
+    }
+
+    private static void CheckConnectedBud()
+    {
+        const ulong stamp = 1_792_000_000_000;
+        var state = new Snapshot
+        {
+            Connected = true, BatterySource = "aap",
+            Battery = new Battery { Left = 73, Right = 12, Case = 64, LeftCharging = true },
+            BatteryFreshness = new BatteryFreshness
+            {
+                Left = new BatteryObservation { TimestampMs = stamp, Present = true, ConnectedBud = true },
+                Right = new BatteryObservation { TimestampMs = stamp, Present = false, ConnectedBud = true },
+                Case = new BatteryObservation { TimestampMs = stamp, Present = true, ConnectedBud = true },
+            },
+        };
+        Check(BatteryPresentation.CurrentForDisplay(state, BatteryPart.Left) &&
+            BatteryPresentation.HasCurrentReading(state) && BatteryPresentation.DisplayedEarbudReading(state) == 73 &&
+            BatteryPresentation.EarbudSummaryPart(state) == BatteryPart.Left &&
+            BatteryPresentation.FreshnessText(state, BatteryPart.Left) == "" &&
+            BatteryPresentation.SharedFreshnessText(state, false) == "",
+            "An unchanged connected bud stays current ahead of a cached lower percentage.");
+        Check(!BatteryPresentation.IsLive(state) && !BatteryPresentation.IsCharging(state) &&
+            BatteryPresentation.StatusKey(state) == "Status_Disconnected" &&
+            !BatteryPresentation.CurrentForDisplay(state, BatteryPart.Right) &&
+            !BatteryPresentation.CurrentForDisplay(state, BatteryPart.Case) &&
+            BatteryPresentation.LastSeen(state, BatteryPart.Case)?.ToUnixTimeMilliseconds() == (long)stamp &&
+            BatteryPresentation.ReadingText(state, BatteryPart.Case, "Case").Contains("Battery.LastKnown"),
+            "A connected bud cannot establish charging, nearby presence or freshness of other components.");
+        state.LinkStale = true;
+        Check(!BatteryPresentation.HasCurrentReading(state), "A stale link cannot retain a current percentage.");
+        state.LinkStale = false;
+        state.Connected = false;
+        Check(BatteryPresentation.DisplayedEarbudReading(state) is null, "A disconnected bud cannot keep a current badge.");
+        state.Connected = true;
+        foreach (ulong? value in new ulong?[] { null, 0, ulong.MaxValue })
+        {
+            state.BatteryFreshness.Left.TimestampMs = value;
+            Check(!BatteryPresentation.CurrentForDisplay(state, BatteryPart.Left),
+                "A connected reading still needs a valid observation time.");
+        }
     }
 
     private static void CheckArtworkAvailability()

@@ -8,6 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::ERROR_REQ_NOT_ACCEP;
 
+const NORMAL_FLUSH_MS: u16 = 200;
+
 pub struct Session {
     driver: Driver,
     address: u64,
@@ -22,6 +24,9 @@ pub struct Session {
     seid: u8,
     state: StreamState,
     peer_ended: bool,
+    // Keep the edge even when a START follows SUSPEND in the same poll.
+    pub(super) peer_pause: Option<Instant>,
+    pub(super) peer_start: Option<Instant>,
     source_caps: Vec<u8>,
     selected_config: Vec<u8>,
     cancel: Arc<AtomicBool>,
@@ -102,7 +107,7 @@ impl Session {
             driver,
             address,
             generation,
-            flush_ms: 200,
+            flush_ms: NORMAL_FLUSH_MS,
             mode,
             eld_aus,
             opened: Instant::now(),
@@ -112,6 +117,8 @@ impl Session {
             seid: 0,
             state: StreamState::Idle,
             peer_ended: false,
+            peer_pause: None,
+            peer_start: None,
             source_caps: mode.source_configuration()[2..].to_vec(),
             selected_config: Vec::new(),
             cancel,
@@ -241,7 +248,7 @@ impl Session {
                 &(if channel == 0 {
                     u16::MAX as u32
                 } else {
-                    200u32
+                    u32::from(NORMAL_FLUSH_MS)
                 })
                 .to_le_bytes(),
             );
@@ -299,7 +306,11 @@ impl Session {
 
     pub fn reopen_media(&mut self, flush_ms: u16) -> io::Result<()> {
         media_open_request(self.address, flush_ms)?;
+        if self.peer_pause.is_some() || (self.flush_ms == flush_ms && self.state == StreamState::Open) {
+            return Ok(());
+        }
         self.suspend()?;
+        if self.peer_pause.is_some() { return Ok(()); }
         self.request(CLOSE, &[self.seid << 2])?;
         self.state = StreamState::Idle;
         let seid = self.seid;
@@ -342,14 +353,30 @@ impl Session {
     }
 
     pub fn restore_media_timeout(&mut self) -> io::Result<()> {
-        if self.flush_ms != 200 {
-            self.reopen_media(200)?;
+        if self.flush_ms != NORMAL_FLUSH_MS {
+            self.reopen_media(NORMAL_FLUSH_MS)?;
         }
         Ok(())
     }
 
+    pub(super) fn restore_after_phone(&mut self, ctx: &crate::Ctx) -> io::Result<bool> {
+        let allowed = self.poll()?
+            && self.coordination_allows_playback()
+            && super::route_hold(ctx).is_none();
+        self.check_cancelled()?;
+        resume_retained_media(allowed, self.flush_ms, |timeout| {
+            self.reopen_media(timeout)?;
+            // A second peer SUSPEND can interrupt the reopen. Windows can
+            // also request suspension while we wait for signaling responses.
+            let drained = self.poll()?;
+            self.check_cancelled()?;
+            Ok(drained && self.coordination_allows_playback())
+        })
+    }
+
     fn send(&self, channel: u32, packet: &[u8]) -> io::Result<()> {
-        let mut input = Vec::with_capacity(8 + packet.len());
+        let header = if self.generation.is_some() { 16 } else { 8 };
+        let mut input = Vec::with_capacity(header + packet.len());
         input.extend_from_slice(
             &(if self.generation.is_some() {
                 3u32
@@ -466,12 +493,25 @@ impl Session {
     }
 
     fn peer_command(&mut self, packet: &[u8]) -> io::Result<bool> {
+        let received = Instant::now();
         let caps = if packet.get(1) == Some(&GET_CONFIGURATION) {
             self.selected_config.get(2..).unwrap_or_default()
         } else {
             &self.source_caps
         };
-        let Some((reply, action)) = peer_response(packet, self.state, caps, self.delay_reporting)?
+        let Some((reply, action)) =
+            peer_response(packet, self.state, caps, self.delay_reporting, || {
+                if self.closing {
+                    return Ok(false);
+                }
+                // START can arrive during a response wait or before poll() reaches
+                // the Windows query. Check the latest policy before accepting it.
+                let Some(coordinator) = &mut self.coordination else {
+                    return Ok(true);
+                };
+                coordinator.poll(&self.driver)?;
+                Ok(coordinator.allows_playback())
+            })?
         else {
             return Ok(false);
         };
@@ -487,8 +527,13 @@ impl Session {
             PeerAction::Start => {
                 // A peer START does not establish that Windows is producing PCM.
                 self.state = StreamState::Streaming;
+                self.peer_start = Some(received);
             }
-            PeerAction::Suspend => self.state = StreamState::Open,
+            PeerAction::Suspend => {
+                self.state = StreamState::Open;
+                self.peer_start = None;
+                self.peer_pause = Some(Instant::now());
+            }
             PeerAction::Close => {
                 self.state = StreamState::Idle;
                 self.peer_ended = true;
@@ -508,7 +553,7 @@ impl Session {
                 self.delay_serial = self.delay_serial.wrapping_add(1);
             }
         }
-        if matches!(action, PeerAction::Suspend | PeerAction::Close) {
+        if action == PeerAction::Close {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 "AirPods ended playback",
@@ -555,9 +600,40 @@ impl Session {
     }
 
     pub fn coordination_allows_playback(&self) -> bool {
-        self.coordination
+        self.peer_pause.is_none() && self.coordination
             .as_ref()
             .is_none_or(|coordinator| coordinator.allows_playback())
+    }
+
+    pub(super) fn peer_started(&self) -> bool {
+        self.state == StreamState::Streaming
+    }
+
+    pub(super) fn has_sent_media(&self) -> bool {
+        self.media_packets != 0
+    }
+
+    // Only resume a previously used, still-open stream. A matched rejection
+    // leaves it parked. A transport error has an unknown outcome and must
+    // follow normal error handling rather than replaying START.
+    pub(super) fn try_return_start(&mut self, ready: impl FnOnce() -> io::Result<bool>) -> io::Result<bool> {
+        if !self.has_sent_media() || !self.poll()? || self.state != StreamState::Open
+            || self.coordination_request().is_some() || !self.coordination_allows_playback()
+            || !ready()?
+        {
+            return Ok(false);
+        }
+        match self.request(START, &[self.seid << 2]) {
+            Err(error) if rejected(&error, START) => return Ok(false),
+            Err(error) => return Err(error),
+            Ok(_) => {}
+        }
+        Ok(finish_start(&mut self.state, self.peer_pause))
+    }
+
+    pub(super) fn route_control(&self, data: &[u8]) -> io::Result<()> {
+        self.check_cancelled()?;
+        self.driver.send_playback_control(data)
     }
 
     pub fn report_coordination(
@@ -578,6 +654,7 @@ impl Session {
     }
 
     pub fn media(&mut self, packet: &[u8]) -> io::Result<()> {
+        self.check_cancelled()?;
         self.send(1, packet)?;
         self.media_packets += 1;
         if self.mode == Mode::Eld && self.media_packets <= 3 {
@@ -590,20 +667,117 @@ impl Session {
         }
         Ok(())
     }
+
+    // A local stall never authorizes taking ownership, changing media settings,
+    // or overriding a peer/Windows suspension. Poll again after blocking work.
+    pub(super) fn ready_for_reprime_with_flush(
+        &mut self,
+        expected: StreamState,
+        expected_flush_ms: u16,
+    ) -> io::Result<bool> {
+        if !reusable_media(
+            self.mode,
+            self.generation,
+            self.media_packets,
+            self.flush_ms,
+            expected_flush_ms,
+        ) || (expected_flush_ms == 60 && !self.delay_reporting)
+            || self.closing
+            || self.peer_ended
+            || !self.poll()?
+        {
+            return Ok(false);
+        }
+        self.check_cancelled()?;
+        Ok(self.state == expected
+            && self.coordination_request().is_none()
+            && self.coordination_allows_playback())
+    }
+
     pub fn suspend(&mut self) -> io::Result<()> {
         if self.state == StreamState::Streaming {
-            self.request(SUSPEND, &[self.seid << 2])?;
+            let reply = self.request(SUSPEND, &[self.seid << 2]);
+            finish_suspend(reply, self.state, self.peer_pause)?;
             self.state = StreamState::Open;
         }
         Ok(())
     }
-    pub fn start(&mut self) -> io::Result<()> {
-        start_if_needed(self.state, || {
+
+    pub(super) fn check_route(&mut self, ctx: &crate::Ctx) -> io::Result<bool> {
+        if let Some(since) = pause_for_route(ctx, self.peer_pause, || self.suspend())? {
+            // A real peer SUSPEND can arrive during our request.
+            self.peer_pause.get_or_insert(since);
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    pub fn start(&mut self, ctx: &crate::Ctx) -> io::Result<bool> {
+        if !self.check_route(ctx)? {
+            return Ok(false);
+        }
+        let started = start_if_needed(self.state, self.coordination_allows_playback(), || {
             self.request(START, &[self.seid << 2]).map(|_| ())
         })?;
-        self.state = StreamState::Streaming;
-        Ok(())
+        if started && finish_start(&mut self.state, self.peer_pause) {
+            // The control reader can report a handoff while START is in flight.
+            return self.check_route(ctx);
+        }
+        Ok(false)
     }
+}
+
+fn finish_start(state: &mut StreamState, peer_pause: Option<Instant>) -> bool {
+    // A peer START and SUSPEND can both precede our START reply. Preserve
+    // the peer's last state until the playback loop handles the pause.
+    if peer_pause.is_some() {
+        return false;
+    }
+    *state = StreamState::Streaming;
+    true
+}
+
+fn pause_for_route(
+    ctx: &crate::Ctx,
+    pending: Option<Instant>,
+    suspend: impl FnOnce() -> io::Result<()>,
+) -> io::Result<Option<Instant>> {
+    if pending.is_some() {
+        return Ok(pending);
+    }
+    let hold = super::route_hold(ctx);
+    if hold.is_some() {
+        suspend()?;
+    }
+    Ok(hold)
+}
+
+fn finish_suspend(
+    reply: io::Result<Vec<u8>>,
+    state: StreamState,
+    peer_pause: Option<Instant>,
+) -> io::Result<()> {
+    match reply {
+        Ok(_) => Ok(()),
+        // The peer already paused us and can reject our crossed request.
+        Err(error) if state == StreamState::Open && peer_pause.is_some()
+            && rejected(&error, SUSPEND) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn reusable_media(
+    mode: Mode,
+    generation: Option<u64>,
+    media_packets: u64,
+    flush_ms: u16,
+    expected_flush_ms: u16,
+) -> bool {
+    mode == Mode::Eld
+        && generation.is_some_and(|intent| intent != 0)
+        && media_packets != 0
+        && matches!(expected_flush_ms, 60 | 200)
+        && flush_ms == expected_flush_ms
 }
 
 // Bound signaling work so a busy peer cannot starve media; true means an empty read was observed.
@@ -827,12 +1001,30 @@ fn open_signaling_with_retry(
     }
 }
 
-fn start_if_needed(state: StreamState, request: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+fn start_if_needed(
+    state: StreamState,
+    allowed: bool,
+    request: impl FnOnce() -> io::Result<()>,
+) -> io::Result<bool> {
+    if !allowed {
+        return Ok(false);
+    }
     match state {
-        StreamState::Streaming => Ok(()),
-        StreamState::Open => request(),
+        StreamState::Streaming => Ok(true),
+        StreamState::Open => request().map(|()| true),
         _ => Err(invalid("Playback stream is not open")),
     }
+}
+
+fn resume_retained_media(
+    allowed: bool,
+    flush_ms: u16,
+    reopen: impl FnOnce(u16) -> io::Result<bool>,
+) -> io::Result<bool> {
+    if !allowed || flush_ms == NORMAL_FLUSH_MS {
+        return Ok(allowed);
+    }
+    reopen(NORMAL_FLUSH_MS)
 }
 
 impl Drop for Session {
@@ -879,6 +1071,56 @@ impl Drop for Session {
 mod tests {
     use super::*;
     use ntpods_ipc::PlaybackBitrate;
+
+    #[test]
+    fn phone_return_restores_game_and_trial_timeouts_before_releasing_audio() {
+        use super::super::phone_return::{Action, Hold, Route};
+
+        let now = Instant::now();
+        let mut phone = Hold::new(now);
+        // Capture demand leaves no playback producer to run prepare().
+        let route = Route::default();
+        assert_eq!(phone.step(now, route, None, false), Action::Wait);
+        let peer_started = phone.step(now, route, None, true) == Action::Resume;
+        for flush in [60, 80, 100, 120, 140] {
+            let mut restored = None;
+            let ready = resume_retained_media(peer_started, flush, |timeout| {
+                restored = Some(timeout);
+                Ok(true)
+            })
+            .unwrap();
+            assert!(ready);
+            assert_eq!(restored, Some(200));
+        }
+        assert!(resume_retained_media(true, 200, |_| panic!("already restored")).unwrap());
+    }
+
+    #[test]
+    fn a_new_suspension_or_failed_reopen_keeps_phone_return_blocked() {
+        for flush in [60, 200] {
+            assert!(!resume_retained_media(false, flush, |_| panic!("still suspended")).unwrap());
+        }
+        assert!(!resume_retained_media(true, 60, |_| Ok(false)).unwrap());
+        let error =
+            resume_retained_media(true, 60, |_| Err(io::ErrorKind::TimedOut.into())).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn recovery_requires_an_owned_active_eld_channel_with_the_expected_flush() {
+        for (flush, mismatch) in [(60, 200), (200, 60)] {
+            assert!(reusable_media(Mode::Eld, Some(7), 1, flush, flush));
+            for generation in [None, Some(0)] {
+                assert!(!reusable_media(Mode::Eld, generation, 1, flush, flush));
+            }
+            assert!(!reusable_media(Mode::Aac, Some(7), 1, flush, flush));
+            assert!(!reusable_media(Mode::Eld, Some(7), 0, flush, flush));
+            assert!(!reusable_media(Mode::Eld, Some(7), 1, flush, mismatch));
+        }
+        for flush in [15, 30, 80, 100, 120, 140, 150, 300] {
+            assert!(!reusable_media(Mode::Eld, Some(7), 1, flush, flush));
+        }
+    }
 
     #[test]
     fn readiness_adopts_only_current_unclaimed_signaling() {
@@ -1058,15 +1300,16 @@ mod tests {
 
     #[test]
     fn delay_report_during_open_wait_does_not_complete_the_open_request() {
+        let no_start = || panic!("OPEN negotiation must not query START permission");
         let report = command(3, DELAY_REPORT, &[4, 0x05, 0xdd]);
-        let (reply, action) = peer_response(&report, StreamState::Configured, &[], true)
+        let (reply, action) = peer_response(&report, StreamState::Configured, &[], true, no_start)
             .unwrap()
             .unwrap();
         assert_eq!(reply, [0x32, DELAY_REPORT]);
         assert_eq!(action, PeerAction::DelayReport(1501));
         assert_eq!(response(&report, 3, OPEN).unwrap(), None);
         assert!(
-            peer_response(&[0x32, OPEN], StreamState::Configured, &[], true)
+            peer_response(&[0x32, OPEN], StreamState::Configured, &[], true, no_start)
                 .unwrap()
                 .is_none()
         );
@@ -1377,25 +1620,168 @@ mod tests {
     }
 
     #[test]
-    fn accepted_peer_start_does_not_send_a_second_start() {
-        let (_, action) = peer_response(&command(3, START, &[4]), StreamState::Open, &[], false)
-            .unwrap()
+    fn aap_takeover_during_start_or_playback_pauses_once_without_peer_suspend() {
+        for during_start in [true, false] {
+            for takeover in [
+                &[4, 0, 4, 0, 9, 0, 6, 2, 0, 0, 0][..],
+                &[4, 0, 4, 0, 14, 0, 18, 0, 0, 0, 0, 0, 1],
+                &[4, 0, 4, 0, 14, 0, 18, 0, 0, 0, 0, 0, 2],
+            ] {
+                let ctx = crate::Ctx::for_test();
+                let observe = |data: &[u8]| crate::media::observe_route(&ctx, data, &[17]);
+                let pc_media = [4, 0, 4, 0, 14, 0, 17, 0, 0, 0, 0, 0, 2];
+                observe(&pc_media);
+                let allowed = || pause_for_route(&ctx, None, || panic!("local media")).unwrap().is_none();
+                assert!(start_if_needed(StreamState::Open, allowed(), || {
+                    if during_start {
+                        observe(takeover);
+                    }
+                    Ok(())
+                }).unwrap());
+                if !during_start {
+                    assert!(allowed());
+                    observe(takeover);
+                }
+                let mut suspends = 0;
+                let edge = pause_for_route(&ctx, None, || {
+                    suspends += 1;
+                    Ok(())
+                }).unwrap();
+                assert!(edge.is_some());
+                assert_eq!(suspends, 1);
+                assert_eq!(pause_for_route(&ctx, edge, || panic!("duplicate SUSPEND")).unwrap(), edge);
+                observe(&[4, 0, 4, 0, 14, 0, 18, 0, 0, 0, 0, 0, 0]);
+                observe(&[4, 0, 4, 0, 9, 0, 6, 1, 0, 0, 0]);
+                assert!(allowed());
+            }
+        }
+    }
+
+    #[test]
+    fn late_start_reply_preserves_peer_suspend_and_any_subsequent_peer_start() {
+        use super::super::phone_return::{Action, Hold, Route};
+        let now = Instant::now();
+        let mut state = StreamState::Open;
+        assert!(finish_start(&mut state, None));
+        assert_eq!(state, StreamState::Streaming);
+        for (signals, expected) in [
+            (&[START, SUSPEND][..], Action::Wait),
+            (&[START, SUSPEND, START], Action::Resume),
+        ] {
+            let mut state = StreamState::Open;
+            let mut paused = None;
+            for &signal in signals {
+                let packet = command(3, signal, &[4]);
+                let (_, action) = peer_response(&packet, state, &[], false, || Ok(true))
+                    .unwrap()
+                    .unwrap();
+                match action {
+                    PeerAction::Start => state = StreamState::Streaming,
+                    PeerAction::Suspend => {
+                        paused = Some(now);
+                        state = StreamState::Open;
+                    }
+                    _ => panic!("unexpected peer command"),
+                }
+            }
+            assert!(!finish_start(&mut state, paused));
+            let mut hold = Hold::new(paused.unwrap());
+            let next = hold.step(now, Route::default(), Some(7), state == StreamState::Streaming);
+            assert_eq!(next, expected);
+        }
+    }
+
+    #[test]
+    fn crossed_suspend_accepts_only_a_confirmed_peer_pause_or_local_success() {
+        let edge = Some(Instant::now());
+        let denied = || response(&[0x33, SUSPEND, 4, 0x31], 3, SUSPEND).map(|_| vec![]);
+        assert!(finish_suspend(Ok(vec![]), StreamState::Streaming, None).is_ok());
+        assert!(finish_suspend(denied(), StreamState::Open, edge).is_ok());
+        assert!(finish_suspend(denied(), StreamState::Streaming, edge).is_err());
+        assert!(finish_suspend(denied(), StreamState::Open, None).is_err());
+        assert!(finish_suspend(Err(io::ErrorKind::TimedOut.into()), StreamState::Open, edge).is_err());
+        let unrelated = response(&[0x33, START, 4, 0x31], 3, START).map(|_| vec![]);
+        assert!(finish_suspend(unrelated, StreamState::Open, edge).is_err());
+    }
+
+    #[test]
+    fn idle_open_stream_and_recorder_wait_for_the_phone_without_a_suspend() {
+        use crate::mic_lifecycle::{Action, Lifecycle};
+        let ctx = crate::Ctx::for_test();
+        let owner = |value| {
+            crate::media::observe_route(&ctx, &[4, 0, 4, 0, 9, 0, 6, value, 0, 0, 0], &[17])
+        };
+        let source = |radio, activity| {
+            crate::media::observe_route(
+                &ctx,
+                &[4, 0, 4, 0, 14, 0, radio, 0, 0, 0, 0, 0, activity],
+                &[17],
+            )
+        };
+        let mut mic = Lifecycle::default();
+        let mut check = |now, allowed| {
+            let mut sent = false;
+            let started = start_if_needed(
+                StreamState::Open,
+                crate::playback::route_hold(&ctx).is_none(),
+                || {
+                    sent = true;
+                    Ok(())
+                },
+            )
             .unwrap();
+            assert_eq!((started, sent), (allowed, allowed));
+            mic.set_windows_suspended(crate::microphone_suspended(&ctx));
+            assert_eq!(
+                mic.tick(now, true, true),
+                if allowed { Action::Start } else { Action::None }
+            );
+        };
+        // Both endpoints passed preflight before an AAP report arrived.
+        assert!(crate::playback::route_hold(&ctx).is_none());
+        assert!(!crate::microphone_suspended(&ctx));
+        owner(2);
+        check(1, false);
+        source(18, 1);
+        owner(1);
+        source(17, 2);
+        check(2, false);
+        source(17, 0);
+        check(3, false);
+        source(18, 0);
+        check(4, false);
+        owner(1);
+        check(5, true);
+    }
+
+    #[test]
+    fn accepted_peer_start_does_not_send_a_second_start() {
+        let (_, action) = peer_response(
+            &command(3, START, &[4]),
+            StreamState::Open,
+            &[],
+            false,
+            || Ok(true),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(action, PeerAction::Start);
-        start_if_needed(StreamState::Streaming, || {
+        start_if_needed(StreamState::Streaming, true, || {
             panic!("peer already started the stream")
         })
         .unwrap();
         for state in [StreamState::Idle, StreamState::Configured] {
-            assert!(start_if_needed(state, || panic!("stream is not open")).is_err());
+            assert!(start_if_needed(state, true, || panic!("stream is not open")).is_err());
         }
         let mut requests = 0;
-        start_if_needed(StreamState::Open, || {
+        start_if_needed(StreamState::Open, true, || {
             requests += 1;
             Ok(())
         })
         .unwrap();
         assert_eq!(requests, 1);
-        assert!(start_if_needed(StreamState::Open, || Err(invalid("START rejected"))).is_err());
+        assert!(
+            start_if_needed(StreamState::Open, true, || Err(invalid("START rejected"))).is_err()
+        );
     }
 }

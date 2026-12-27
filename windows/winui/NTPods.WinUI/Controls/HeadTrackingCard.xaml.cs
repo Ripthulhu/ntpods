@@ -29,6 +29,7 @@ public sealed partial class HeadTrackingCard : UserControl
         {
             if (ReferenceEquals(_client, value)) return;
             Stop();
+            ResetSession();
             Detach();
             _client = value;
             if (IsLoaded) Attach();
@@ -38,20 +39,27 @@ public sealed partial class HeadTrackingCard : UserControl
     public HeadTrackingCard()
     {
         InitializeComponent();
+        Room.LayoutChanged += Room_LayoutChanged;
+        _spatialTimer.Tick += SpatialTimer_Tick;
         Loaded += (_, _) => { Attach(); RenderStatus(); };
-        Unloaded += (_, _) => { Stop(); Detach(); };
+        Unloaded += (_, _) => { ShowRoom(false); Stop(); Detach(); _spatialTimer.Stop(); };
     }
 
     private void Attach()
     {
         if (_subscribed || _client is null) return;
         _client.HeadTrackingReceived += OnSample;
+        _client.SpatialPoseReceived += OnSpatialPose;
         _subscribed = true;
     }
 
     private void Detach()
     {
-        if (_subscribed && _client is not null) _client.HeadTrackingReceived -= OnSample;
+        if (_subscribed && _client is not null)
+        {
+            _client.HeadTrackingReceived -= OnSample;
+            _client.SpatialPoseReceived -= OnSpatialPose;
+        }
         _subscribed = false;
         Interlocked.Exchange(ref _latest, null);
     }
@@ -62,6 +70,8 @@ public sealed partial class HeadTrackingCard : UserControl
     public void Update(Snapshot snapshot)
     {
         _supported = DeviceModels.HeadTracking(snapshot);
+        Panel.Visibility = _supported ? Visibility.Visible : Visibility.Collapsed;
+        UpdateSpatial(snapshot);
         _live.Update(snapshot);
         if (!_live.Connected || _requested == _live.Enabled) _requested = null;
         RenderStatus();

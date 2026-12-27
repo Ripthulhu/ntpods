@@ -4,9 +4,9 @@ Run commands from the repository root. The complete build and test entry point i
 [`windows/build.ps1`](../build.ps1); see the
 [toolchain requirements](../../docs/BUILD-WINDOWS.md).
 
-`python windows/tests/test-aap-extract.py` checks ear-state decoding in the
-[capture helper](../docs/aap_extract.py), including truncated packets, unknown
-values and command-line output. It also runs in the complete build.
+`python windows/tests/test-aap-extract.py` checks the [capture helper](../docs/aap_extract.py)
+for ear states, RTBuddy transport labels, truncated packets, unknown values
+and command-line output. It also runs in the complete build.
 
 `python windows/tests/test-pfc-decode.py` checks the offline
 [Fast Connect decoder](../docs/pfc_decode.py): message framing, channel and

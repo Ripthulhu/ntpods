@@ -17,7 +17,7 @@ public sealed partial class HeartRateCard : UserControl
 {
     private const double MinGraphBpmSpan = 20;
     public DaemonClient? Client { get; set; }
-    private bool _applying, _populating;
+    private bool _applying, _populating, _pageVisible;
     private readonly HeartRateLiveState _liveState = new();
     private readonly HeartRateGraphData _graph = new();
     private readonly List<HeartRateHistory.Session> _sessions = new();
@@ -45,17 +45,39 @@ public sealed partial class HeartRateCard : UserControl
         Loaded += OnLoaded;
         Unloaded += OnUnloaded;
         ActualThemeChanged += (_, _) => DrawGraph();
-        Panel.Expanding += (_, _) => DispatcherQueue.TryEnqueue(DrawGraph);
+    }
+
+    internal void SetPageVisible(bool visible)
+    {
+        _pageVisible = visible;
+        RefreshPage();
     }
 
     private void OnLoaded(object sender, RoutedEventArgs args)
     {
         _historyCancellation = new();
         Loc.Instance.PropertyChanged += LanguageChanged;
-        if (_liveState.Enabled) _sampler.Start();
+        RefreshPage();
+    }
+
+    private void RefreshPage()
+    {
+        if (!IsLoaded || !_pageVisible)
+        {
+            _sampler.Stop();
+            return;
+        }
+        Sample();
         _ = PopulatePickerAsync();
         if (_session is not null) _ = LoadSessionAsync(_session);
-        DrawGraph();
+        DispatcherQueue.TryEnqueue(DrawGraph);
+    }
+
+    private void RefreshTimer()
+    {
+        bool needed = IsLoaded && _pageVisible && _liveState.Samples.Count > 0;
+        if (needed && !_sampler.IsEnabled) _sampler.Start();
+        else if (!needed && _sampler.IsEnabled) _sampler.Stop();
     }
 
     private void OnUnloaded(object sender, RoutedEventArgs args)
@@ -82,10 +104,22 @@ public sealed partial class HeartRateCard : UserControl
         try
         {
             HeartRateSwitch.IsOn = s.HeartRateEnabled;
-            HeartRateSwitch.IsEnabled = Client?.IsReady == true && (DeviceModels.Find(s.Model).HeartRate || s.HeartRateEnabled);
-            _liveState.Update(s, DateTimeOffset.UtcNow);
-            HeartRateBpm.Text = _liveState.Current(DateTimeOffset.UtcNow)?.ToString() ?? "—";
-            if (s.HeartRateEnabled && IsLoaded) _sampler.Start(); else _sampler.Stop();
+            HeartRateSwitch.IsEnabled = Client?.IsReady == true && (s.HeartRateEnabled || s.Connected && DeviceModels.Find(s.Model).HeartRate);
+            bool changed = _liveState.DeviceId != s.DeviceId;
+            var now = DateTimeOffset.UtcNow;
+            _liveState.Update(s, now);
+            if (changed)
+            {
+                _pickerGeneration++;
+                _sampleGeneration++;
+                _session = null;
+                _hover = null;
+                _keyboardIndex = null;
+                PopulatePicker([]);
+                if (_pageVisible && IsLoaded) _ = PopulatePickerAsync();
+            }
+            HeartRateBpm.Text = _liveState.Current(now)?.ToString() ?? "—";
+            RefreshTimer();
             if (_session is null && _graph.SetSamples(_liveState.Samples)) DrawGraph();
         }
         finally { _applying = false; }
@@ -104,6 +138,7 @@ public sealed partial class HeartRateCard : UserControl
     {
         var now = DateTimeOffset.UtcNow;
         _liveState.Expire(now);
+        RefreshTimer();
         HeartRateBpm.Text = _liveState.Current(now)?.ToString() ?? "—";
         if (_session is not null) return;
         _graph.SetSamples(_liveState.Samples);
@@ -116,7 +151,7 @@ public sealed partial class HeartRateCard : UserControl
         int generation = ++_pickerGeneration;
         try
         {
-            var sessions = await HeartRateHistory.SessionsAsync(cancellation.Token);
+            var sessions = await HeartRateHistory.SessionsAsync(_liveState.DeviceId, cancellation.Token);
             if (IsLoaded && generation == _pickerGeneration) PopulatePicker(sessions);
         }
         catch (OperationCanceledException) { }
@@ -134,8 +169,8 @@ public sealed partial class HeartRateCard : UserControl
             HistoryPicker.Items.Add(Loc.Instance.Get("HeartRateHistoryLive"));
             foreach (var session in _sessions)
             {
-                var minutes = Math.Max(1, (int)Math.Round(((session.End ?? session.Start) - session.Start).TotalMinutes));
-                HistoryPicker.Items.Add(Loc.Instance.Get("HeartRateHistorySession", session.Start, minutes, session.Avg));
+                var minutes = Math.Max(1, (int)Math.Round((session.End - session.Start).TotalMinutes));
+                HistoryPicker.Items.Add(Loc.Instance.Get("HeartRateHistorySession", session.Start.ToLocalTime(), minutes, session.Avg));
             }
             int index = keep is long id ? _sessions.FindIndex(session => session.Id == id) + 1 : 0;
             HistoryPicker.SelectedIndex = Math.Max(0, index);
@@ -171,7 +206,7 @@ public sealed partial class HeartRateCard : UserControl
         int generation = ++_sampleGeneration;
         try
         {
-            var samples = await HeartRateHistory.SamplesAsync(session.Id, cancellation.Token);
+            var samples = await HeartRateHistory.SamplesAsync(_liveState.DeviceId, session.Id, cancellation.Token);
             if (!IsLoaded || generation != _sampleGeneration || _session?.Id != session.Id) return;
             _graph.SetSamples(samples);
             DrawGraph();
@@ -222,7 +257,7 @@ public sealed partial class HeartRateCard : UserControl
 
     private void DrawGraph()
     {
-        if (!IsLoaded || !Panel.IsExpanded) return;
+        if (!IsLoaded || !_pageVisible) return;
         var canvas = HeartRateGraph;
         double width = canvas.ActualWidth, height = canvas.ActualHeight;
         if (width <= 0 || height <= 0) return;
@@ -232,7 +267,7 @@ public sealed partial class HeartRateCard : UserControl
         foreach (var y in new[] { 6d, height / 2, height - 6 })
             canvas.Children.Add(new Line { X1 = 2, X2 = width - 2, Y1 = y, Y2 = y, Stroke = guide, StrokeThickness = 1,
                 Opacity = 0.35, StrokeDashArray = new DoubleCollection { 3, 3 } });
-        _plotNow = DateTime.Now;
+        _plotNow = DateTime.UtcNow;
         var raw = _graph.Samples;
         if (raw.Count == 0)
         {
@@ -284,7 +319,7 @@ public sealed partial class HeartRateCard : UserControl
         }
         double x = X(index), y = Y(_graph.Samples[index].Bpm);
         var (at, bpm) = _graph.Samples[index];
-        string text = Loc.Instance.Get("HeartRateGraphPointAt", bpm, at);
+        string text = Loc.Instance.Get("HeartRateGraphPointAt", bpm, at.ToLocalTime());
         _cursor.Stroke = _dot.Fill = HeartRateBpm.Foreground;
         _cursor.X1 = _cursor.X2 = x; _cursor.Y1 = 6; _cursor.Y2 = HeartRateGraph.ActualHeight - 6;
         Canvas.SetLeft(_dot, x - 4); Canvas.SetTop(_dot, y - 4);

@@ -24,7 +24,7 @@ OPCODES = {
     0x4B: "conversational-awareness",
     0x4D: "set-features",
     0x58: "hi-res-audio",
-    0x17: "rtbuddy (heart-rate)",
+    0x17: "rtbuddy",
 }
 
 # Control ID at offset 6, after the two-byte opcode.
@@ -38,7 +38,10 @@ CONTROL_IDS = {
 }
 
 BATT_COMPONENT = {0x01: "headphone", 0x02: "right", 0x04: "left", 0x08: "case"}
-BATT_STATUS = {0x01: "charging", 0x02: "not-charging", 0x04: "disconnected", 0x05: "charging-in-case"}
+BATT_STATUS = {
+    0x01: "charging", 0x02: "not-charging", 0x04: "disconnected",
+    0x05: "optimized-charge-limit", 0x06: "optimized-battery-charging",
+}
 
 # Accept contiguous hex bytes or space/colon separators.
 HEX_RUN = re.compile(r"(?:[0-9a-fA-F]{2}[\s:]*){4,}")
@@ -62,6 +65,10 @@ def annotate(b: bytes) -> str:
         if op == 0x09 and len(b) >= 8:
             cid = b[6]
             extra = f"  id=0x{cid:02x} {CONTROL_IDS.get(cid, 'UNKNOWN')}  value=0x{b[7]:02x}"
+        elif op == 0x17 and len(b) >= 12 and len(b) == 12 + int.from_bytes(b[10:12], "little"):
+            # Several sensors share each transport.
+            transport = int.from_bytes(b[6:10], "little")
+            extra = {0x00100000: " (SensorDataWX)", 0x00000800: " (RemoteHID)"}.get(transport, "")
         elif op == 0x04 and len(b) >= 7:
             # battery: count at b[6], then 5-byte records (id, ?, level, status, ?)
             count = b[6]

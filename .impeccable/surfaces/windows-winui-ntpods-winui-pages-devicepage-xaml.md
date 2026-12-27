@@ -11,34 +11,108 @@ Mode: Operate. Native WinUI main window, device page and app settings.
 
 ## Layout
 
-Use one centered column: 640 DIP of controls plus 24 DIP padding on each side.
-Place the device name and connection status above the artwork and battery rings.
-Follow with Listen on, listening modes and grouped settings. Put less-used controls in
-native expanders and app settings in the device header's three-dot menu.
-The scroll area spans the window, including the side margins. Keep the scrollbar
-at the window edge. Symmetric header action columns and reserved name/status
-heights keep the device centered when Connect or Repair appears. Keep Connect
-available for a control-only connection until its audio output is ready.
+The visual authority is LibrePods' Apple `StyledScaffold`, `StyledList`,
+`StyledListItem`, `StyledSwitch`, `BatteryView` and Apple settings screens.
+Use their bundled Roboto Flex face, centered 22-DIP bold title, 48-DIP round
+navigation/actions, filled 28-DIP inset groups and 58-DIP list rows. Keep 16-DIP
+side insets and section gaps in a centered 608-DIP maximum outer column.
+Subpage bars are 64 DIP high; the main header reserves connection status below
+the title. Preserve native Windows input, keyboard, focus and automation behavior.
 
-Use LibrePods' Apple appearance: a black or light gray page, white device artwork,
-rounded charcoal or white groups, inset dividers, green switches and battery rings.
-Keep native Windows text, keyboard controls and accessibility.
-Expander headings use the same normal-weight body style as setting labels.
-The name and connection status use single-line ellipsis; settings labels wrap.
+Cap the hero at 350 DIP: grouped buds on the left, case on the right, and gauges
+directly beneath their artwork. Preserve separate per-ear artwork wrappers,
+percentages and freshness; near-equal readings must not be merged. Headphones use
+one centered image and reading. Name follows the hero immediately and shows its
+actual value plus chevron. Group Hearing Health and Press and Hold rows within
+filled cards with inset dividers. Standalone navigation rows use the same filled
+appearance. The listening rail remains outside any group and retains its glass.
 
-Supported unreported preferences allow an explicit choice. Unknown booleans use
-an unselected native On/Off chooser in the same 144 DIP slot as the reported
-switch. Keep sent choices separate from device reports in tooltips and accessible
-help. Require both hold actions before Apply. Saved choices stay with their pair
+After Name, show Hearing Health, Listening Mode, Heart Rate, Press and Hold,
+Triple Press and Call Controls. Group spatial settings, Game Mode with its saved
+target, Personalized Volume, Conversation Awareness, Volume while speaking,
+Equalizer and Advanced Audio in one list. Follow Audio with Windows volume on
+native pairs. Connection includes detection, auto-connect, pause on removal
+and Shared with. Keep microphone side and the Windows microphone expander
+adjacent, followed by sleep, charging, Find, Accessibility, Off Listening Mode,
+Hardware checks and About. Hide empty groups and orphaned dividers.
+
+Use one instance of each control and retain pending writes and cleanup.
+Show detail pages directly under the centered title. Back restores the
+originating control and scroll offset at each level of navigation.
+Keep app settings in the header menu.
+
+The scroll area spans the window, including its margins. Keep the scrollbar at
+the window edge. Reserve the main status/action row so Connect or Repair cannot
+shift the title or body. Keep Connect available for a control-only connection
+until its audio output is ready. Settings labels wrap; titles and names trim.
+
+Show EN 352 Protection when the selected Pro 3 pair reports it. Over USB
+on Pro 2 and Pro 3, show Refresh until Loud Sound Reduction has a current
+reading. Disable read-only values and wait for confirmed changes.
+Place Charge to Full Now inside Optimized Charge Limit for eligible native
+sessions. Display the requested end time separately from actual battery readings.
+
+Supported unreported preferences allow an explicit choice. Automatic ear detection
+always uses the standard switch, including when showing the user's saved choice.
+Show Connect to this PC automatically directly below it only for a supported
+native pair with a current Smart Routing report. Explain that Windows can still reconnect.
+Show case sounds and volume only for valid current readings. Put left and right
+triple presses in Stems, separate bud and case meters in Find and verified
+firmware downloads in About. Keep Hearing Aid requests reversible.
+Keep sent choices separate from device reports in tooltips and accessible
+help. Send paired hold actions only when both choices are valid. Saved choices stay with their pair
 and never send automatically when loaded.
 
-Require explicit Apply for audiogram changes; debounce tuning gestures and
-preserve untouched settings from the current pair's confirmed profile.
+Read supported settings automatically on connection. Reserve Apply for audiogram
+thresholds. Coalesce live gestures with one write in flight and retain the latest
+valid choice for the next write. Numeric edits commit only complete, valid values.
+Preserve untouched settings from the current pair's confirmed profile; retire
+queued edits on failure, a changed pair or connection. Loading a report never writes it.
 
-Reuse Hearing assistance and Hardware checks below the native-only settings for
-USB dongles. Prefer a connected native session; otherwise use the dongle's own
+Reuse Hearing Aid, Headphone Accommodations and Hardware checks through their
+subpages for USB dongles. Prefer a connected native session; otherwise use the dongle's own
 reported model and session, without exposing unrelated native controls. Changing
 the USB target clears drafts and confirmations. Keep the experimental opt-in.
+
+The existing dongle group owns the native board picker. Show it for multiple
+boards or a missing selected board, retaining selection by serial across USB
+re-enumeration. Keep the group visible for control-only attachment. AirPods link,
+control readiness and USB audio availability are separate from route ownership.
+Codec/profile edits require idle audio; Game Mode stays live. Reuse the shared
+insets, text, native focus and wrapping labels without adding a takeover action
+until firmware supplies a guarded request and confirmed ownership readback.
+
+## Headphone Accommodations
+
+Keep the shared path Accessibility → Headphone Accommodations → Transparency.
+Follow the shared Apple page and captured controls: master, Audio tuning
+choice group, fixed Slight / Moderate / Strong Optimization slider for stock choices, independent
+Phone / Media switch rows and Transparency.
+Put Audiogram before the three stock tunings, using the saved hearing profile as
+its validated source without changing that profile. Hide Optimization for Audiogram.
+Unknown curves stay Custom settings; never infer Audiogram or a level from them.
+Remember destination choices per pair while off,
+including across fresh sessions. Send user changes live. Show the last successful local
+choice without a routine warning or reconnect, keeping it separate from device
+readback. Fresh reports supersede it; a changed connection discards it.
+Omit unverified Customize Audio and Play Sample actions.
+On USB, show Equalizer only for a supported pair with a current EQ report.
+Open directly to the sliders. Keep the preset label in sync with the displayed
+bands and confirmation in accessibility help and tooltips. Use 12-DIP helper
+text for the description, preset and band summary.
+
+Transparency uses an independent master group, five independent slider groups
+(Amplification, Balance, Tone, Ambient Noise Reduction and Own Voice Amplification),
+then a Conversation Boost group. Do not wrap the subpage in another expander. Follow the verified PersonalAudio
+conversion; preserve noncanonical custom gains and disable only combined sliders
+that cannot represent them. Preserve untouched EQ and per-ear fields. Use live
+edits, shared theme resources and native keyboard input.
+Keep the five native Sliders and two switches exposed to automation and tab focus.
+Transparency and Optimization share the 40-by-24-DIP glass thumb: white at rest, refracting on press, with
+a directional rim and a restrained shadow. The five cards use 24-DIP horizontal
+and 16-DIP vertical padding with an eight-DIP caption-to-track gap. Keep the full
+1.5× pressed thumb inside that inset, with the native high-contrast fallback.
+Optimization retains exactly three stops, with labels aligned beneath the track.
 
 ## Listening modes
 
@@ -50,10 +124,22 @@ value on release. Preserve the geometry and motion documented in DESIGN.md.
 
 ## Listen on
 
-Place one compact card directly after the batteries and before listening modes
-for a linked phone matching the selected pair. Reuse `Card` and `QuietButton`:
+Show Phone connection only in App Settings for an existing link. Explain that
+Unlink phone removes the link and this version cannot recreate it. Keep device
+preferences and stem shortcuts available without linking. Reserve call controls
+and Listen on for the matching linked pair.
+
+The selected route supplies the main header and battery hero, including independent
+reading ages. Header Connect uses the selected dongle's guarded request when
+appropriate. Collapse dongle-specific controls and diagnostics together; show the
+board picker when selection is ambiguous or missing. Label Bluetooth audio-source
+pairing separately from linking LibrePods. Do not repeat ordinary batteries,
+listening modes or reconnect actions inside the dongle group.
+
+Place the compact card after Connection for a
+linked phone matching the selected pair. Reuse `Card` and `QuietButton`:
 12 DIP card padding, equal destination columns with an 8 DIP gap, and Phone and
-This PC actions with native icons, wrapping 16-DIP labels and 48-DIP minimum
+This PC actions with native icons, wrapping 14-DIP labels and 48-DIP minimum
 height. Keep both actions neutral; neither indicates the current audio owner.
 Reserve a 20-DIP progress slot beside the title so transfer progress does not
 shift the content. Animate it only during an active transfer. Routine pending,
@@ -97,20 +183,32 @@ its requested scan. Inhibit discovery during microphone capture and shutdown.
 
 ## Checks
 
-Find nearby is a collapsed native expander with explicit Start and Stop. Show
-verified signal strength and trend for the selected pair, with last-heard age.
-Dim the retained signal when reports become stale; do not show distance, direction,
-or lost-device claims. Stop the view's search on collapse, navigation, window hide,
-unload, pair change or daemon loss. Opening the card must never start scanning or
-take over audio. Reuse native controls and the existing expander motion in every
-theme, including high contrast and reduced motion.
+Opening Find for a compatible case starts a foreground search using the selected
+pair’s verified earbud identity. Keep Start and Stop available and respect Stop
+until the next visit. Show separate verified signals, trends and last-heard ages
+for the buds and case. Dim stale readings. Release the foreground search when
+the view loses focus, hides, unloads, changes pairs or loses the daemon. Only a
+matched case can be kept awake. Put the optional 24-hour switch, countdown and
+battery cost together. Keep the switch available to turn off a saved preference
+if the match becomes unavailable. Never connect audio or play sounds on opening.
 
-Hardware checks use a collapsed expander and manual Refresh. Show saved per-ear
+Hardware checks use a collapsed expander and load saved data automatically. Show saved per-ear
 results with neutral text and separate device timestamps from the time read.
 Cached flags do not establish a current fault. Keep raw device data in secondary
 details. Confirm sound-producing in-case requests before sending; show the next
 physical action and each ear's new-result progress. Stop waiting only ends host
 observation, so it must not claim to stop the firmware check.
+
+Do not show a blanket missing-audiogram or Experimental warning over a validated
+stored hearing profile. Missing-profile and failed-write handling must reflect
+the actual state; retain backend editing and enrollment guards.
+Keep Apply audiogram directly below the thresholds. Tuning changes use the
+reported thresholds until the user applies a complete, valid audiogram.
+Keep the loaded profile visible while waiting for the Media Assist report.
+When Conversation Boost differs between ears, name the active side and offer
+On or Off for both ears. Compare backups only against a confirmed profile for
+the same pair and, over USB, the same board. Keep read-only Loud Sound
+Reduction reports visible with the switch disabled.
 
 Keep backend behavior, localization, themes and error handling intact. Visual
 tests must use an isolated renderer and must not send commands to AirPods.

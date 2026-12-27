@@ -146,7 +146,7 @@ function Install-NativeAudioDriver([string]$root, [string]$inf) {
     }
 }
 
-function Restore-NativeAudioBindings([string]$root, $bindings, $packages = @(), [string]$checkpoint = '') {
+function Restore-NativeAudioBindings([string]$root, $bindings, $packages = @(), [string]$checkpoint = '', [switch]$PassThru) {
     $present = @(Get-PnpDevice -PresentOnly -ErrorAction Stop | ForEach-Object InstanceId)
     foreach ($device in @($bindings)) {
         if ($device.InstanceId -notin $present) { continue }
@@ -162,6 +162,7 @@ function Restore-NativeAudioBindings([string]$root, $bindings, $packages = @(), 
             Invoke-Tool 'Staging the previous playback driver' @(0, 259, 3010) { pnputil /add-driver $inf }
         }
         Set-NativeAudioBinding $root $device.InstanceId $inf
+        if ($PassThru) { $device.InstanceId }
     }
 }
 
@@ -195,12 +196,12 @@ function Uninstall-NativeAudioDriver([string]$root, [switch]$PreserveBackup) {
     foreach ($oem in Get-DriverPackages 'NTPodsAudio.inf' @('NTPods')) {
         Invoke-Tool 'Removing NTPods playback' @(0, 3010) { pnputil /delete-driver $oem /uninstall /force }
     }
-    Restore-NativeAudioBindings $root $bindings
-    $present = @(Get-PnpDevice -PresentOnly -ErrorAction Stop | ForEach-Object InstanceId)
-    $absent = @($bindings.InstanceId | Where-Object { $_ -notin $present })
-    if ($absent.Count) {
-        Save-NativeAudioJson $pendingPath $absent
-        Write-Warning "The previous playback packages are staged. Reconnect absent AirPods to finish driver selection. Binding backups remain at $path."
+    # A skipped device can reconnect before cleanup without receiving its original driver.
+    $restored = @(Restore-NativeAudioBindings $root $bindings -PassThru)
+    $remaining = @($bindings | Where-Object { $_.InstanceId -notin $restored } | ForEach-Object InstanceId)
+    if ($remaining.Count) {
+        Save-NativeAudioJson $pendingPath $remaining
+        Write-Warning "Some AirPods were disconnected during restore. With those AirPods connected, run restore-playback.ps1 from the extracted Windows ZIP as administrator. Driver backups remain at $path."
         return
     }
     if (Test-Path -LiteralPath $pendingPath) { Remove-Item -LiteralPath $pendingPath -Force }

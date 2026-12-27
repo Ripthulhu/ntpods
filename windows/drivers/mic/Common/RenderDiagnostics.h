@@ -57,8 +57,7 @@ inline void RenderDiagnosticReset(RenderDiagnostics* state, unsigned generation)
 
 inline bool RenderDiagnosticNonzero(const void* data, unsigned length, unsigned frameBytes)
 {
-    if (!data || (frameBytes != 4 && frameBytes != 8) || length % frameBytes ||
-        length / frameBytes > RENDER_PACKET_MAX_BYTES / RENDER_FRAME_BYTES) return false;
+    if (!data || !RenderPacketSizeValid(length, frameBytes)) return false;
     const auto bytes = static_cast<const unsigned char*>(data);
     if (frameBytes == 4) {
         for (unsigned index = 0; index < length; ++index) if (bytes[index]) return true;

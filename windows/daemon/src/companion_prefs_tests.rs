@@ -1,5 +1,212 @@
 use super::*;
 
+#[test]
+fn direct_stem_mapping_is_local_and_bound_to_one_pair() {
+    let fixture = Fixture::new();
+    let mut store = fixture.load();
+    let key = "stem_shortcuts";
+    assert!(!KEYS.contains(&key));
+    assert!(store.local(0, key, json!("native")).is_err());
+    assert!(store.local(1, key, json!("left")).is_err());
+    let saved = store.local(1, key, json!("hearing_aid_left")).unwrap();
+    assert!(store.take_dirty(1).is_empty());
+    assert!(!store.records(1).iter().any(|r| r.key == key));
+    assert!(fixture.load().status(1).records.contains(&saved));
+    assert!(store.get(2, key).is_none());
+    let mut remote = saved.clone();
+    remote.origin = "android".into();
+    remote.value = json!("hearing_aid_right");
+    remote.rev = "0000000000000002".into();
+    assert!(matches!(store.receive(1, remote, true), Ok(Merge::Unsupported)));
+    assert_eq!(store.get(1, key), Some(&saved));
+}
+
+#[test]
+fn stem_defaults_do_not_persist_and_a_saved_opt_out_survives_reload() {
+    use crate::stems::{Assignments, Preference};
+    let fixture = Fixture::new();
+    let mut store = fixture.load();
+    let key = "stem_shortcuts";
+    assert_eq!(store.stem_shortcuts(1), None);
+    store.ensure_device(1).unwrap();
+    store.ensure_device(2).unwrap();
+    assert_eq!(store.stem_shortcuts(1), Some(Preference::Automatic));
+    assert!(store.get(1, key).is_none());
+    store.local(1, key, json!("native")).unwrap();
+    let reloaded = fixture.load();
+    assert_eq!(
+        reloaded.stem_shortcuts(1),
+        Some(Preference::Saved(Assignments::parse("native").unwrap(), 1))
+    );
+    assert_eq!(reloaded.stem_shortcuts(2), Some(Preference::Automatic));
+    std::fs::write(&fixture.path, b"{").unwrap();
+    assert_eq!(fixture.load().stem_shortcuts(1), None);
+}
+
+#[test]
+fn full_store_reports_only_the_uninitialized_pair_as_unavailable() {
+    use crate::stems::Preference;
+    let fixture = Fixture::new();
+    let mut store = fixture.load();
+    let saved = store.local(1, "stem_shortcuts", json!("native")).unwrap();
+    for address in 2..=16 {
+        store.ensure_device(address).unwrap();
+    }
+
+    let rejected = store.status(17);
+    assert_eq!(rejected.device_id, Some(device(17)));
+    assert!(rejected.error.is_some());
+    assert_eq!(store.stem_shortcuts(17), None);
+    assert!(store.status(0).error.is_none());
+    let existing = store.status(1);
+    assert!(existing.error.is_none());
+    assert!(existing.records.contains(&saved));
+    assert!(store.status(2).error.is_none());
+    assert_eq!(store.stem_shortcuts(2), Some(Preference::Automatic));
+}
+
+#[test]
+fn failed_first_save_blocks_automatic_stems_until_the_pair_is_persisted() {
+    use crate::stems::Preference;
+    let fixture = Fixture::new();
+    let mut store = fixture.load();
+    store.ensure_device(1).unwrap();
+    let blocked = fixture.directory.join("blocked");
+    std::fs::write(&blocked, b"not a directory").unwrap();
+    store.storage = Some(blocked.join("preferences.json"));
+
+    let failed = store.status(2);
+    assert_eq!(failed.device_id, Some(device(2)));
+    assert!(failed.error.is_some());
+    assert_eq!(store.stem_shortcuts(2), None);
+    assert!(store.status(1).error.is_none());
+    assert_eq!(store.stem_shortcuts(1), Some(Preference::Automatic));
+
+    store.storage = Some(fixture.path.clone());
+    assert!(store.status(2).error.is_none());
+    assert_eq!(fixture.load().stem_shortcuts(2), Some(Preference::Automatic));
+}
+
+#[test]
+fn legacy_playback_commands_save_only_the_selected_pair_and_keep_failed_writes_inactive() {
+    let fixture = Fixture::new();
+    let ctx = Ctx::for_test();
+    *ctx.companion_preferences.lock().unwrap() = fixture.load();
+    ctx.mac.store(2, std::sync::atomic::Ordering::Release);
+    let send = |line| crate::apply_command(&ctx, ntpods_ipc::from_line(line).unwrap());
+    send(r#"{"cmd":"set_auto_pause","on":false}"#);
+    send(r#"{"cmd":"set_conversation_volume","percent":0}"#);
+    assert!(
+        ntpods_ipc::from_line::<Command>(r#"{"cmd":"set_conversation_volume","percent":101}"#)
+            .is_none()
+    );
+    let saved = fixture.load();
+    assert_eq!(saved.get(2, "host_auto_pause").unwrap().value, json!(false));
+    assert_eq!(
+        saved.get(2, "conversation_policy").unwrap().value,
+        json!(ConversationPolicy::from_legacy(0))
+    );
+    assert_eq!(ctx.auto_pause.lock().unwrap().permission(true), None);
+    assert_eq!(ctx.state.lock().unwrap().conversation_volume, 0);
+
+    let blocked = fixture.directory.join("blocked");
+    std::fs::write(&blocked, b"not a directory").unwrap();
+    ctx.companion_preferences.lock().unwrap().storage = Some(blocked.join("preferences.json"));
+    send(r#"{"cmd":"set_auto_pause","on":true}"#);
+    send(r#"{"cmd":"set_conversation_volume","percent":100}"#);
+    assert_eq!(ctx.auto_pause.lock().unwrap().permission(true), None);
+    assert!(!ctx.state.lock().unwrap().auto_pause);
+    assert_eq!(ctx.state.lock().unwrap().conversation_volume, 0);
+    assert_eq!(fixture.load().records(2), saved.records(2));
+}
+
+#[test]
+fn usb_pair_changes_restore_native_playback_policy_without_reselecting_native() {
+    use ntpods_ipc::DongleState;
+    let fixture = Fixture::new();
+    let ctx = Ctx::for_test();
+    *ctx.companion_preferences.lock().unwrap() = fixture.load();
+    ctx.mac.store(2, std::sync::atomic::Ordering::Release);
+    crate::apply_command(&ctx, Command::SetAutoPause { on: true });
+    crate::apply_command(&ctx, Command::SetConversationVolume { percent: 15 });
+    let permission = || ctx.auto_pause.lock().unwrap().permission(true);
+    let native = permission().unwrap();
+    let usb = DongleState {
+        present: true,
+        selected: true,
+        session: 1,
+        capabilities: 512,
+        paired_device_id: Some("001122334455".into()),
+        ..Default::default()
+    };
+    let publish = |d| crate::dongle::publish(&ctx, d, false, &None);
+    publish(usb.clone());
+    let first_usb = permission().unwrap();
+    assert_ne!(first_usb, native, "switching enabled pairs revokes permission");
+    assert_eq!(ctx.state.lock().unwrap().conversation_volume, 25);
+    publish(DongleState {
+        generation: 1,
+        ..usb.clone()
+    });
+    assert_eq!(permission(), Some(first_usb), "same pair retains permission");
+    crate::apply_command(&ctx, Command::SetAutoPause { on: false });
+    crate::apply_command(&ctx, Command::SetConversationVolume { percent: 100 });
+    let saved = fixture.load();
+    let address = 0x001122334455;
+    assert_eq!(saved.get(address, "host_auto_pause").unwrap().value, json!(false));
+    assert_eq!(
+        saved.get(address, "conversation_policy").unwrap().value,
+        json!(ConversationPolicy::from_legacy(100))
+    );
+
+    publish(DongleState::default());
+    assert_eq!(ctx.mac(), 2);
+    assert_ne!(permission().unwrap(), native);
+    assert!(ctx.state.lock().unwrap().auto_pause);
+    assert_eq!(ctx.state.lock().unwrap().conversation_volume, 15);
+    publish(usb);
+    assert_eq!(permission(), None);
+    assert!(!ctx.state.lock().unwrap().auto_pause);
+    assert_eq!(ctx.state.lock().unwrap().conversation_volume, 100);
+    publish(DongleState::default());
+    assert!(permission().is_some());
+    assert_eq!(ctx.state.lock().unwrap().conversation_volume, 15);
+
+    publish(DongleState { ambiguous: true, ..Default::default() });
+    assert_eq!(permission(), None);
+    assert_eq!(ctx.state.lock().unwrap().conversation_volume, 25);
+}
+
+#[test]
+fn call_preferences_and_local_consent_bind_the_selected_dongle_pair() {
+    use std::sync::atomic::Ordering;
+    let fixture = Fixture::new();
+    let ctx = Ctx::for_test();
+    *ctx.companion_preferences.lock().unwrap() = fixture.load();
+    ctx.mac.store(2,Ordering::Release);
+    {
+        let mut state = ctx.state.lock().unwrap();
+        state.dongle = ntpods_ipc::DongleState {
+            present: true, selected: true, session: 1, capabilities: 512,
+            paired_device_id: Some("001122334455".into()), ..Default::default()
+        };
+    }
+    let address = 0x001122334455;
+    assert_eq!(selected_address(&ctx),Some(address));
+    assert!(apply_local(&ctx,&Command::CompanionSetPreference {
+        key:"call_takeover_enabled".into(), value:json!(true), device_id:Some("001122334455".into()), request_id:1,
+    }));
+    assert_eq!(value(&ctx,"call_takeover_enabled"),Some(json!(true)));
+    assert!(ctx.companion_preferences.lock().unwrap().get(2,"call_takeover_enabled").is_none());
+    assert!(apply_local(&ctx,&Command::CompanionCallConsent { enabled:true, device_id:"001122334455".into(),request_id:2 }));
+    assert!(ctx.companion_preferences.lock().unwrap().consent());
+    ctx.state.lock().unwrap().dongle.ambiguous=true;
+    assert!(selected_address(&ctx).is_none());
+    apply_local(&ctx,&Command::CompanionCallConsent { enabled:false,device_id:"001122334455".into(),request_id:3 });
+    assert!(ctx.companion_preferences.lock().unwrap().consent());
+    assert_eq!(value(&ctx,"call_takeover_enabled"),None);
+}
+
 struct Fixture {
     directory: PathBuf,
     path: PathBuf,
@@ -29,6 +236,27 @@ impl Drop for Fixture {
         let _ = std::fs::remove_file(self.directory.join("blocked"));
         let _ = std::fs::remove_dir(&self.directory);
     }
+}
+
+#[test]
+fn selected_dongle_persists_locally_without_changing_or_exporting_shared_preferences() {
+    let fixture = Fixture::new();
+    let mut store = fixture.load();
+    let records = store.records(0);
+    assert_eq!(store.selected_dongle(), None);
+    store.set_selected_dongle("BOARD-A").unwrap();
+    let loaded = fixture.load();
+    assert_eq!(loaded.selected_dongle(), Some("BOARD-A"));
+    assert_eq!(loaded.records(0), records);
+    assert!(!KEYS.contains(&"selected_dongle"));
+    assert!(store.set_selected_dongle("not a serial").is_err());
+    assert_eq!(store.selected_dongle(), Some("BOARD-A"));
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&fixture.path).unwrap()).unwrap();
+    saved["selected_dongle"] = json!("bad serial");
+    std::fs::write(&fixture.path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    let invalid = fixture.load();
+    assert!(invalid.error.is_some());
+    assert_eq!(invalid.selected_dongle(), None);
 }
 
 #[test]
@@ -104,6 +332,27 @@ fn desired_choices_round_trip_without_inventing_confirmed_values() {
     assert!(from_control(22, 0x0100).is_none());
     assert!(from_control(64, 101).is_none());
     assert!(from_control(0xff, 1).is_none());
+}
+
+#[test]
+fn hold_choices_use_primary_action_values_and_preserve_left_right_wire_order() {
+    for (left, right, raw) in [
+        ("listening", "assistant", 0x0501),
+        ("assistant", "listening", 0x0105),
+        ("listening", "listening", 0x0505),
+        ("assistant", "assistant", 0x0101),
+    ] {
+        let saved = json!({"left":left,"right":right});
+        assert_eq!(
+            to_control("desired_hold_actions", &saved),
+            Some((0x16, Some(raw)))
+        );
+        assert_eq!(
+            from_control(0x16, raw),
+            Some(("desired_hold_actions", saved))
+        );
+    }
+    assert!(from_control(0x16, 0x01050501).is_none());
 }
 
 #[test]

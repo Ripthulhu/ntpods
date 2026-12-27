@@ -1,9 +1,8 @@
 # AACP control commands
 
-The catalog records identifiers extracted from Apple's Bluetooth stack (build
-23B5044l). Some are unimplemented or have unverified values. The
-[Windows protocol reference](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#setting-values-and-confirmation)
-lists NTPods' accepted controls, model gates and confirmation behavior.
+These identifiers come from Apple's Bluetooth stack (build 23B5044l).
+Some values remain unverified. Check the [Windows setting rules](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#setting-values-and-confirmation)
+for supported writes, model checks and confirmation.
 
 Control packets are eleven bytes:
 
@@ -21,16 +20,17 @@ settings or paired state fields.
 | `0x05` | Button Send Mode | One byte; logged as "Set Button Send Mode: %d", meaning unverified. |
 | `0x06` | Owns connection | `0x01` = own, `0x00` = doesn't own. |
 | `0x0A` | Ear Detection | `0x02` = enabled, `0x01` = disabled; unlike the other boolean controls. |
+| `0x0B` | Receiver buffer target | Four little-endian bytes in milliseconds. [Tahoe's gaming transition](research/MACOS-AUDIO-CAPTURE-2026-10-12.md#working-gaming-transition) used 60 and 150 ms. This target does not measure end-to-end delay. |
+| `0x0D` | ListeningMode | 1 = Off, 2 = noise cancellation, 3 = transparency, 4 = adaptive. |
 | `0x12` | VoiceTrigger for Siri | `0x01` = enabled, `0x02` = disabled. |
 | `0x14` | SingleClickMode | One byte; values unverified. |
 | `0x15` | DoubleClickMode | One byte; values unverified. |
-| `0x16` | ClickHoldMode | Right byte, then left byte; `0x01` = Noise control, `0x05` = Siri. |
+| `0x16` | ClickHoldMode | Right byte, then left byte; `0x01` = Siri/Assistant, `0x05` = Noise control. See [primary evidence](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md#hold-action-evidence). |
 | `0x17` | DoubleClickInterval | `0x00` = Default, `0x01` = Slower, `0x02` = Slowest. |
-| `0x18` | ClickHoldInterval | 0x00 = Default, `0x01` = Slower, `0x02` = Slowest. |
+| `0x18` | ClickHoldInterval | `0x00` = Default, `0x01` = Slower, `0x02` = Slowest. |
 | `0x1A` | ListeningModeConfigs | Bitmask, Off mode = `0x01`, ANC=`0x02`, Transparency = `0x04`, Adaptive = `0x08`. |
 | `0x1B` | OneBudANCMode | `0x01` = enabled, `0x02` = disabled |
 | `0x1C` | CrownRotationDirection | `0x01` = reversed, `0x02` = default. |
-| `0x0D` | ListeningMode | 1 = Off, 2 = noise cancellation, 3 = transparency, 4 = adaptive. |
 | `0x1E` | AutoAnswerMode | One byte; values unverified. |
 | `0x1F` | Chime Volume | First byte 0–100, second byte `0x50` in LibrePods' Android rewrite writer. |
 | `0x20` | Connect Automatically | `0x01` = enabled, `0x02` = disabled. |
@@ -43,15 +43,15 @@ settings or paired state fields.
 | `0x29` | SSL | One byte; values unverified. |
 | `0x2C` | Hearing Aid Enrolled and Hearing Aid Enabled | Enrolled byte, then enabled byte; `0x01` = enabled, `0x02` = disabled |
 | `0x2E` | AutoANC Strength | 0 to 100. |
-| `0x2F` | HPS Gain Swipe (swipe to adjust amplification) | One byte; values unverified. |
-| `0x30` | HRM enable/disable state | One byte; values unverified. |
+| `0x2F` | Hearing Aid amplification swipe (HPS Gain Swipe) | `0x01` on, `0x02` off. Requires Hearing Aid and a valid gesture report from a supported pair. Independent of playback volume. |
+| `0x30` | HRM state | The [native startup sequence](../windows/daemon/src/aap.rs) uses `0x01`. This alone does not establish a live stream. |
 | `0x31` | In Case Tone config | `0x01` = enabled, `0x02` = disabled |
 | `0x32` | Siri Multitone config | One byte; values unverified. |
 | `0x33` | Hearing Assist config | `0x01` = enabled, `0x02` = disabled |
 | `0x34` | Allow Off Option for Listening Mode config | `0x01` = enabled, `0x02` = disabled |
 | `0x35` | Sleep Detection config | `0x01` = enabled, `0x02` = disabled |
 | `0x36` | Allow Auto Connect | `0x01` = allow, `0x02` = disallow |
-| `0x37` | PPE Toggle config | One byte; values unverified. |
+| `0x37` | EN 352 Protection (PPE Toggle) | Pro 3 uses `0x01` on and `0x02` off after a valid report. USB requires the extended snapshot from the selected pair. A sent request can remain unconfirmed. |
 | `0x38` | Personal Protective Equipment Cap Level config | One byte; values unverified. |
 | `0x39` | Raw Gestures config | Bitmask, single press = `0x01`, double press = `0x02`, triple press = `0x04`, long press = `0x08`. |
 | `0x3A` | Temporary Pairing Config | `0x01` = Temporary, `0x02` = Permanent |

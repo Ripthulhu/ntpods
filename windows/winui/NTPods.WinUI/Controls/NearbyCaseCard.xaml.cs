@@ -60,6 +60,11 @@ public sealed partial class NearbyCaseCard : UserControl
         Update(_snapshot);
     }
 
+    internal void StopActiveRead()
+    {
+        if (_presentation.Busy) _ = StopAsync();
+    }
+
     public async Task<bool> StopAsync()
     {
         _presentation.Cancel();
@@ -99,8 +104,6 @@ public sealed partial class NearbyCaseCard : UserControl
     }
 
     private async void Read_Click(object sender, RoutedEventArgs args) => await ReadInformationAsync();
-
-    private async void Panel_Collapsed(Expander sender, ExpanderCollapsedEventArgs args) => await StopAsync();
 
     private void Render()
     {

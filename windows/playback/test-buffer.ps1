@@ -2,7 +2,7 @@
 [CmdletBinding(DefaultParameterSetName = 'Trial')]
 param(
     [Parameter(Mandatory, ParameterSetName = 'Trial')]
-    [ValidateSet(60, 80, 100, 120, 140)] [int]$TargetMs,
+    [ValidateSet(15, 30, 60, 80, 100, 120, 140)] [int]$TargetMs,
     [Parameter(Mandatory, ParameterSetName = 'Trial')]
     [ValidateSet(80, 100, 120, 140, 150, 300, 500)] [int]$RestoreMs,
     [Parameter(Mandatory, ParameterSetName = 'SelfTest')] [switch]$SelfTest
@@ -27,8 +27,10 @@ function Read-State($reader, [int]$timeout = 75000) {
 }
 
 if ($SelfTest) {
-    $command = Trial-Command 60 500 | ConvertFrom-Json
-    if ($command.cmd -ne 'set_playback_buffer' -or $command.target_ms -ne 60 -or $command.restore_ms -ne 500) { throw 'Command encoding failed.' }
+    foreach ($target in 15, 30, 60, 80, 100, 120, 140) {
+        $command = Trial-Command $target 500 | ConvertFrom-Json
+        if ($command.cmd -ne 'set_playback_buffer' -or $command.target_ms -ne $target -or $command.restore_ms -ne 500) { throw 'Command encoding failed.' }
+    }
     $rejected = $false
     try { $null = Trial-Command 140 100 } catch { $rejected = $true }
     if (-not $rejected) { throw 'Invalid restore value accepted.' }
@@ -60,6 +62,7 @@ try {
         throw 'Start audio through the updated NTPods driver and wait for an earbud delay report.'
     }
     Write-Output ('Earbud-reported delay: {0:0.0} ms' -f ($state.playback_delay_tenths_ms / 10.0))
+    if ($TargetMs -lt 60) { Write-Output 'This experimental receiver target uses a 60 ms Bluetooth flush timeout.' }
     Write-Output "Trying $TargetMs ms, then restoring $RestoreMs ms. Playback briefly restarts when the Bluetooth timeout changes."
     $writer.WriteLine($command)
     $sent = $true

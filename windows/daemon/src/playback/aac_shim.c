@@ -9,7 +9,7 @@
 #define AAC_SAMPLES 1024
 #define AAC_PCM_BYTES (AAC_SAMPLES * 4)
 #define AAC_F32_PCM_BYTES (AAC_SAMPLES * 8)
-#define AAC_MAX_AU 1357
+#define AAC_MAX_AU 1353
 #define AAC_MAX_CONFIG 64
 
 typedef struct {
@@ -44,9 +44,13 @@ void *ntpods_aac_open_at(uint32_t bitrate) {
     ctx->sample_fmt = AV_SAMPLE_FMT_FLTP;
     ctx->time_base = (AVRational){1, 48000};
     av_channel_layout_default(&ctx->ch_layout, 2);
-    // Reserve END/alignment and LATM framing inside the negotiated ceiling.
-    ctx->bit_rate = bitrate - 3400;
-    encoder->max_au = (int)((uint64_t)bitrate * AAC_SAMPLES / (48000 * 8)) - 8;
+    // LATM uses 45 fixed bits, one final length byte and one byte per full 255 AU bytes.
+    const int budget = (int)(bitrate * AAC_SAMPLES / (48000 * 8));
+    int limit = budget - 7;
+    while (limit + 7 + limit / 255 > budget) --limit;
+    encoder->max_au = limit;
+    // Leave one byte for the AAC END element and alignment before LATM wrapping.
+    ctx->bit_rate = (limit - 1) * 8 * ctx->sample_rate / AAC_SAMPLES;
     ctx->bit_rate_tolerance = 0;
     ctx->profile = AV_PROFILE_MPEG2_AAC_LOW;
     ctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;

@@ -32,8 +32,8 @@ Environment:
 
 //
 // The first ULONG counts packets filled by the capture engine, including silence.
-// If the output buffer holds 8 bytes, a second ULONG reports running capture
-// streams; the original 4-byte result is retained for older callers.
+// With room for 8 bytes the second ULONG reports running capture streams.
+// With room for 12 bytes the third ULONG identifies the capture generation.
 // Value (precomputed): 0x00226004.
 //   CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_READ_DATA)
 //
@@ -44,6 +44,11 @@ Environment:
 // Value: 0x0022A008.
 #define IOCTL_NTPODS_MIC_FLUSH \
     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_WRITE_DATA)
+
+// A capture generation ULONG followed by the same PCM as WRITE_PCM.
+// Stale PCM is discarded on a capture restart without closing the feeder.
+#define IOCTL_NTPODS_MIC_WRITE_PCM_FOR_CAPTURE \
+    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x803, METHOD_BUFFERED, FILE_WRITE_DATA)
 
 EXTERN_C_START
 
@@ -60,9 +65,9 @@ MicPipeInit(
 
 //
 // Create the control device (\Device\NTPodsMic + \DosDevices\NTPodsMic)
-// that exposes the PCM IOCTLs. Returns success if it already exists.
-// Device add tolerates failure; the capture endpoint then produces silence.
+// that exposes the PCM IOCTLs. Capture cannot start without its producer path.
 //
+_Must_inspect_result_
 NTSTATUS
 MicPipeCreateControlDevice(
     _In_ WDFDEVICE Parent

@@ -8,7 +8,7 @@
 
     <!-- Installer shortcuts and startup entries depend on this executable name. -->
     <AssemblyName>ntpods-winui</AssemblyName>
-    <Version>0.1.26</Version>
+    <Version>0.3.0</Version>
 
     <Platforms>x64</Platforms>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
@@ -70,6 +70,12 @@
     </Content>
     <!-- Include new artwork without maintaining a second file list. -->
     <Content Include="Assets\*.png">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="Assets\Fonts\*">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="Assets\SpatialRoom\*.html;Assets\SpatialRoom\*.js;Assets\SpatialRoom\*.css">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
     <Content Include="Assets\pairing_spin.mp4">

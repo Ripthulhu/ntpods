@@ -6,19 +6,29 @@ constexpr int RenderVolumeMaximum = 0;
 constexpr unsigned RenderVolumeStep = 32768;
 constexpr unsigned RenderVolumeLevelChanged = 1;
 constexpr unsigned RenderVolumeMuteChanged = 2;
+constexpr unsigned RenderVolumeNotifyRemote = 4;
 
 struct RenderVolumeState {
     int Level = RenderVolumeMinimum;
     bool Muted = false;
     bool Initialized = false;
     bool Subscribed = false;
+    bool PendingHostLevel = false;
 };
 
 inline unsigned RenderAssignVolume(RenderVolumeState* state, int level, bool remote)
 {
     if (level < RenderVolumeMinimum) level = RenderVolumeMinimum;
     if (level > RenderVolumeMaximum) level = RenderVolumeMaximum;
-    if (remote) state->Initialized = true;
+    if (remote && !state->Initialized) {
+        state->Initialized = true;
+        // The first SET may be a Windows cache, even after a phone handoff.
+        const bool keepQuiet = state->Muted || (state->PendingHostLevel && level > state->Level);
+        state->PendingHostLevel = false;
+        if (keepQuiet && level != RenderVolumeMinimum) return RenderVolumeNotifyRemote;
+    }
+    // A host can explicitly choose the remembered level, including startup silence.
+    if (!remote && !state->Initialized) state->PendingHostLevel = true;
     if (level == state->Level) return 0;
     const auto previousLevel = state->Level;
     const auto previousMute = state->Muted;
@@ -45,6 +55,7 @@ inline void RenderVolumeDisconnect(RenderVolumeState* state)
 {
     state->Initialized = false;
     state->Subscribed = false;
+    state->PendingHostLevel = false;
 }
 
 inline bool RenderVolumeSilent(const RenderVolumeState* state)

@@ -26,8 +26,28 @@ impl LinkBudget {
         }
     }
 
-    pub fn current(&self) -> Option<u32> {
+    #[cfg(test)]
+    fn current(&self) -> Option<u32> {
         self.current
+    }
+
+    pub fn prepare_encoder(
+        &mut self,
+        mode: Mode,
+        bitrate: u32,
+        variable: bool,
+        reusable: bool,
+        read: impl FnOnce() -> io::Result<bool>,
+        replace: impl FnOnce(Option<u32>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let previous = self.current;
+        let budget = self.refresh(mode, bitrate, variable, read);
+        // A fresh worker or one parked on silence can keep its history only
+        // while the per-frame limit still matches its startup arguments.
+        if !reusable || budget != previous {
+            replace(budget)?;
+        }
+        Ok(())
     }
 
     pub fn refresh(
@@ -75,6 +95,38 @@ impl LinkBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parked_and_recovery_starts_refresh_the_budget_before_reusing_or_replacing() {
+        for parked in [true, false] {
+            let mut link = LinkBudget::new(true, None);
+            let mut worker = None;
+            for (band, expected, changed) in [
+                (Some(true), Some(174), true),
+                (None, Some(174), false),
+                (Some(true), Some(174), false),
+                (Some(false), None, true),
+                (None, None, false),
+            ] {
+                let mut replaced = false;
+                link.prepare_encoder(
+                    Mode::Eld,
+                    256_000,
+                    true,
+                    parked,
+                    || band.ok_or_else(|| io::ErrorKind::WouldBlock.into()),
+                    |budget| {
+                        replaced = true;
+                        worker = budget;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(worker, expected);
+                assert_eq!(replaced, !parked || changed);
+            }
+        }
+    }
 
     #[test]
     fn saved_policies_only_apply_to_variable_eld_and_off_restores_the_budget() {

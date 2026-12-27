@@ -8,7 +8,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Media;
-using Windows.Graphics;
+using Windows.System;
 using Windows.UI.ViewManagement;
 
 namespace NTPods.WinUI;
@@ -21,9 +21,9 @@ public sealed partial class MainWindow : Window
     private bool _entrancePending;
     private bool _closed;
     private bool _showingSettings;
+    private bool _windowActive;
     private int _navigationVersion;
-    private ulong? _companionQueriedEpoch;
-    private XamlRoot? _sizingRoot;
+    private (ulong Epoch, string DeviceId, bool Dongle)? _companionQuery;
 
     public MainWindow(DaemonClient client)
     {
@@ -32,15 +32,12 @@ public sealed partial class MainWindow : Window
         ElementCompositionPreview.GetElementVisual(SettingsView).Opacity = 0;
         DevicePageView.GettingFocus += (_, args) => { if (_showingSettings) args.TryCancel(); };
         SettingsView.GettingFocus += (_, args) => { if (!_showingSettings) args.TryCancel(); };
+        BackButton.KeyboardAccelerators.Add(new() { Key = VirtualKey.Left, Modifiers = VirtualKeyModifiers.Menu, ScopeOwner = SettingsView });
+        BackButton.KeyboardAccelerators.Add(new() { Key = VirtualKey.GoBack, ScopeOwner = SettingsView });
 
+        WindowDisplay.Observe(this, RootGrid, () => FitWindow());
         RootGrid.Loaded += (_, _) =>
         {
-            if (_sizingRoot is null)
-            {
-                _sizingRoot = RootGrid.XamlRoot;
-                if (_sizingRoot is not null) _sizingRoot.Changed += OnRootChanged;
-            }
-            EnforceMinimumSize();
             if (_entrancePending && AppWindow.IsVisible) AnimateEntrance();
         };
         if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041))
@@ -49,7 +46,7 @@ public sealed partial class MainWindow : Window
         {
             _closed = true;
             DevicePageView.StopNearbyFinder();
-            if (_sizingRoot is not null) _sizingRoot.Changed -= OnRootChanged;
+            DevicePageView.StopEditing();
             FinishEntrance();
             FinishNavigation();
             if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041))
@@ -62,6 +59,7 @@ public sealed partial class MainWindow : Window
         DevicePageView.SettingsRequested += () => ShowSettings(true);
         InitializePairing();
         SettingsPageView.Client = _client;
+        SettingsPageView.SetCompanionSession(_client.SessionEpoch, _client.IsReady);
         DevicePageView.SetDaemonReady(_client.IsReady);
 
         // The settings theme picker owns the choice; the window root owns the theme.
@@ -76,16 +74,24 @@ public sealed partial class MainWindow : Window
         SettingsPageView.ExperimentalVisibilityChanged += () => DevicePageView.RefreshExperimentalVisibility();
         SettingsPageView.InitExperimentalSetting();
 
-        AppWindow.Resize(new SizeInt32(820, 880));
+        FitWindow(opening: true);
         ApplyTitleBarTheme();
+        Activated += (_, args) =>
+        {
+            _windowActive = args.WindowActivationState != WindowActivationState.Deactivated;
+            RefreshDeviceWindow();
+        };
         AppWindow.Changed += (sender, e) =>
         {
+            if (e.DidVisibilityChange || e.DidSizeChange || e.DidPresenterChange) RefreshDeviceWindow();
             if (e.DidVisibilityChange && !sender.IsVisible)
             {
                 DevicePageView.CancelShortcutCapture();
                 DevicePageView.StopNearbyFinder();
+                DevicePageView.StopEditing();
             }
-            if (e.DidSizeChange) EnforceMinimumSize();
+            if (e.DidVisibilityChange && sender.IsVisible) FitWindow();
+            else if (e.DidSizeChange) FitWindow(minimumOnly: true);
         };
         TrySetWindowIcon();
 
@@ -107,18 +113,22 @@ public sealed partial class MainWindow : Window
         _client.CommandResultReceived += OnCompanionResult;
     }
 
-    private void OnRootChanged(XamlRoot sender, XamlRootChangedEventArgs args) => EnforceMinimumSize();
-
-    private void EnforceMinimumSize()
+    private void FitWindow(bool opening = false, bool minimumOnly = false)
     {
-        if (_closed || _sizingRoot is null) return;
+        if (_closed || AppWindow.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Restored }) return;
         var size = AppWindow.Size;
         var client = AppWindow.ClientSize;
-        var work = DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Nearest).WorkArea;
-        var minimum = WindowSizing.Minimum(_sizingRoot.RasterizationScale,
-            size.Width - client.Width, size.Height - client.Height, work.Width, work.Height);
-        if (size.Width < minimum.Width || size.Height < minimum.Height)
-            AppWindow.Resize(new SizeInt32(Math.Max(size.Width, minimum.Width), Math.Max(size.Height, minimum.Height)));
+        var work = WindowDisplay.WorkArea(DisplayArea.GetFromWindowId(AppWindow.Id, DisplayAreaFallback.Nearest));
+        if (work.Width <= 0 || work.Height <= 0) return;
+        var minimum = WindowSizing.Minimum(WindowDisplay.Scale(this), client.Width > 0 ? size.Width - client.Width : 0,
+            client.Height > 0 ? size.Height - client.Height : 0, work.Width, work.Height);
+        // Leave ordinary user resizes alone. Apply the full work-area bounds at launch and on display changes.
+        if (minimumOnly && size.Width >= minimum.Width && size.Height >= minimum.Height) return;
+        var position = AppWindow.Position;
+        var bounds = WindowSizing.Fit(position.X, position.Y,
+            Math.Max(opening ? 820 : size.Width, minimum.Width), Math.Max(opening ? 880 : size.Height, minimum.Height),
+            work.X, work.Y, work.Width, work.Height);
+        WindowDisplay.Place(AppWindow, bounds.X, bounds.Y, bounds.Width, bounds.Height);
     }
 
     private void ApplyTitleBarTheme()
@@ -210,6 +220,7 @@ public sealed partial class MainWindow : Window
             StopPairing();
             DevicePageView.StopHeadTracking();
             DevicePageView.StopNearbyFinder();
+            DevicePageView.StopEditing();
         }
         else UpdatePairingAvailability();
         Title = closing ? Localize.Get("Shutdown.Closing") : "NTPods";
@@ -241,6 +252,7 @@ public sealed partial class MainWindow : Window
         args.Cancel = true;   // Keep the tray client alive when the window closes.
         DevicePageView.StopHeadTracking();
         DevicePageView.StopNearbyFinder();
+        DevicePageView.StopEditing();
         FinishEntrance();
         FinishNavigation();
         AppWindow.Hide();
@@ -248,15 +260,25 @@ public sealed partial class MainWindow : Window
 
     // ---- Navigation --------------------------------------------------------
 
+    private void RefreshDeviceWindow()
+    {
+        bool visible = !_closed && !_showingSettings && AppWindow.IsVisible &&
+            AppWindow.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Minimized };
+        DevicePageView.SetFinderWindowActive(visible && _windowActive);
+        DevicePageView.SetRoomWindowVisible(visible);
+    }
+
     private void ShowSettings(bool settings)
     {
         if (_showingSettings == settings) return;
         _showingSettings = settings;
+        RefreshDeviceWindow();
         UpdatePairingAvailability();
         if (settings)
         {
             DevicePageView.StopHeadTracking();
             DevicePageView.StopNearbyFinder();
+            DevicePageView.StopEditing();
         }
         DevicePageView.IsHitTestVisible = !settings;
         SettingsView.IsHitTestVisible = settings;
@@ -310,12 +332,16 @@ public sealed partial class MainWindow : Window
 
     // ---- Daemon events (marshalled to the UI thread) -----------------------
 
-    private void OnSnapshot(Snapshot s) =>
+    private void OnSnapshot(Snapshot s)
+    {
+        ulong epoch = _client.SessionEpoch;
         DispatcherQueue.TryEnqueue(() =>
         {
+            if (_closed || epoch != _client.SessionEpoch) return;
             _lastSnapshot = s;
             RenderSnapshot(s);
         });
+    }
 
     // Language changes also refresh strings set from the last snapshot.
     private void RenderSnapshot(Snapshot s)
@@ -369,7 +395,11 @@ public sealed partial class MainWindow : Window
             string reason = _closed ? "closed" : epoch != _client.SessionEpoch ? "epoch" : !ready ? "offline" : "accepted";
             CompanionUiTrace.Write("status_dispatch", new { epoch, current_epoch = _client.SessionEpoch, ready, closed = _closed, reason,
                 phase = CompanionUiTrace.Phase(status.Phase) });
-            if (reason == "accepted") DevicePageView.UpdateCompanionStatus(status, receivedAt);
+            if (reason == "accepted")
+            {
+                DevicePageView.UpdateCompanionStatus(status, receivedAt);
+                SettingsPageView.UpdateCompanionStatus(status);
+            }
         });
         if (!queued) CompanionUiTrace.Write("status_queue_failed", new { epoch });
     }
@@ -411,7 +441,7 @@ public sealed partial class MainWindow : Window
 
     private void OnCompanionResult(DaemonEvent.CommandResult result)
     {
-        if (result.Command is not ("companion_switch" or "companion_set_preference" or "companion_call_consent")) return;
+        if (result.Command is not ("companion_switch" or "companion_set_preference" or "companion_call_consent" or "companion_forget")) return;
         ulong epoch = _client.SessionEpoch;
         CompanionUiTrace.Write("result_callback", new { epoch, request_id = result.RequestId });
         bool queued = DispatcherQueue.TryEnqueue(() =>
@@ -420,7 +450,11 @@ public sealed partial class MainWindow : Window
             string reason = _closed ? "closed" : epoch != _client.SessionEpoch ? "epoch" : !ready ? "offline" : "accepted";
             CompanionUiTrace.Write("result_dispatch", new { epoch, current_epoch = _client.SessionEpoch, ready, closed = _closed, reason,
                 request_id = result.RequestId });
-            if (reason == "accepted") DevicePageView.CompleteCompanion(result, epoch);
+            if (reason == "accepted")
+            {
+                DevicePageView.CompleteCompanion(result, epoch);
+                SettingsPageView.CompleteCompanion(result, epoch);
+            }
         });
         if (!queued) CompanionUiTrace.Write("result_queue_failed", new { epoch, request_id = result.RequestId });
     }
@@ -434,13 +468,19 @@ public sealed partial class MainWindow : Window
             bool ready = connected && _client.IsReady;
             DevicePageView.SetDaemonReady(ready);
             DevicePageView.SetCompanionSession(epoch, ready);
+            SettingsPageView.SetCompanionSession(epoch, ready);
             if (!ready)
             {
-                _companionQueriedEpoch = null;
+                _companionQuery = null;
                 DevicePageView.ShowWaitingForDaemon();
             }
-            else if (_companionQueriedEpoch != epoch && _client.RequestCompanionStatus())
-                _companionQueriedEpoch = epoch;
+            else if (_lastSnapshot is { } snapshot)
+            {
+                // A new native pair or a change of receiver can reuse the same daemon session.
+                var target = (epoch, Controls.CompanionControls.SelectedDeviceId(snapshot),
+                    snapshot.Dongle.Attached);
+                if (_companionQuery != target && _client.RequestCompanionStatus()) _companionQuery = target;
+            }
         });
     }
 }

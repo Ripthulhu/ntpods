@@ -347,6 +347,11 @@ static void quiet_float_roundtrip(int pulsed, int s16_silence) {
 
 static void peak_and_speed(uint32_t bitrate, int verbose) {
     AacEnc *encoder = fixture(bitrate);
+    const int budget = (int)(bitrate * AAC_SAMPLES / (48000 * 8));
+    const int limit = encoder->max_au;
+    assert(limit <= AAC_MAX_AU);
+    assert(limit + 7 + limit / 255 <= budget);
+    assert(limit + 1 + 7 + (limit + 1) / 255 > budget);
     uint32_t random = 0x194838;
     uint8_t pcm[AAC_PCM_BYTES], output[AAC_MAX_AU];
     int peak = 0, packets = 0;
@@ -365,6 +370,7 @@ static void peak_and_speed(uint32_t bitrate, int verbose) {
         assert(ntpods_aac_write(encoder, pcm, sizeof(pcm)) == 0);
         int size;
         while ((size = ntpods_aac_read(encoder, output, sizeof(output))) > 0) {
+            assert(size + 7 + size / 255 <= budget);
             if (size > peak) peak = size;
             packets++;
         }

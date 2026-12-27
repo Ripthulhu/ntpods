@@ -1,10 +1,11 @@
 //! Hearing profiles and saved diagnostics over USB, isolated from the native session.
+use crate::dongle_protocol::spec::{cached_slot, control::capability, feature};
 use crate::{
-    aap, device_models,
+    aap, accommodations_control, device_models,
     dongle_rpc::{Cached, Session},
     hardware_check, hardware_diagnostics, hearing, hearing_metadata, Ctx,
 };
-use ntpods_ipc::{Command, DongleHealthState, DongleState, Event, Snapshot};
+use ntpods_ipc::{Command, DongleHealthState, DongleState, Equalizer, Event, Snapshot};
 use std::collections::BTreeMap;
 use std::{
     sync::{
@@ -53,6 +54,21 @@ impl FinderTarget {
         self.session != 0 && self.pair != 0 && d.present && !d.ambiguous && self == Self::of(d)
     }
 }
+#[derive(Default)]
+struct Finder {
+    next: u64,
+    selected: Option<(FinderTarget, u64)>,
+    started: Option<(FinderTarget, u64)>,
+    firmware_session: Option<u32>,
+}
+
+impl Finder {
+    fn needs_stop(&mut self, d: &DongleState) -> bool {
+        self.selected = self.selected.filter(|(target, _)| target.matches(d));
+        self.started = self.started.filter(|(target, _)| target.matches(d));
+        self.started.is_some() && self.started != self.selected
+    }
+}
 struct Job {
     target: Target,
     command: Command,
@@ -70,11 +86,8 @@ pub struct Controller {
     busy: AtomicBool,
     checking: AtomicBool,
     epoch: AtomicU64,
-    finder_owner: AtomicU64,
-    finder_next: AtomicU64,
-    finder_target: Mutex<Option<FinderTarget>>,
-    finder_stop: AtomicBool,
-    notices: Mutex<[Option<Notice>; 4]>,
+    finder: Mutex<Finder>,
+    notices: Mutex<[Option<Notice>; 7]>,
 }
 
 pub fn busy(ctx: &Ctx) -> bool {
@@ -86,24 +99,21 @@ pub fn start_finder(ctx: &Ctx, device_id: &str) -> Option<u64> {
     let d = ctx.state.lock().unwrap().dongle.clone();
     let target = Target::of(&d);
     let finder = FinderTarget::of(&d);
-    if !finder.matches(&d) || finder.id() != device_id || !d.selected || d.capabilities & 16 == 0 {
+    if !finder.matches(&d)
+        || finder.id() != device_id
+        || !d.selected
+        || d.capabilities & capability::TYPED_FEATURES == 0
+    {
         return None;
     }
-    let mut selected = ctx.dongle_health.finder_target.lock().unwrap();
-    if selected.is_some() {
+    let mut search = ctx.dongle_health.finder.lock().unwrap();
+    if search.selected.is_some() || busy(ctx) {
         return None;
     }
-    let owner = ctx
-        .dongle_health
-        .finder_next
-        .fetch_add(1, Ordering::AcqRel)
-        .wrapping_add(1)
-        .max(1);
-    *selected = Some(finder);
-    ctx.dongle_health
-        .finder_owner
-        .store(owner, Ordering::Release);
-    drop(selected);
+    let owner = search.next.wrapping_add(1).max(1);
+    search.next = owner;
+    search.selected = Some((finder, owner));
+    drop(search);
     if enqueue(
         ctx,
         &Command::DongleHealth {
@@ -122,16 +132,67 @@ pub fn start_finder(ctx: &Ctx, device_id: &str) -> Option<u64> {
 }
 
 pub fn stop_finder(ctx: &Ctx, device_id: &str, owner: u64) -> bool {
-    let mut selected = ctx.dongle_health.finder_target.lock().unwrap();
-    if ctx.dongle_health.finder_owner.load(Ordering::Acquire) != owner
-        || !selected.is_some_and(|target| target.id() == device_id)
+    let mut search = ctx.dongle_health.finder.lock().unwrap();
+    if !search.selected.is_some_and(|(target, id)| id == owner && target.id() == device_id)
     {
         return false;
     }
-    *selected = None;
-    ctx.dongle_health.finder_owner.store(0, Ordering::Release);
-    ctx.dongle_health.finder_stop.store(true, Ordering::Release);
+    search.selected = None;
     true
+}
+
+pub(super) fn owns_finder(ctx: &Ctx, d: &DongleState) -> bool {
+    let search = ctx.dongle_health.finder.lock().unwrap();
+    search.firmware_session.is_some()
+        && search.started.is_some_and(|(target, _)| target.matches(d))
+}
+
+// The Pico sees every USB tool as one client. Each Start assigns a distinct session.
+pub(super) fn finder_reply(ctx: &Ctx, start: bool, bytes: &[u8]) -> bool {
+    let observed = crate::dongle_features::finder_session(bytes);
+    let mut search = ctx.dongle_health.finder.lock().unwrap();
+    if search.started.is_none() {
+        return false;
+    }
+    if start {
+        search.firmware_session = observed;
+    }
+    if observed.is_some() && observed == search.firmware_session {
+        return true;
+    }
+    if search.selected == search.started {
+        search.selected = None;
+    }
+    search.started = None;
+    search.firmware_session = None;
+    false
+}
+
+// Retire Stop at Commit. A lost receipt cannot authorize another Stop.
+pub(super) fn finder_commit(ctx: &Ctx, start: bool, peer: [u8; 6]) -> Result<(), String> {
+    let state = ctx.state.lock().unwrap();
+    let d = &state.dongle;
+    if d.paired_device_id != crate::dongle_protocol::paired_device_id(peer) {
+        return Err("Dongle connection changed.".into());
+    }
+    let mut search = ctx.dongle_health.finder.lock().unwrap();
+    let shutdown = ctx.shutting_down.load(Ordering::Acquire);
+    if start {
+        if shutdown || !search.selected.is_some_and(|(target, _)| target.matches(d)) {
+            return Err("The nearby-finder view has closed.".into());
+        }
+        search.started = search.selected;
+        search.firmware_session = None;
+    } else {
+        if !search.started.is_some_and(|(target, _)| target.matches(d))
+            || (!shutdown && search.started == search.selected)
+        {
+            return Err("The nearby-finder session changed.".into());
+        }
+        search.started = None;
+        search.firmware_session = None;
+    }
+    Ok(())
 }
 
 fn result(ctx: &Ctx, command: &Command, error: Option<String>) {
@@ -139,6 +200,9 @@ fn result(ctx: &Ctx, command: &Command, error: Option<String>) {
         Command::SetHearingAidMode { request_id, .. } => ("set_hearing_aid_mode", *request_id),
         Command::SetMediaAssist { request_id, .. } => ("set_media_assist", *request_id),
         Command::SetHearingAid { request_id, .. } => ("set_hearing_aid", *request_id),
+        Command::SetHeadphoneAccommodations { request_id, .. } => {
+            ("set_headphone_accommodations", *request_id)
+        }
         Command::StartHardwareCheck { request_id, .. } => ("start_hardware_check", *request_id),
         Command::CancelHardwareCheck { request_id, .. } => ("cancel_hardware_check", *request_id),
         _ => return,
@@ -151,11 +215,41 @@ fn result(ctx: &Ctx, command: &Command, error: Option<String>) {
     });
 }
 
+fn settings_available(d: &DongleState, health: &DongleHealthState) -> bool {
+    const REQUIRED: u16 = capability::SETTINGS_TRANSPORT | capability::TYPED_FEATURES
+        | capability::SETTINGS_WORKFLOW_LEASE;
+    d.selected && d.connected && d.controls_ready && d.generation != 0 && d.pair_token != 0
+        && d.capabilities & REQUIRED == REQUIRED && health.available
+}
+
+fn loud_sound_available(d: &DongleState, health: &DongleHealthState) -> bool {
+    settings_available(d, health)
+        // The Pico client verifies Pro 2 and Pro 3 only. Max 2 remains native-only.
+        && matches!(health.model.as_str(), "A2931" | "A2699" | "A2698" | "A3047" | "A3048"
+            | "A3049" | "A3063" | "A3064" | "A3065")
+        && device_models::find(&health.model).is_some_and(|p| p.loud_sound_reduction)
+}
+
+fn loud_sound_permitted(d: &DongleState, pair_token: u64, on: Option<bool>) -> bool {
+    pair_token == d.pair_token && loud_sound_available(d, &d.health)
+        && on.is_none_or(|requested| d.health.loud_sound_reduction_writable
+            && d.health.loud_sound_reduction == Some(!requested))
+}
+
 fn supported(command: &Command) -> bool {
+    if let Some((id, _)) = setting(command) {
+        return id != crate::dongle_protocol::spec::setting::en352_protection::ID
+            || explicit_target(command).is_some();
+    }
     is_settings(command)
         || matches!(
             command,
             Command::GetHearingAid
+                | Command::DongleLoudSoundReduction { .. }
+                | Command::GetTransparency
+                | Command::SetTransparency { .. }
+                | Command::GetHeadphoneAccommodations { .. }
+                | Command::SetHeadphoneAccommodations { .. }
                 | Command::SetHearingAid { .. }
                 | Command::SetHearingAidMode { .. }
                 | Command::SetMediaAssist { .. }
@@ -182,10 +276,15 @@ fn is_settings(command: &Command) -> bool {
         || matches!(
             command,
             Command::RefreshDeviceSettings
+                | Command::SetDongleEq { .. }
                 | Command::SetDongleAudioProfile { .. }
                 | Command::SetPlaybackMode { .. }
                 | Command::SetPlaybackBitrate { .. }
-                | Command::SetPlaybackGameMode { .. }
+                | Command::SetPlaybackGameMode {
+                    target_ms: None,
+                    adaptive: None,
+                    ..
+                }
                 | Command::GetDonglePerformance
                 | Command::StartNearbyFinder { .. }
                 | Command::StopNearbyFinder { .. }
@@ -202,12 +301,44 @@ fn local_request(command: &Command) -> bool {
 fn pending(state: &mut DongleHealthState, command: &Command, on: bool, error: Option<String>) {
     if is_settings(command) {
         state.device_settings_pending = on;
+        if let Command::SetDongleEq { requested, .. } = command {
+            if !on || error.is_none() {
+                state.eq_pending = on.then_some(*requested);
+            }
+            state.device_settings_error = error;
+            return;
+        }
         if error.is_some() {
             state.device_settings_error = error;
         }
         return;
     }
     match command {
+        Command::DongleLoudSoundReduction { .. } => {
+            state.loud_sound_reduction_pending = on;
+            if !on && error.is_some() {
+                state.loud_sound_reduction = None;
+                state.loud_sound_reduction_writable = false;
+            }
+            state.loud_sound_reduction_error = error;
+        }
+        Command::GetTransparency | Command::SetTransparency { .. } => {
+            state.transparency_pending = on;
+            state.transparency_error = error;
+        }
+        Command::GetHeadphoneAccommodations { .. } | Command::SetHeadphoneAccommodations { .. } => {
+            let view = state
+                .headphone_accommodations
+                .get_or_insert_with(Default::default);
+            view.pending = on;
+            if error.is_some()
+                && matches!(command, Command::SetHeadphoneAccommodations { .. })
+                && view.result != Some(ntpods_ipc::AccommodationsResult::Unconfirmed)
+            {
+                view.result = Some(ntpods_ipc::AccommodationsResult::NotSent);
+            }
+            view.error = error;
+        }
         Command::GetHearingMetadata { .. } => {
             state.hearing_metadata_pending = on;
             state.hearing_metadata_error = error;
@@ -224,6 +355,11 @@ fn pending(state: &mut DongleHealthState, command: &Command, on: bool, error: Op
 }
 fn explicit_target(command: &Command) -> Option<&str> {
     match command {
+        // Older wrapped edits rely on the outer dongle session and generation.
+        // A target from a direct Bluetooth edit must never override that route.
+        Command::SetHearingAidMode { device_id, .. }
+        | Command::SetMediaAssist { device_id, .. }
+        | Command::SetHearingAid { device_id, .. } if !device_id.is_empty() => Some(device_id),
         Command::SetDeviceControl {
             device_id: Some(device_id),
             ..
@@ -232,7 +368,14 @@ fn explicit_target(command: &Command) -> Option<&str> {
             device_id: Some(device_id),
             ..
         }
+        | Command::SetTransparency {
+            device_id: Some(device_id),
+            ..
+        }
+        | Command::SetDongleEq { device_id, .. }
         | Command::GetHearingMetadata { device_id }
+        | Command::GetHeadphoneAccommodations { device_id }
+        | Command::SetHeadphoneAccommodations { device_id, .. }
         | Command::StartHardwareCheck { device_id, .. }
         | Command::CancelHardwareCheck { device_id, .. } => Some(device_id),
         _ => None,
@@ -244,6 +387,11 @@ fn feature(command: &Command) -> usize {
         return 3;
     }
     match command {
+        Command::DongleLoudSoundReduction { .. } => 6,
+        Command::GetTransparency | Command::SetTransparency { .. } => 5,
+        Command::GetHeadphoneAccommodations { .. } | Command::SetHeadphoneAccommodations { .. } => {
+            4
+        }
         Command::GetHardwareDiagnostics | Command::StartHardwareCheck { .. } => 1,
         Command::GetHearingMetadata { .. } => 2,
         _ => 0,
@@ -254,6 +402,12 @@ fn is_pending(state: &DongleHealthState, command: &Command) -> bool {
         1 => state.hardware_diagnostics_pending,
         2 => state.hearing_metadata_pending,
         3 => state.device_settings_pending,
+        4 => state
+            .headphone_accommodations
+            .as_ref()
+            .is_some_and(|view| view.pending),
+        5 => state.transparency_pending,
+        6 => state.loud_sound_reduction_pending,
         _ => state.hearing_aid_pending,
     }
 }
@@ -290,7 +444,7 @@ fn enqueue(ctx: &Ctx, command: &Command) -> bool {
     let error = if !supported(command) {
         Some("This command is not available through the dongle.")
     } else if !target.matches(&d) || explicit_target(command).is_some_and(|id| id != target.id()) {
-        Some("Dongle connection changed. Read the settings again.")
+        Some("Dongle connection changed. Try your change again.")
     } else {
         None
     };
@@ -325,6 +479,9 @@ fn enqueue(ctx: &Ctx, command: &Command) -> bool {
         Some("Connect the dongle's AirPods before reading device data.")
     } else if !local && d.microphone_active {
         Some("Stop recording and wait for microphone recovery before changing device data.")
+    } else if matches!(command.as_ref(), Command::DongleLoudSoundReduction { pair_token, on }
+        if !loud_sound_permitted(d, *pair_token, *on)) {
+        Some("Read Loud Sound Reduction on the selected AirPods before changing it.")
     } else if d.pending {
         Some("Wait for the current dongle connection or control request to finish.")
     } else if d
@@ -409,6 +566,26 @@ impl Guard<'_> {
             Instant::now() >= self.deadline,
         )
     }
+    fn settings_permission(
+        &self,
+        rpc: &Session,
+        permitted: impl Fn(&DongleState) -> bool + Send + Sync + 'static,
+    ) -> std::sync::Arc<dyn Fn() -> bool + Send + Sync> {
+        let ctx = self.ctx.clone();
+        let (target, epoch) = (self.target, self.epoch);
+        let deadline = self.deadline.min(Instant::now() + Duration::from_secs(30));
+        let peer = rpc.peer();
+        let id = crate::dongle_protocol::paired_device_id(peer);
+        std::sync::Arc::new(move || {
+            let state = ctx.state.lock().unwrap();
+            let d = &state.dongle;
+            let cancelled = ctx.dongle_health.epoch.load(Ordering::Acquire) != epoch;
+            !state.connected && request_gate(d, target, cancelled, Instant::now() >= deadline).is_ok()
+                && peer != [0xff; 6] && id.is_some() && d.paired_device_id == id
+                && permitted(d)
+        })
+    }
+
     fn exchange(&self, rpc: &mut Session, request: &[u8]) -> Result<Vec<u8>, String> {
         self.check()?;
         let response = rpc.exchange(request)?;
@@ -433,7 +610,7 @@ fn request_gate(
     } else if timed_out {
         Err("The dongle settings request timed out; it was not retried.".into())
     } else if !target.matches(d) || !d.connected || !d.controls_ready {
-        Err("Dongle connection changed. Read the settings again.".into())
+        Err("Dongle connection changed. Try your change again.".into())
     } else if d.microphone_active {
         Err("Stop recording and wait for microphone recovery before changing device data.".into())
     } else if d.pending {
@@ -459,6 +636,7 @@ struct Worker {
     pair_token: u64,
     health: DongleHealthState,
     modes: hearing::ModeCache,
+    accommodations_edits: accommodations_control::Edits,
     mode_revisions: [Option<u32>; 3],
     mode_fences: [Option<u32>; 3],
     ears: Option<(Instant, u32)>,
@@ -466,10 +644,18 @@ struct Worker {
     paused: Option<(u64, crate::media::SelectedPause)>,
     settings: Snapshot,
     setting_reports: BTreeMap<u8, u32>,
+    eq_revision: Option<u32>,
     setting_writes: crate::device_settings::PendingSettings,
     check: Option<Check>,
-    finished: [Option<Instant>; 4],
+    finished: [Option<Instant>; 7],
+    initial_reads: u8,
+    initial_attempts: [u8; 6],
+    initial_retry_at: [Option<Instant>; 6],
 }
+fn newer_revision(revision: u32, previous: u32) -> bool {
+    matches!(revision.wrapping_sub(previous), 1..=0x7fff_ffff)
+}
+
 impl Worker {
     fn reject(&mut self, notice: Notice) {
         if self.target == notice.target
@@ -518,7 +704,11 @@ impl Worker {
             pending(&mut health, &command, true, None);
         }
         let mut state = ctx.state.lock().unwrap();
-        if !self.target.matches(&state.dongle) || state.dongle.health == health {
+        health.loud_sound_reduction_available = loud_sound_available(&state.dongle, &health);
+        if !self.target.matches(&state.dongle)
+            || self.pair_token != state.dongle.pair_token
+            || state.dongle.health == health
+        {
             return;
         }
         state.dongle.health = health;
@@ -527,6 +717,14 @@ impl Worker {
     }
     fn sync_modes(&mut self) {
         let mode = self.modes.state();
+        if self.health.hearing_aid_enabled != mode.hearing_enabled
+            || self.health.hearing_aid_enrolled != mode.hearing_enrolled
+            || self.health.media_assist_enabled != mode.media_enabled
+        {
+            self.initial_reads &= !1;
+            self.initial_attempts[0] = 0;
+            self.initial_retry_at[0] = None;
+        }
         if self.health.hearing_aid_enabled != mode.hearing_enabled
             || self.health.hearing_aid_enrolled != mode.hearing_enrolled
         {
@@ -540,6 +738,41 @@ impl Worker {
         self.health.media_assist_enabled = mode.media_enabled;
         self.health.media_assist_available =
             mode.pme_voice_enabled.is_some() && mode.pme_media_enabled.is_some();
+        let report = self
+            .modes
+            .accommodations_report(
+                self.pair_token,
+                u64::from(self.mode_revisions[2].unwrap_or(0)),
+            )
+            .ok();
+        let received = self
+            .modes
+            .accommodations_received(
+                self.pair_token,
+                u64::from(self.mode_revisions[2].unwrap_or(0)),
+            )
+            .ok();
+        self.health.headphone_accommodations = Some(accommodations_control::project(
+            self.health.headphone_accommodations.take(),
+            self.pair_token,
+            received.as_ref(),
+            report.as_ref(),
+        ));
+        if mode.hearing_enabled == Some(true) || mode.assist_enabled == Some(true) {
+            self.accommodations_edits.forget_source();
+        }
+        let owner = self.accommodations_owner();
+        if let Some(view) = self.health.headphone_accommodations.as_mut() {
+            self.accommodations_edits
+                .project(Some(owner), report.as_ref(), view);
+        }
+    }
+    fn accommodations_owner(&self) -> accommodations_control::Owner {
+        accommodations_control::Owner {
+            address: self.pair_token,
+            connection: u64::from(self.target.generation),
+            pme_reception: u64::from(self.mode_revisions[2].unwrap_or(0)),
+        }
     }
     fn refresh_modes(&mut self, rpc: &mut Session) -> Result<(), String> {
         for slot in 2..=4 {
@@ -587,6 +820,13 @@ impl Worker {
             self.refresh_audio(rpc)?;
             self.poll_nearby(ctx, rpc);
         }
+        // An older dongle can support scalar settings without an EQ slot.
+        let eq = if rpc.extended() && device_models::equalizer(&self.settings) {
+            rpc.cached(cached_slot::EQUALIZER).ok().flatten()
+        } else {
+            None
+        };
+        self.observe_eq(eq);
         self.health.available = true;
         Ok(())
     }
@@ -602,12 +842,22 @@ impl Worker {
     fn observe_metadata(&mut self, metadata: Option<(String, String, String)>) {
         let (model, firmware, _) = metadata.unwrap_or_default();
         if self.health.model != model || self.health.firmware != firmware {
+            self.accommodations_edits.clear();
+            self.health.transparency = None;
+            self.initial_reads = 0;
+            self.initial_attempts = [0; 6];
+            self.initial_retry_at = [None; 6];
             self.health.hearing_aid_settings = None;
             self.health.hearing_aid_editable = false;
+            self.health.loud_sound_reduction = None;
+            self.health.loud_sound_reduction_writable = false;
+            self.health.loud_sound_reduction_error = None;
             self.health.hearing_metadata = None;
             self.health.hardware_diagnostics = None;
             self.setting_writes.reset(&mut self.settings);
             self.setting_reports.clear();
+            self.eq_revision = None;
+            self.health.eq = None;
             self.sync_settings();
         }
         self.health.model = model;
@@ -616,6 +866,69 @@ impl Worker {
         self.settings.firmware = self.health.firmware.clone();
         self.settings.connected = true;
         self.settings.link_stale = false;
+    }
+    fn observe_eq(&mut self, packet: Option<Cached>) {
+        let report = packet.and_then(|p| aap::parse_eq(&p.packet).map(|eq| (p.revision, eq)));
+        let Some((revision, eq)) = report.filter(|_| device_models::equalizer(&self.settings)) else {
+            self.health.eq = None;
+            return;
+        };
+        if self.eq_revision.is_none_or(|old| newer_revision(revision, old)) {
+            self.eq_revision = Some(revision);
+            self.health.eq = Some(eq);
+        } else if self.eq_revision != Some(revision) || self.health.eq != Some(eq) {
+            // A missing report or an uncertain write needs a fresh reception.
+            self.health.eq = None;
+        }
+    }
+
+    fn write_eq(
+        &mut self,
+        rpc: &mut Session,
+        guard: &Guard<'_>,
+        expected: Equalizer,
+        requested: Equalizer,
+        pair_token: u64,
+    ) -> Result<(), String> {
+        let revision = self.eq_revision.ok_or("Read EQ before changing it.")?;
+        if !self.health.available || self.health.eq != Some(expected)
+            || !crate::device_settings::valid_equalizer(requested)
+            || pair_token == 0 || pair_token != self.pair_token
+        {
+            return Err("Read the current AirPods EQ before changing it.".into());
+        }
+        let allowed = guard.settings_permission(rpc, move |d| {
+            d.pair_token == pair_token && settings_available(d, &d.health)
+                && d.health.eq == Some(expected)
+        });
+        let (model, firmware) = (self.health.model.clone(), self.health.firmware.clone());
+        rpc.guarded_settings(allowed, &model, &firmware, |rpc| {
+            // As in the Pico client, check the leased baseline again for intervening phone edits.
+            for _ in 0..2 {
+                self.observe_eq(rpc.cached(cached_slot::EQUALIZER)?);
+                if self.eq_revision != Some(revision) || self.health.eq != Some(expected) {
+                    return Err("EQ changed. Check the current values and try again.".into());
+                }
+            }
+            if requested == expected {
+                return Ok(());
+            }
+            self.health.eq = None;
+            guard.send(rpc, &aap::eq_command(requested))?;
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < deadline {
+                self.observe_eq(rpc.cached(cached_slot::EQUALIZER)?);
+                if let Some(eq) = self.health.eq {
+                    return if eq == requested {
+                        Ok(())
+                    } else {
+                        Err("The AirPods reported different EQ values.".into())
+                    };
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            Err("The AirPods did not confirm the EQ change.".into())
+        })
     }
     fn sync_settings(&mut self) {
         self.health.device_controls = self.settings.device_controls.clone();
@@ -626,58 +939,74 @@ impl Worker {
         self.health.adaptive_strength_requested = self.settings.adaptive_strength_requested;
         self.health.anc_unconfirmed = self.settings.anc_unconfirmed;
     }
+    fn expire_settings(&mut self, now: Instant) {
+        if self.setting_writes.expire(&mut self.settings, now) {
+            self.sync_settings();
+        }
+    }
     fn observe_settings(&mut self, records: BTreeMap<u8, crate::dongle_features::Setting>) {
+        use crate::dongle_protocol::spec::setting::en352_protection;
+        if !records.contains_key(&en352_protection::ID) {
+            self.settings.device_controls_requested.remove(&en352_protection::ID);
+        }
         self.settings
             .device_controls
             .retain(|id, _| records.contains_key(id));
-        self.setting_reports
-            .retain(|id, _| records.contains_key(id));
+        // An omitted setting loses its value, but its revision still rules out replays.
         for (id, record) in records {
-            if self.setting_reports.get(&id).is_none_or(|old| {
-                let advance = record.revision.wrapping_sub(*old);
-                advance != 0 && advance < 0x8000_0000
-            }) {
+            if self.setting_reports.get(&id).is_none_or(|old| newer_revision(record.revision, *old)) {
                 self.setting_reports.insert(id, record.revision);
                 self.setting_writes
                     .confirm_control(&mut self.settings, id, record.value);
             }
         }
-        self.setting_writes
-            .expire(&mut self.settings, Instant::now());
         self.sync_settings();
     }
     fn refresh_settings(&mut self, rpc: &mut Session) -> Result<(), String> {
-        let bytes = rpc.feature(&[2])?;
-        let records = crate::dongle_features::settings(&bytes)?;
+        let records = crate::dongle_features::read_settings(|request| rpc.feature(request))?;
         self.observe_settings(records);
         Ok(())
     }
     fn refresh_audio(&mut self, rpc: &mut Session) -> Result<(), String> {
-        self.health.audio = Some(crate::dongle_features::audio(&rpc.feature(&[9])?)?);
+        self.health.audio = Some(crate::dongle_features::audio(
+            &rpc.feature(&[feature::READ_AUDIO_PROFILE])?,
+        )?);
         Ok(())
     }
     fn refresh_nearby(&mut self, rpc: &mut Session) -> Result<(), String> {
         let revision = self.health.nearby_finder.revision.wrapping_add(1);
-        self.health.nearby_finder = crate::dongle_features::nearby(&rpc.feature(&[7])?, revision)?;
+        self.health.nearby_finder = rpc.read_finder(revision)?;
         Ok(())
     }
     fn poll_nearby(&mut self, ctx: &Ctx, rpc: &mut Session) {
-        let owned = ctx.dongle_health.finder_owner.load(Ordering::Acquire) != 0
-            && ctx
-                .dongle_health
-                .finder_target
-                .lock()
-                .unwrap()
-                .is_some_and(|target| {
-                    target.session == self.target.session && target.pair == self.pair_token
-                });
+        let (owned, waiting) = {
+            let search = ctx.dongle_health.finder.lock().unwrap();
+            let selected = search.selected.is_some_and(|(target, _)| {
+                target.session == self.target.session && target.pair == self.pair_token
+            });
+            (selected && search.selected == search.started, selected && search.started.is_none())
+        };
         // Probe identity availability before the first search. Once a view closes,
         // an uncertain Stop must expire rather than being renewed by background polling.
-        if owned
+        if owned || waiting
             || (!self.health.nearby_finder.available_identity && !self.health.nearby_finder.active)
         {
-            let _ = self.refresh_nearby(rpc);
+            // A control reconnect can discard a queued Start while the same
+            // pair still owns the view. Never retry a Start that reached Commit.
+            if self.refresh_nearby(rpc).is_ok() && waiting && !busy(ctx)
+                && self.health.nearby_finder.available_identity
+            {
+                let _ = self.start_nearby(rpc);
+            }
         }
+    }
+    fn start_nearby(&mut self, rpc: &mut Session) -> Result<(), String> {
+        let revision = self.health.nearby_finder.revision.wrapping_add(1);
+        self.health.nearby_finder = crate::dongle_features::nearby(
+            &rpc.feature(&[feature::START_NEARBY_FINDER])?,
+            revision,
+        )?;
+        Ok(())
     }
     fn audio_profile(
         &mut self,
@@ -708,7 +1037,7 @@ impl Worker {
                         Session::open_local(ctx.clone(), d.session, d.generation)
                     {
                         if let Ok(state) = current
-                            .feature(&[9])
+                            .feature(&[feature::READ_AUDIO_PROFILE])
                             .and_then(|bytes| crate::dongle_features::audio(&bytes))
                         {
                             if profile_matches(request, &state) {
@@ -766,7 +1095,7 @@ impl Worker {
                     .as_ref()
                     .is_none_or(|audio| audio.codec != codec)
                 {
-                    return Err("The active codec changed. Read the audio settings again.".into());
+                    return Err("The active codec changed. Try your change again.".into());
                 }
                 let bitrate = if *best_effort {
                     if codec == 2 {
@@ -782,37 +1111,30 @@ impl Worker {
             _ => None,
         };
         if let Some(request) = request {
+            let d = guard.ctx.state.lock().unwrap().dongle.clone();
+            if d.usb_playback || d.streaming || d.microphone_active || d.phone_connected {
+                return Err("Pause playback and stop recording or calls before changing the output profile.".into());
+            }
             return self.audio_profile(rpc, guard.ctx, &request);
         }
         match command {
-            Command::SetPlaybackGameMode { enabled } => {
+            Command::SetPlaybackGameMode {
+                enabled,
+                target_ms: None,
+                adaptive: None,
+            } => {
                 self.health.audio = Some(crate::dongle_features::audio(
-                    &rpc.feature(&[4, u8::from(*enabled)])?,
+                    &rpc.feature(&[feature::SET_GAME_MODE, u8::from(*enabled)])?,
                 )?);
             }
             Command::GetDonglePerformance => {
-                self.health.performance =
-                    Some(crate::dongle_features::performance(&rpc.feature(&[5])?)?);
+                self.health.performance = Some(crate::dongle_features::performance(
+                    &rpc.feature(&[feature::READ_PERFORMANCE])?,
+                )?);
             }
-            Command::StartNearbyFinder { .. } => {
-                if !guard
-                    .ctx
-                    .dongle_health
-                    .finder_target
-                    .lock()
-                    .unwrap()
-                    .is_some_and(|target| {
-                        target.session == self.target.session && target.pair == self.pair_token
-                    })
-                {
-                    return Err("The nearby-finder view has closed.".into());
-                }
-                let revision = self.health.nearby_finder.revision.wrapping_add(1);
-                self.health.nearby_finder =
-                    crate::dongle_features::nearby(&rpc.feature(&[6])?, revision)?;
-            }
+            Command::StartNearbyFinder { .. } => self.start_nearby(rpc)?,
             Command::StopNearbyFinder { .. } => {
-                if !rpc.feature(&[8])?.is_empty() {
+                if !rpc.feature(&[feature::STOP_NEARBY_FINDER])?.is_empty() {
                     return Err("Unsupported finder response.".into());
                 }
                 self.refresh_nearby(rpc)?;
@@ -820,6 +1142,16 @@ impl Worker {
             _ => return Err("Unsupported dongle feature.".into()),
         }
         Ok(())
+    }
+    // Discard edits based on a mode, stem action or protection setting that has since changed.
+    fn setting_basis(&self, id: u8) -> Option<u32> {
+        let basis = match id {
+            0x0D | 0x2E => 0x0D,
+            0x16 | 0x1A | 0x37 => id,
+            _ => return None,
+        };
+        let raw = self.settings.device_controls.get(&basis)?;
+        crate::device_settings::current_control_value(basis, *raw)
     }
     fn write_setting(
         &mut self,
@@ -832,13 +1164,13 @@ impl Worker {
         if !rpc.extended() || !device_models::control(&self.settings, id, value) {
             return Err("This setting is not available on the dongle's reported AirPods.".into());
         }
+        let request = crate::dongle_features::setting_request(id, value)?;
         let choice = device_models::unreported_choice(&self.settings, id, value);
         let token = self
             .setting_writes
             .begin_control(&mut self.settings, id, value, choice);
         self.sync_settings();
         self.publish(guard.ctx);
-        let request = crate::dongle_features::setting_request(id, value)?;
         let sent = rpc.feature(&request).and_then(|reply| {
             if reply.is_empty() {
                 Ok(())
@@ -905,8 +1237,9 @@ impl Worker {
                                                 "Dongle audio ownership is unavailable.".into()
                                             );
                                         }
-                                        let audio =
-                                            crate::dongle_features::audio(&rpc.feature(&[9])?)?;
+                                        let audio = crate::dongle_features::audio(
+                                            &rpc.feature(&[feature::READ_AUDIO_PROFILE])?,
+                                        )?;
                                         Ok(rpc.current() && audio.input != 2)
                                     })
                                     .unwrap_or(false);
@@ -951,6 +1284,203 @@ impl Worker {
     fn hearing_supported(&self) -> bool {
         device_models::find(&self.health.model).is_some_and(|profile| profile.hearing_aid)
     }
+
+    fn transparency_supported(&self) -> bool {
+        device_models::find(&self.health.model).is_some_and(|profile| profile.custom_transparency)
+    }
+
+    fn next_initial_read(&self, d: &DongleState) -> Option<Command> {
+        if !self.target.matches(d)
+            || self.pair_token != d.pair_token
+            || !d.selected
+            || !d.connected
+            || !d.controls_ready
+            || d.pending
+            || d.microphone_active
+            || d.capabilities & 8 == 0
+            || self.check_active()
+            || !self.health.available
+        {
+            return None;
+        }
+        [
+            Command::GetHearingAid,
+            Command::GetHardwareDiagnostics,
+            Command::GetHearingMetadata {
+                device_id: self.target.id(),
+            },
+            Command::GetTransparency,
+        ]
+        .into_iter()
+        .find(|command| {
+            let index = feature(command);
+            (if index == 5 {
+                self.transparency_supported()
+            } else {
+                self.hearing_supported()
+            }) && self.initial_reads & (1 << index) == 0
+                && self.initial_attempts[index] < 3
+                && self.initial_retry_at[index].is_none_or(|at| Instant::now() >= at)
+        })
+    }
+
+    fn initial_read_finished(&mut self, command: &Command, succeeded: bool, now: Instant) {
+        let index = feature(command);
+        if succeeded {
+            self.initial_reads |= 1 << index;
+        } else {
+            self.initial_attempts[index] = self.initial_attempts[index].saturating_add(1);
+            self.initial_retry_at[index] =
+                Some(now + Duration::from_secs(1 << self.initial_attempts[index].min(3)));
+        }
+    }
+
+    fn initialize_read(&mut self, ctx: &Ctx, d: &DongleState) {
+        let Some(command) = self.next_initial_read(d) else {
+            return;
+        };
+        if ctx
+            .dongle_health
+            .busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let guard = Guard {
+            ctx,
+            target: self.target,
+            epoch: ctx.dongle_health.epoch.load(Ordering::Acquire),
+            deadline: Instant::now() + Duration::from_secs(8),
+            local: false,
+        };
+        let result = guard
+            .check()
+            .and_then(|_| Session::open(ctx.clone(), self.target.session, self.target.generation))
+            .and_then(|mut rpc| {
+                guard.check()?;
+                // Automatic initialization only reads existing device data.
+                pending(&mut self.health, &command, true, None);
+                self.run(&mut rpc, &guard, &command)
+            });
+        self.initial_read_finished(&command, result.is_ok(), Instant::now());
+        pending(&mut self.health, &command, false, result.err());
+        ctx.dongle_health.busy.store(false, Ordering::Release);
+    }
+
+    fn accommodations(
+        &mut self,
+        rpc: &mut Session,
+        guard: &Guard<'_>,
+        command: &Command,
+    ) -> Result<(), String> {
+        guard.check()?;
+        let Command::SetHeadphoneAccommodations {
+            session,
+            revision,
+            edit_version,
+            phone,
+            media,
+            preset,
+            audiogram,
+            ..
+        } = command
+        else {
+            self.modes.accommodations_received(
+                self.pair_token,
+                u64::from(self.mode_revisions[2].unwrap_or(0)),
+            )?;
+            return Ok(());
+        };
+        if *audiogram && self.modes.state().hearing_enrolled != Some(true) {
+            return Err("A saved, enrolled hearing profile is required for Audiogram.".into());
+        }
+        let original = self.modes.accommodations_report(
+            self.pair_token,
+            u64::from(self.mode_revisions[2].unwrap_or(0)),
+        )?;
+        if *session != original.session() || *revision != original.revision() {
+            return Err("Headphone Accommodations changed. Try your change again.".into());
+        }
+        let owner = self.accommodations_owner();
+        let edit = self.accommodations_edits.prepare(
+            owner,
+            &original,
+            *edit_version,
+            *phone,
+            *media,
+            preset.map(accommodations_control::preset),
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let pair_token = self.pair_token;
+        let current = || {
+            Instant::now() < deadline
+                && guard.check().is_ok()
+                && pair_token != 0
+                && guard.ctx.state.lock().unwrap().dongle.pair_token == pair_token
+        };
+        let rpc = std::cell::RefCell::new(rpc);
+        let io_started = std::cell::Cell::new(false);
+        let change = accommodations_control::execute_edit(
+            &edit,
+            preset.map(accommodations_control::preset),
+            *audiogram,
+            &current,
+            |_| {
+                self.refresh_modes(&mut rpc.borrow_mut())?;
+                let report = self.modes.accommodations_report(
+                    self.pair_token,
+                    u64::from(self.mode_revisions[2].unwrap_or(0)),
+                )?;
+                if !self.accommodations_edits.current(
+                    &edit,
+                    self.accommodations_owner(),
+                    Some(&report),
+                ) {
+                    return Err("Headphone Accommodations changed before sending.".into());
+                }
+                Ok(())
+            },
+            |packet| {
+                if !current() {
+                    return Err("The dongle's paired AirPods changed before sending.".into());
+                }
+                io_started.set(true);
+                guard.send(&mut rpc.borrow_mut(), packet)
+            },
+            &mut |request| {
+                if !current() {
+                    return Err("The dongle's paired AirPods changed.".into());
+                }
+                io_started.set(true);
+                let response = guard.exchange(&mut rpc.borrow_mut(), request)?;
+                if !current() {
+                    return Err("The dongle's paired AirPods changed.".into());
+                }
+                Ok(response)
+            },
+        );
+        let rpc = rpc.into_inner();
+        let outcome = change.and_then(|change| {
+            let transparency =
+                change.verify_sent(&current, &mut |request| guard.exchange(rpc, request))?;
+            guard.check()?;
+            let result = self.accommodations_edits.complete(&edit, &change)?;
+            if let Some(transparency) = transparency {
+                self.health.transparency = Some(transparency);
+            }
+            self.health
+                .headphone_accommodations
+                .get_or_insert_with(Default::default)
+                .result = Some(result);
+            Ok(())
+        });
+        if outcome.is_err() && io_started.get() {
+            self.accommodations_edits.fail(&edit);
+        }
+        self.sync_modes();
+        outcome
+    }
     fn mode(
         &mut self,
         rpc: &mut Session,
@@ -981,7 +1511,7 @@ impl Worker {
         self.refresh_modes(rpc)?;
         if self.modes.state() != initial {
             return Err(
-                "Hearing modes changed before the request started. Read them again.".into(),
+                "Hearing modes changed before the request started. Try your change again.".into(),
             );
         }
         for packet in &plan.packets {
@@ -995,7 +1525,7 @@ impl Worker {
                 let index = usize::from(slot - 2);
                 self.mode_fences[index] = Some(
                     self.mode_revisions[index]
-                        .ok_or("Read the current hearing modes before changing them.")?,
+                        .ok_or("The current hearing modes have not loaded yet.")?,
                 );
                 self.modes.invalidate_report(slot);
                 self.sync_modes();
@@ -1014,7 +1544,7 @@ impl Worker {
                 break;
             }
             if Instant::now() >= deadline {
-                return Err("The mode request was sent, but the AirPods did not confirm it. Reconnect the dongle's AirPods and read settings again.".into());
+                return Err("The mode request was sent, but the AirPods did not confirm it. Reconnect them before trying again.".into());
             }
             thread::sleep(Duration::from_millis(100));
         }
@@ -1024,13 +1554,21 @@ impl Worker {
             self.refresh_modes(rpc)?;
             if !hearing::mode_confirmed(&plan, &self.modes) {
                 return Err(
-                    "Hearing modes changed before the request finished. Read them again.".into(),
+                    "Hearing modes changed before the request finished. Try your change again."
+                        .into(),
                 );
             }
             self.health.hearing_aid_settings = Some(settings);
             self.health.hearing_aid_editable = editable;
         }
         Ok(())
+    }
+    fn fitting_modes(&self) -> Result<hearing::ModeState, String> {
+        let modes = self.modes.state();
+        if modes.hearing_enrolled != Some(true) || modes.hearing_enabled != Some(true) {
+            return Err("Turn on Hearing Aid before editing its settings.".into());
+        }
+        Ok(modes)
     }
     fn edit(
         &mut self,
@@ -1040,7 +1578,7 @@ impl Worker {
         requested: Option<ntpods_ipc::HearingAidSettings>,
     ) -> Result<(), String> {
         let (Some(expected), Some(requested)) = (expected, requested) else {
-            return Err("Read the complete hearing profile before editing it.".into());
+            return Err("The complete hearing profile has not loaded yet.".into());
         };
         if !expected.is_valid()
             || !requested.is_valid()
@@ -1048,62 +1586,33 @@ impl Worker {
             || self.health.hearing_aid_settings != Some(expected)
         {
             return Err(
-                "Hearing settings changed or are not editable. Read them again before editing."
+                "Hearing settings changed or are not editable. Try your change again.".into(),
+            );
+        }
+        // A delayed slider gesture must never turn Hearing Aid back on.
+        let expected_modes = self.fitting_modes()?;
+        self.health.hearing_aid_editable = false;
+        let (characteristic, preserved) =
+            hearing::prepare_settings(|request| guard.exchange(rpc, request), &expected)?;
+        self.refresh_modes(rpc)?;
+        if self.modes.state() != expected_modes {
+            return Err("Hearing modes changed before the profile write. Try your change again.".into());
+        }
+        let confirmed = hearing::write_settings(
+            |request| guard.exchange(rpc, request),
+            characteristic,
+            preserved,
+            &requested,
+        )?;
+        self.refresh_modes(rpc)?;
+        if self.modes.state() != expected_modes {
+            return Err(
+                "The profile was written, but hearing modes changed. Reconnect before trying again."
                     .into(),
             );
         }
-        // Read before enabling: changing modes must not replace or rewrite the fitting.
-        hearing::prepare_settings(|request| guard.exchange(rpc, request), &expected)?;
-        self.refresh_modes(rpc)?;
-        let was_enabled = self.modes.state().hearing_enabled;
-        if was_enabled.is_none() {
-            return Err("Wait for the AirPods to report Hearing Aid before editing.".into());
-        }
-        let operation = (|| {
-            if was_enabled != Some(true) {
-                self.mode(rpc, guard, hearing::Mode::HearingAid, true)?;
-            }
-            let expected_modes = self.modes.state();
-            let (characteristic, preserved) =
-                hearing::prepare_settings(|request| guard.exchange(rpc, request), &expected)?;
-            self.refresh_modes(rpc)?;
-            if self.modes.state() != expected_modes
-                || self.modes.state().hearing_enabled != Some(true)
-            {
-                return Err(
-                    "Hearing modes changed before the profile write. Read settings again.".into(),
-                );
-            }
-            self.health.hearing_aid_editable = false;
-            let confirmed = hearing::write_settings(
-                |request| guard.exchange(rpc, request),
-                characteristic,
-                preserved,
-                &requested,
-            )?;
-            self.refresh_modes(rpc)?;
-            if self.modes.state() != expected_modes {
-                return Err(
-                    "The profile was written, but hearing modes changed. Read settings again."
-                        .into(),
-                );
-            }
-            self.health.hearing_aid_settings = Some(confirmed);
-            self.health.hearing_aid_editable = true;
-            Ok(())
-        })();
-        if let Err(error) = operation {
-            self.health.hearing_aid_editable = false;
-            if was_enabled == Some(false) && guard.check().is_ok() {
-                return match self.mode(rpc, guard, hearing::Mode::HearingAid, false) {
-                    Ok(()) => Err(format!("{error} Hearing Aid is confirmed off again.")),
-                    Err(cleanup) => Err(format!(
-                        "{error} Hearing Aid may still be active: {cleanup}"
-                    )),
-                };
-            }
-            return Err(error);
-        }
+        self.health.hearing_aid_settings = Some(confirmed);
+        self.health.hearing_aid_editable = true;
         Ok(())
     }
     fn run(
@@ -1116,12 +1625,32 @@ impl Worker {
         if local_request(command) {
             return self.run_feature(rpc, guard, command);
         }
+        if let Command::DongleLoudSoundReduction { pair_token, on } = *command {
+            let allowed = guard.settings_permission(rpc, move |d| loud_sound_permitted(d, pair_token, on));
+            let value = rpc.loud_sound_reduction(
+                allowed.clone(), &self.health.model, &self.health.firmware, on,
+            )?;
+            if !allowed() || on.is_some_and(|requested| requested != value.enabled) {
+                return Err("Loud Sound Reduction was not confirmed. Read it again before retrying.".into());
+            }
+            self.health.loud_sound_reduction = Some(value.enabled);
+            self.health.loud_sound_reduction_writable = value.writable;
+            return Ok(());
+        }
+        if let Command::SetDongleEq { expected, requested, pair_token, .. } = command {
+            return self.write_eq(rpc, guard, *expected, *requested, *pair_token);
+        }
         if !is_settings(command) {
             // Cached mode baselines must belong to the same lease as later writes and cleanup.
             rpc.acquire_settings_lease()?;
         }
+        let edit = setting(command);
+        let previous = edit.and_then(|(id, _)| self.setting_basis(id));
         self.refresh(guard.ctx, rpc)?;
-        if let Some((id, value)) = setting(command) {
+        if let Some((id, value)) = edit {
+            if self.setting_basis(id) != previous {
+                return Err("The AirPods setting changed. Try your change again.".into());
+            }
             return self.write_setting(rpc, guard, id, value);
         }
         if matches!(command, Command::RefreshDeviceSettings) {
@@ -1129,6 +1658,43 @@ impl Worker {
         }
         if is_settings(command) {
             return self.run_feature(rpc, guard, command);
+        }
+        if matches!(
+            command,
+            Command::GetHeadphoneAccommodations { .. } | Command::SetHeadphoneAccommodations { .. }
+        ) {
+            return self.accommodations(rpc, guard, command);
+        }
+        if matches!(
+            command,
+            Command::GetTransparency | Command::SetTransparency { .. }
+        ) {
+            if !self.transparency_supported() {
+                return Err("Custom Transparency is not supported by this reported model.".into());
+            }
+            let (requested, expected) = match command {
+                Command::SetTransparency { settings, expected, .. } => {
+                    (Some(settings), expected.as_ref())
+                }
+                _ => (None, None),
+            };
+            let modes = self.modes.state();
+            if requested.is_some_and(|settings| settings.enabled)
+                && self.hearing_supported()
+                && (modes.hearing_enabled != Some(false) || modes.media_enabled != Some(false))
+            {
+                return Err("Turn off hearing assistance before enabling Custom Transparency. Reconnect if it is already off.".into());
+            }
+            self.health.transparency =
+                crate::transparency::transaction(requested, expected, |request| {
+                    guard.exchange(rpc, request)
+                })?;
+            return self
+                .health
+                .transparency
+                .as_ref()
+                .map(|_| ())
+                .ok_or("Custom Transparency is not available on these AirPods.".into());
         }
         if !self.hearing_supported() {
             return Err(
@@ -1143,6 +1709,14 @@ impl Worker {
                     hearing::read_settings(&mut |request| guard.exchange(rpc, request))?;
                 self.health.hearing_aid_settings = Some(settings);
                 self.health.hearing_aid_editable = hearing::editable_value(&value, characteristic);
+                if self.modes.state().hearing_enrolled == Some(true) {
+                    let _ = self.accommodations_edits.record_source(
+                        self.accommodations_owner(),
+                        self.pair_token,
+                        value,
+                    );
+                    self.sync_modes();
+                }
                 Ok(())
             }
             Command::SetHearingAidMode { on, .. } => {
@@ -1204,7 +1778,7 @@ impl Worker {
         let baseline = hardware_diagnostics::transaction(&self.health.model, |request| {
             guard.exchange(rpc, request)
         })?
-        .ok_or("Read the saved hardware results before starting a check.")?;
+        .ok_or("Saved hardware results have not loaded yet.")?;
         self.refresh(guard.ctx, rpc)?;
         self.safe_check(guard, confirmed)?;
         let target = guard.target.id();
@@ -1334,32 +1908,21 @@ pub fn start(ctx: Ctx) {
         while !ctx.shutting_down.load(Ordering::Acquire) {
             let d = ctx.state.lock().unwrap().dongle.clone();
             worker.select(&d);
-            {
-                let mut selected = ctx.dongle_health.finder_target.lock().unwrap();
-                if selected.is_some_and(|target| !target.matches(&d)) {
-                    *selected = None;
-                    ctx.dongle_health.finder_owner.store(0, Ordering::Release);
-                }
+            let stop = ctx.dongle_health.finder.lock().unwrap().needs_stop(&d);
+            if stop && worker.health.nearby_finder.active {
+                // Retire the reading even if Stop or the following status read times out.
+                let finder = &mut worker.health.nearby_finder;
+                *finder = ntpods_ipc::NearbyFinderState {
+                    revision: finder.revision.wrapping_add(1),
+                    available_identity: finder.available_identity,
+                    ..Default::default()
+                };
             }
-            if ctx.dongle_health.finder_stop.swap(false, Ordering::AcqRel)
-                && d.present
-                && !d.ambiguous
-                && d.capabilities & 16 != 0
-            {
-                match Session::open_local(ctx.clone(), d.session, d.generation).and_then(
-                    |mut rpc| {
-                        rpc.feature(&[8])?;
-                        worker.refresh_nearby(&mut rpc)
-                    },
-                ) {
-                    Ok(()) => (),
-                    Err(_) => {
-                        let selected = ctx.dongle_health.finder_target.lock().unwrap();
-                        if selected.is_none() {
-                            ctx.dongle_health.finder_stop.store(true, Ordering::Release);
-                        }
-                    }
-                }
+            if stop && !d.pending && d.capabilities & capability::TYPED_FEATURES != 0 {
+                let _ = Session::open_local(ctx.clone(), d.session, d.generation).and_then(|mut rpc| {
+                    rpc.feature(&[feature::STOP_NEARBY_FINDER])?;
+                    worker.refresh_nearby(&mut rpc)
+                });
             }
             if !d.connected
                 || !d.controls_ready
@@ -1422,7 +1985,7 @@ pub fn start(ctx: Ctx) {
                     result(
                         &ctx,
                         &job.command,
-                        Some("Dongle connection changed. Read the settings again.".into()),
+                        Some("Dongle connection changed. Try your change again.".into()),
                     );
                 }
                 ctx.dongle_health.busy.store(false, Ordering::Release);
@@ -1447,10 +2010,13 @@ pub fn start(ctx: Ctx) {
                     Err(_) => worker.health.available = false,
                 }
             }
+            if !ctx.dongle_health.busy.load(Ordering::Acquire) {
+                worker.initialize_read(&ctx, &d);
+            }
             if last_local.elapsed() >= Duration::from_secs(2)
                 && d.present
                 && !d.ambiguous
-                && d.capabilities & 16 != 0
+                && d.capabilities & capability::TYPED_FEATURES != 0
                 && !d.pending
                 && !ctx.dongle_health.busy.load(Ordering::Acquire)
             {
@@ -1479,6 +2045,7 @@ pub fn start(ctx: Ctx) {
                     worker.paused = None;
                 }
             }
+            worker.expire_settings(Instant::now());
             worker.poll_check(&ctx, None);
             ctx.dongle_health
                 .checking
@@ -1495,6 +2062,364 @@ pub fn start(ctx: Ctx) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usb_loud_sound_reduction_requires_this_pair_and_current_write_permission() {
+        let mut d = DongleState {
+            present: true, session: 8, generation: 1, pair_token: 7, connected: true,
+            selected: true, controls_ready: true, capabilities: 0x38,
+            health: DongleHealthState { available: true, ..Default::default() },
+            ..Default::default()
+        };
+        let command = Command::DongleLoudSoundReduction { pair_token: 7, on: Some(true) };
+        assert!(supported(&command));
+        for model in ["A3454", "A2084", "A3063 ", "a3063", ""] {
+            d.health.model = model.into();
+            assert!(!loud_sound_permitted(&d, 7, None));
+        }
+        for model in ["A2931", "A2699", "A2698", "A3047", "A3048", "A3049", "A3063", "A3064", "A3065"] {
+            d.health.model = model.into();
+            assert!(loud_sound_permitted(&d, 7, None));
+        }
+        for missing in [8, 16, 32] {
+            d.capabilities = 0x38 ^ missing;
+            assert!(!loud_sound_permitted(&d, 7, None));
+        }
+        d.capabilities = 0x38;
+        d.health.loud_sound_reduction = Some(false);
+        assert!(!loud_sound_permitted(&d, 7, Some(true)));
+        d.health.loud_sound_reduction_writable = true;
+        assert!(!loud_sound_permitted(&d, 6, Some(true)));
+        assert!(!loud_sound_permitted(&d, 7, Some(false)));
+        assert!(loud_sound_permitted(&d, 7, Some(true)));
+        pending(&mut d.health, &command, true, None);
+        assert!(is_pending(&d.health, &command) && !d.health.hearing_aid_pending);
+        assert_eq!(d.health.loud_sound_reduction, Some(false));
+        pending(&mut d.health, &command, false, Some("readback unavailable".into()));
+        assert!(d.health.loud_sound_reduction.is_none() && !d.health.loud_sound_reduction_writable);
+        assert!(!loud_sound_permitted(&d, 7, Some(true)));
+    }
+
+    #[test]
+    fn clinical_mode_changes_reload_the_saved_audiogram_after_it_was_invalidated() {
+        let mut worker = Worker::default();
+        let d = DongleState {
+            present: true,
+            selected: true,
+            connected: true,
+            controls_ready: true,
+            capabilities: 8,
+            session: 7,
+            generation: 3,
+            pair_token: 11,
+            ..Default::default()
+        };
+        worker.select(&d);
+        worker.health.available = true;
+        worker.health.model = "A3063".into();
+        let packet = |packet: Vec<u8>, revision| {
+            Some(Cached {
+                packet,
+                revision,
+                age_ms: 0,
+            })
+        };
+        worker.observe_mode(2, packet(vec![4, 0, 4, 0, 9, 0, 0x2c, 1, 2, 0, 0], 1));
+        worker.observe_mode(3, packet(vec![4, 0, 4, 0, 9, 0, 0x33, 2, 0, 0, 0], 1));
+        let mut pme = vec![0; 140];
+        pme[..12].copy_from_slice(&[4, 0, 4, 0, 0x53, 0, 0x84, 0, 2, 2, 2, 2]);
+        pme[12..].copy_from_slice(crate::accommodations::Preset::ALL[0].curves());
+        worker.observe_mode(4, packet(pme, 1));
+        worker.sync_modes();
+        let mut source = vec![0; 104];
+        source[..4].copy_from_slice(&[2, 2, 0x60, 0]);
+        source[100..104].copy_from_slice(&0.5f32.to_le_bytes());
+        worker
+            .accommodations_edits
+            .record_source(worker.accommodations_owner(), 11, source)
+            .unwrap();
+        worker.sync_modes();
+        assert!(
+            worker
+                .health
+                .headphone_accommodations
+                .as_ref()
+                .unwrap()
+                .audiogram_available
+        );
+        worker.observe_mode(2, packet(vec![4, 0, 4, 0, 9, 0, 0x2c, 1, 1, 0, 0], 2));
+        worker.sync_modes();
+        assert!(
+            !worker
+                .health
+                .headphone_accommodations
+                .as_ref()
+                .unwrap()
+                .audiogram_available
+        );
+        worker.initial_reads = u8::MAX;
+        worker.initial_attempts[0] = 3;
+        worker.initial_retry_at[0] = Some(Instant::now() + Duration::from_secs(60));
+        worker.observe_mode(2, packet(vec![4, 0, 4, 0, 9, 0, 0x2c, 1, 2, 0, 0], 3));
+        worker.sync_modes();
+        assert!(matches!(
+            worker.next_initial_read(&d),
+            Some(Command::GetHearingAid)
+        ));
+        assert_eq!(worker.initial_reads & !1, u8::MAX & !1);
+    }
+
+    #[test]
+    fn automatic_reads_retry_transient_failures_with_a_bound_and_reset_for_a_new_target() {
+        let mut worker = Worker::default();
+        let mut d = DongleState {
+            present: true,
+            selected: true,
+            connected: true,
+            controls_ready: true,
+            capabilities: 8,
+            session: 7,
+            generation: 3,
+            pair_token: 11,
+            ..Default::default()
+        };
+        worker.select(&d);
+        worker.health.available = true;
+        worker.health.model = "A3063".into();
+        let command = Command::GetHearingAid;
+        worker.initial_read_finished(&command, false, Instant::now());
+        assert!(matches!(
+            worker.next_initial_read(&d),
+            Some(Command::GetHardwareDiagnostics)
+        ));
+        assert_eq!(worker.initial_reads & 1, 0);
+        worker.initial_retry_at[0] = None;
+        assert!(matches!(
+            worker.next_initial_read(&d),
+            Some(Command::GetHearingAid)
+        ));
+        worker.initial_read_finished(&command, true, Instant::now());
+        assert_eq!(worker.initial_reads & 1, 1);
+        d.generation += 1;
+        worker.select(&d);
+        worker.health.available = true;
+        worker.health.model = "A3063".into();
+        for _ in 0..3 {
+            worker.initial_read_finished(&command, false, Instant::now());
+        }
+        worker.initial_retry_at[0] = None;
+        assert!(matches!(
+            worker.next_initial_read(&d),
+            Some(Command::GetHardwareDiagnostics)
+        ));
+        d.generation += 1;
+        worker.select(&d);
+        assert_eq!(worker.initial_attempts, [0; 6]);
+    }
+
+    #[test]
+    fn initial_reads_are_read_only_once_per_pair_and_wait_for_supported_idle_target() {
+        let mut worker = Worker::default();
+        let mut d = DongleState {
+            present: true,
+            selected: true,
+            connected: true,
+            controls_ready: true,
+            capabilities: 8,
+            session: 7,
+            generation: 3,
+            pair_token: 11,
+            ..Default::default()
+        };
+        worker.select(&d);
+        worker.health.available = true;
+        worker.health.model = "A3063".into();
+        assert!(matches!(
+            worker.next_initial_read(&d),
+            Some(Command::GetHearingAid)
+        ));
+        d.microphone_active = true;
+        assert!(worker.next_initial_read(&d).is_none());
+        d.microphone_active = false;
+        for expected in [0, 1, 2, 5] {
+            let command = worker.next_initial_read(&d).unwrap();
+            assert_eq!(feature(&command), expected);
+            assert!(matches!(
+                command,
+                Command::GetHearingAid
+                    | Command::GetHardwareDiagnostics
+                    | Command::GetHearingMetadata { .. }
+                    | Command::GetTransparency
+            ));
+            worker.initial_reads |= 1 << feature(&command);
+        }
+        assert!(worker.next_initial_read(&d).is_none());
+        d.generation += 1;
+        worker.select(&d);
+        worker.health.available = true;
+        worker.health.model = "A2084".into();
+        assert!(matches!(
+            worker.next_initial_read(&d),
+            Some(Command::GetTransparency)
+        ));
+        worker.health.model = "A3063".into();
+        assert!(matches!(
+            worker.next_initial_read(&d),
+            Some(Command::GetHearingAid)
+        ));
+        d.selected = false;
+        assert!(worker.next_initial_read(&d).is_none());
+    }
+
+    #[test]
+    fn accommodations_dongle_zero_requires_clinical_off_and_rejects_stale_slots() {
+        let mut worker = Worker {
+            target: Target {
+                session: 17,
+                generation: 3,
+            },
+            pair_token: 29,
+            ..Default::default()
+        };
+        let mut pme = vec![0; 140];
+        pme[..12].copy_from_slice(&[4, 0, 4, 0, 0x53, 0, 0x84, 0, 2, 0, 2, 1]);
+        pme[12..].copy_from_slice(crate::accommodations::Preset::ALL[8].curves());
+        let packet = |packet: Vec<u8>, revision| {
+            Some(Cached {
+                packet,
+                revision,
+                age_ms: 0,
+            })
+        };
+        worker.observe_mode(4, packet(pme.clone(), 5));
+        worker.sync_modes();
+        let view = worker.health.headphone_accommodations.as_ref().unwrap();
+        assert_eq!(
+            (view.session, view.revision, view.phone, view.media),
+            (29, 5, Some(false), Some(true))
+        );
+        assert!(view.preset.is_some());
+        assert_eq!(
+            view.result,
+            Some(ntpods_ipc::AccommodationsResult::Reported)
+        );
+        assert!(!view.editable && !view.pending && view.error.is_none());
+        assert!(worker.modes.accommodations_report(29, 5).is_err());
+        worker.observe_mode(2, packet(vec![4, 0, 4, 0, 9, 0, 0x2c, 1, 2, 0, 0], 1));
+        worker.observe_mode(3, packet(vec![4, 0, 4, 0, 9, 0, 0x33, 2, 0, 0, 0], 1));
+        worker.sync_modes();
+        assert!(
+            worker
+                .health
+                .headphone_accommodations
+                .as_ref()
+                .unwrap()
+                .editable
+        );
+        assert_eq!(
+            worker.modes.accommodations_report(29, 5).unwrap().packet()[9],
+            0
+        );
+        worker.mode_fences[2] = Some(5);
+        worker.modes.invalidate_report(4);
+        worker.observe_mode(4, packet(pme.clone(), 5));
+        worker.sync_modes();
+        assert!(worker
+            .health
+            .headphone_accommodations
+            .as_ref()
+            .unwrap()
+            .phone
+            .is_none());
+        worker.observe_mode(4, packet(pme.clone(), 6));
+        worker.sync_modes();
+        assert_eq!(
+            worker
+                .health
+                .headphone_accommodations
+                .as_ref()
+                .unwrap()
+                .revision,
+            6
+        );
+        worker.observe_mode(4, packet(pme, 0));
+        worker.sync_modes();
+        assert!(worker
+            .health
+            .headphone_accommodations
+            .as_ref()
+            .unwrap()
+            .phone
+            .is_none());
+        worker.select(&DongleState {
+            present: true,
+            session: 18,
+            generation: 3,
+            ..Default::default()
+        });
+        assert!(worker.health.headphone_accommodations.is_none());
+    }
+
+    #[test]
+    fn accommodations_cache_requires_fresh_slot_revision_and_resets_with_usb_target() {
+        let mut worker = Worker {
+            target: Target {
+                session: 17,
+                generation: 3,
+            },
+            pair_token: 29,
+            ..Default::default()
+        };
+        let mut pme = vec![0; 140];
+        pme[..12].copy_from_slice(&[4, 0, 4, 0, 0x53, 0, 0x84, 0, 2, 2, 1, 2]);
+        pme[12..].copy_from_slice(crate::accommodations::Preset::ALL[0].curves());
+        let packet = |packet: Vec<u8>, revision| {
+            Some(Cached {
+                packet,
+                revision,
+                age_ms: 0,
+            })
+        };
+        worker.observe_mode(2, packet(vec![4, 0, 4, 0, 9, 0, 0x2c, 2, 0, 0, 0], 1));
+        worker.observe_mode(3, packet(vec![4, 0, 4, 0, 9, 0, 0x33, 2, 0, 0, 0], 1));
+        worker.observe_mode(4, packet(pme.clone(), 5));
+        worker.sync_modes();
+        let view = worker.health.headphone_accommodations.as_ref().unwrap();
+        assert_eq!(
+            (view.session, view.revision, view.phone, view.media),
+            (29, 5, Some(true), Some(false))
+        );
+        assert!(view.editable);
+        worker.mode_fences[2] = Some(5);
+        worker.modes.invalidate_report(4);
+        worker.observe_mode(4, packet(pme.clone(), 5));
+        worker.sync_modes();
+        assert!(worker
+            .health
+            .headphone_accommodations
+            .as_ref()
+            .unwrap()
+            .phone
+            .is_none());
+        worker.observe_mode(4, packet(pme, 6));
+        worker.sync_modes();
+        assert_eq!(
+            worker
+                .health
+                .headphone_accommodations
+                .as_ref()
+                .unwrap()
+                .revision,
+            6
+        );
+        worker.select(&DongleState {
+            present: true,
+            session: 17,
+            generation: 4,
+            ..Default::default()
+        });
+        assert!(worker.health.headphone_accommodations.is_none());
+    }
     #[test]
     fn terminal_hardware_checks_do_not_block_ear_polling_or_lose_their_status() {
         let ear = ntpods_ipc::HardwareDiagnosticEar {
@@ -1574,6 +2499,101 @@ mod tests {
         assert!(!profile_matches(&request, &state));
     }
     #[test]
+    fn fresh_reports_invalidate_only_dependent_settings() {
+        let mut worker = Worker::default();
+        let records = |revision, mode, actions, mask| {
+            [(0x0D, mode), (0x16, actions), (0x1A, mask), (0x2E, 50)]
+                .into_iter()
+                .map(|(id, value)| (id, crate::dongle_features::Setting {
+                    age_ms: 0, revision, value,
+                }))
+                .collect()
+        };
+        worker.observe_settings(records(10, 4, 0x0501, 7));
+        assert_eq!(worker.setting_basis(0x2E), Some(4));
+        let hold = worker.setting_basis(0x16);
+        worker.observe_settings(records(10, 3, 0x0105, 6));
+        assert_eq!(worker.setting_basis(0x0D), Some(4));
+        worker.observe_settings(records(11, 3, 0x01050501, 6));
+        assert_eq!(worker.setting_basis(0x2E), Some(3));
+        assert_eq!(worker.setting_basis(0x1A), Some(6));
+        assert_eq!(worker.setting_basis(0x16), hold, "previous actions only");
+        worker.observe_settings(records(12, 3, 0x0105, 6));
+        assert_ne!(worker.setting_basis(0x16), hold);
+        assert_eq!(worker.setting_basis(0x28), None);
+    }
+    #[test]
+    fn usb_eq_needs_a_supported_model_and_a_fresh_report_after_a_gap() {
+        let mut worker = Worker::default();
+        let eq = Equalizer { mode: 2, low: 0, mid: 50, high: 100 };
+        let report = |revision, eq| Some(Cached {
+            age_ms: 0, revision, packet: aap::eq_command(eq).to_vec(),
+        });
+        for (model, firmware) in [("A3063", "8B34"), ("unknown", "9A348")] {
+            worker.observe_metadata(Some((model.into(), firmware.into(), String::new())));
+            worker.observe_eq(report(1, eq));
+            assert_eq!(worker.health.eq, None);
+        }
+        worker.observe_metadata(Some(("A3063".into(), "9A348".into(), String::new())));
+        worker.observe_eq(report(u32::MAX, eq));
+        assert_eq!(worker.health.eq, Some(eq));
+        worker.observe_eq(None);
+        worker.observe_eq(report(u32::MAX, eq));
+        assert_eq!(worker.health.eq, None);
+        worker.observe_eq(report(1, eq));
+        assert_eq!(worker.health.eq, Some(eq));
+        worker.observe_eq(report(2, Equalizer { mid: 101, ..eq }));
+        assert_eq!(worker.health.eq, None);
+        worker.observe_eq(report(3, eq));
+        worker.observe_metadata(None);
+        assert_eq!(worker.health.eq, None);
+        assert_eq!(worker.eq_revision, None);
+    }
+
+    #[test]
+    fn settings_timeout_does_not_depend_on_another_successful_read() {
+        let mut worker = Worker::default();
+        let token = worker.setting_writes.begin_control(&mut worker.settings, 0x23, 2, false);
+        worker.setting_writes.finish_control(&mut worker.settings, 0x23, 2, token, true);
+        worker.sync_settings();
+        let now = Instant::now();
+        worker.expire_settings(now);
+        assert_eq!(worker.health.device_controls_pending.get(&0x23), Some(&2));
+        worker.expire_settings(now + Duration::from_secs(11));
+        assert!(worker.health.device_controls_pending.is_empty());
+        assert!(worker.health.device_settings_error.is_some());
+    }
+    #[test]
+    fn en352_needs_a_new_report_after_a_gap_even_after_a_silent_edit() {
+        let control = |device_id| Command::SetDeviceControl { id: 0x37, value: 1, device_id };
+        assert!(!supported(&control(None)));
+        assert!(!supported(&Command::SetFeature { feature: 0x37, on: true }));
+        assert!(supported(&control(Some("dongle:1:2".into()))));
+        let mut worker = Worker::default();
+        worker.observe_metadata(Some(("A3063".into(), "9B47".into(), "serial".into())));
+        let report = |revision| BTreeMap::from([(
+            0x37,
+            crate::dongle_features::Setting { age_ms: 0, revision, value: 2 },
+        )]);
+        worker.observe_settings(report(7));
+        assert_eq!(worker.setting_basis(0x37), Some(2));
+        assert!(device_models::control(&worker.settings, 0x37, 1));
+        let token = worker.setting_writes.begin_control(&mut worker.settings, 0x37, 1, false);
+        worker.setting_writes.finish_control(&mut worker.settings, 0x37, 1, token, true);
+        worker.observe_settings(report(7));
+        assert_eq!(worker.health.device_controls_requested.get(&0x37), Some(&1));
+        assert_eq!(worker.health.device_controls.get(&0x37), Some(&2));
+        worker.observe_settings(BTreeMap::new());
+        assert_eq!(worker.setting_basis(0x37), None);
+        assert!(!worker.health.device_controls_requested.contains_key(&0x37));
+        for revision in [6, 7] {
+            worker.observe_settings(report(revision));
+            assert!(!device_models::control(&worker.settings, 0x37, 1));
+        }
+        worker.observe_settings(report(8));
+        assert!(device_models::control(&worker.settings, 0x37, 1));
+    }
+    #[test]
     fn setting_readback_requires_a_new_revision_and_discards_missing_values() {
         let mut worker = Worker::default();
         let records = |revision, value| {
@@ -1605,6 +2625,27 @@ mod tests {
         assert!(worker.health.device_controls.is_empty());
     }
     #[test]
+    fn mixed_raw_settings_reach_health_without_enabling_unsupported_legacy_writes() {
+        let mut worker = Worker::default();
+        worker.observe_metadata(Some(("A3063".into(), "9A348".into(), "serial".into())));
+        let mut snapshot = vec![1, 3];
+        for (id, value) in [(0x24, 0x00022301u32), (0x16, 0x01050501), (0x28, 1)] {
+            snapshot.push(id);
+            snapshot.extend(0u32.to_le_bytes());
+            snapshot.extend(1u32.to_le_bytes());
+            snapshot.extend(value.to_le_bytes());
+        }
+        worker.observe_settings(crate::dongle_features::settings(&snapshot).unwrap());
+        assert_eq!(worker.health.device_controls.len(), 3);
+        assert_eq!(worker.health.device_controls[&0x24], 0x00022301);
+        assert_eq!(worker.health.device_controls[&0x16], 0x01050501);
+        assert_eq!(worker.health.device_controls[&0x28], 1);
+        assert!(!device_models::control(&worker.settings, 0x24, 0x0200));
+        assert!(!device_models::control(&worker.settings, 0x24, 0x0300));
+        assert!(device_models::control(&worker.settings, 0x16, 0x0105));
+        assert!(device_models::control(&worker.settings, 0x28, 2));
+    }
+    #[test]
     fn finder_survives_aacp_reconnect_but_never_pair_or_usb_replacement() {
         let mut worker = Worker::default();
         let mut d = DongleState {
@@ -1628,6 +2669,18 @@ mod tests {
         assert!(!worker.health.nearby_finder.active);
         d.session = 11;
         assert!(!target.matches(&d));
+    }
+    #[test]
+    fn queued_fitting_requires_a_current_enrolled_on_report() {
+        let mut worker = Worker::default();
+        assert!(worker.fitting_modes().is_err());
+        for (enrolled, on, editable) in [(1, 1, true), (1, 2, false), (2, 1, false), (2, 0, false)] {
+            worker.modes.observe(&[4, 0, 4, 0, 9, 0, 0x2c, enrolled, on, 0, 0]);
+            assert_eq!(worker.fitting_modes().is_ok(), editable);
+        }
+        worker.modes.observe(&[4, 0, 4, 0, 9, 0, 0x2c, 1, 1, 0, 0]);
+        worker.modes.invalidate_report(2);
+        assert!(worker.fitting_modes().is_err());
     }
     #[test]
     fn mode_confirmation_waits_for_a_new_device_report_not_cached_bytes() {
@@ -1883,6 +2936,45 @@ mod tests {
         assert!(!worker.health.hearing_aid_editable);
         assert!(worker.modes.state().hearing_enabled.is_none());
     }
+    #[test]
+    fn wrapped_hearing_commands_respect_any_inner_target() {
+        for id in ["", "dongle:1:2", "11:22:33:44:55:66"] {
+            let expected = (!id.is_empty()).then_some(id);
+            for command in [
+                Command::SetHearingAidMode { device_id: id.into(), request_id: 1, on: false },
+                Command::SetMediaAssist { device_id: id.into(), request_id: 2, on: true },
+                Command::SetHearingAid {
+                    device_id: id.into(),
+                    request_id: 3,
+                    on: true,
+                    expected: None,
+                    expected_boost_request: None,
+                    settings: None,
+                },
+            ] {
+                assert_eq!(explicit_target(&command), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn dongle_game_mode_accepts_only_the_switch() {
+        for enabled in [false, true] {
+            for target_ms in [None, Some(15)] {
+                for adaptive in [None, Some(false), Some(true)] {
+                    assert_eq!(
+                        supported(&Command::SetPlaybackGameMode {
+                            enabled,
+                            target_ms,
+                            adaptive,
+                        }),
+                        target_ms.is_none() && adaptive.is_none()
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn nested_or_unrelated_commands_are_not_forwarded() {
         assert!(!supported(&Command::GetLoudSoundReduction));

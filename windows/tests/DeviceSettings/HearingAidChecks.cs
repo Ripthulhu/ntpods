@@ -5,12 +5,20 @@ internal static class HearingAidChecks
 {
     public static void Run(Action<bool, string> check)
     {
+        HearingBackupChecks.Run(check);
         CheckDraft(check);
+        CheckManualAudiogram(check);
+        CheckMediaReadiness(check);
+        CheckBoostReversal(check);
         CheckEnableRecovery(check);
         CheckMediaRequest(check);
         CheckModeRequest(check);
+        CheckSentMode(check);
+        CheckPairBoundWrites(check);
         CheckRefreshOwnership(check);
         CheckDraftOrdering(check);
+        CheckGainSwipe(check);
+        CheckBoostRequests(check);
         var request = new HearingAidRequest();
         request.Update(false, 1);
         ulong id = request.Begin(true);
@@ -64,6 +72,310 @@ internal static class HearingAidChecks
         Console.WriteLine("Hearing assistance request checks passed.");
     }
 
+    private static void CheckManualAudiogram(Action<bool, string> check)
+    {
+        var reported = new HearingAidSettings {
+            LeftEq = [5, 10, 15, 20, 25, 30, 35, 40], RightEq = [10, 15, 20, 25, 30, 35, 40, 45],
+            RightAmplification = 0.25f, OwnVoice = 0.5f
+        };
+        var state = new Snapshot {
+            DeviceId = "pair", HearingAidEnabled = true, MediaAssistEnabled = false,
+            HearingAidEditable = true, HearingAidSettings = reported
+        };
+        var request = new HearingAidRequest();
+        request.Update(true, 1);
+        var edit = new HearingAidEditState();
+        edit.Update(state, true);
+        double[] left = [5, 10, 15, 22, 25, 30, 35, 40];
+        double[] right = [10, 15, 20, 25, 30, 35, 40, 47];
+        check(edit.EditCurve(left, right) && edit.Dirty && !edit.TuningDirty &&
+            edit.CanApplyTo("pair", applyCurve: true) && !edit.CanApplyTo("other", applyCurve: true) &&
+            request.BeginFitting("pair", edit, routed: false) is null && request.Pending is null,
+            "Valid threshold edits must wait for Apply on this pair.");
+        edit.EditTone(0.5f);
+        var tone = request.BeginFitting("pair", edit, routed: false)!;
+        check(tone.Settings!.SameValues(reported with { LeftTone = 0.5f, RightTone = 0.5f }) &&
+            edit.Dirty && !edit.TuningDirty && !edit.CanApplyTo("pair", applyCurve: true),
+            "Automatic tuning must send the reported thresholds and wait for readback before Apply.");
+        request.Complete(new(tone.Cmd, tone.RequestId, true, ""));
+        state.HearingAidSettings = tone.Settings;
+        edit.Update(state, true);
+        check(edit.Draft!.LeftEq[3] == 22 && edit.Draft.RightEq[7] == 47 && !edit.CanApplyTo("pair") &&
+            !edit.EditCurve([double.NaN], right) && request.BeginFitting("pair", edit, false, applyCurve: true) is null,
+            "Tuning readback retains unsent thresholds, and incomplete curves cannot be applied.");
+        edit.EditCurve(left, right);
+        var applied = request.BeginFitting("pair", edit, false, applyCurve: true)!;
+        check(applied.Expected!.SameValues(tone.Settings) && applied.Settings!.SameValues(edit.Draft) &&
+            applied.Settings.LeftEq[3] == 22 && applied.Settings.RightEq[7] == 47 && applied.Settings.LeftTone == 0.5f,
+            "Explicit Apply uses both validated curves against the newly confirmed tuning.");
+        left[3] = 23;
+        edit.EditCurve(left, right);
+        request.Complete(new(applied.Cmd, applied.RequestId, true, ""));
+        state.HearingAidSettings = applied.Settings;
+        edit.Update(state, true);
+        check(edit.Draft!.LeftEq[3] == 23 && edit.Baseline!.LeftEq[3] == 22 &&
+            !edit.CanApplyTo("pair") && edit.CanApplyTo("pair", applyCurve: true),
+            "A later threshold edit needs its own Apply even when made during an earlier write.");
+        edit.CancelWrite();
+        check(!edit.Dirty && edit.Draft!.SameValues(applied.Settings), "Leaving the editor discards unsent thresholds.");
+    }
+
+    private static void CheckMediaReadiness(Action<bool, string> check)
+    {
+        var state = new Snapshot {
+            DeviceId = "pair", HearingAidEnabled = true, MediaAssistAvailable = true, HearingAidEditable = true,
+            HearingAidSettings = new() { LeftEq = new float[8], RightEq = new float[8] },
+        };
+        var edit = new HearingAidEditState();
+        edit.Update(state, true);
+        check(!edit.Editable && !edit.EditTone(0.5f) && !edit.EditCurve(new double[8], new double[8]) &&
+            edit.Draft!.SameValues(state.HearingAidSettings),
+            "A native fitting stays visible but cannot be edited until Media Assist reports independently.");
+        foreach (bool media in new[] { false, true })
+        {
+            state.MediaAssistEnabled = media;
+            edit.Update(state, true);
+            check(!edit.Dirty && edit.EditTone(0.5f), "Either Media Assist report permits a new edit.");
+            state.MediaAssistEnabled = null;
+            edit.Update(state, true);
+            check(!edit.Editable && !edit.Dirty && edit.Baseline!.SameValues(state.HearingAidSettings),
+                "Losing the report cancels a queued gesture without discarding the profile.");
+        }
+        edit.Update(state, true, routed: true);
+        check(edit.Editable, "The USB route keeps its independent fitting authorization.");
+    }
+
+    private static void CheckBoostReversal(Action<bool, string> check)
+    {
+        var reported = new HearingAidSettings { LeftEq = new float[8], RightEq = new float[8], OwnVoice = 0.75f };
+        var state = new Snapshot {
+            DeviceId = "pair", HearingAidEnabled = true, MediaAssistEnabled = false,
+            HearingAidEditable = true, HearingAidSettings = reported
+        };
+        var request = new HearingAidRequest();
+        request.Update(true, 1);
+        var edit = new HearingAidEditState();
+        edit.Update(state, true);
+        edit.EditConversationBoost(true);
+        var on = request.BeginFitting("pair", edit, false)!;
+        edit.EditConversationBoost(false);
+        edit.EditTone(0.5f);
+        check(request.QueueEdit(edit.TuningDirty) && !request.TakeEdit(), "A reversal and tone wait behind Boost On.");
+        request.Complete(new(on.Cmd, on.RequestId, true, ""));
+        state.HearingAidBoostRequested = true;
+        edit.Update(state, true);
+        var off = request.BeginFitting("pair", edit, false)!;
+        check(off.ExpectedBoostRequest == true && off.Expected!.SameValues(reported) && off.Settings!.SameValues(reported) &&
+            edit.TuningDirty && edit.Draft!.LeftTone == 0.5f,
+            "A reversal matching the old report must send Boost alone and keep the newer tone.");
+        request.Complete(new(off.Cmd, off.RequestId, true, ""));
+        check(request.BeginFitting("pair", edit, false) is null, "Command completion alone cannot release Tone.");
+        state.HearingAidBoostRequested = null;
+        edit.Update(state, true);
+        var tone = request.BeginFitting("pair", edit, false)!;
+        check(tone.ExpectedBoostRequest is null && tone.Expected!.SameValues(reported) &&
+            tone.Settings!.SameValues(reported with { LeftTone = 0.5f, RightTone = 0.5f }),
+            "After the reversal readback, Tone targets the confirmed profile without restoring Boost.");
+        request.Complete(new(tone.Cmd, tone.RequestId, true, ""));
+        state.HearingAidSettings = tone.Settings;
+        edit.Update(state, true);
+        check(!edit.Dirty && !edit.Sending, "The last confirmed tuning is not sent again.");
+    }
+
+    private static void CheckPairBoundWrites(Action<bool, string> check)
+    {
+        var mode = new HearingAidRequest("set_hearing_aid_mode");
+        var media = new HearingAidRequest("set_media_assist");
+        var state = new Snapshot {
+            DeviceId = "pair-A", HearingAidEnabled = true, HearingAidEnrolled = true, HearingAidEditable = true,
+            MediaAssistEnabled = false,
+            HearingAidSettings = new() { LeftEq = new float[8], RightEq = new float[8] },
+            HearingAidBoostRequested = true,
+        };
+        check(mode.BeginMode("", true, routed: false) is null && media.BeginMode(" ", false, routed: false) is null &&
+            mode.Pending is null && media.Pending is null, "A missing target must not start a hearing request.");
+        var aidCommand = mode.BeginMode(state.DeviceId, false, routed: false);
+        var mediaCommand = media.BeginMode(state.DeviceId, true, routed: false);
+        mode.Reset();
+        media.Reset();
+
+        var edit = new HearingAidEditState();
+        mode.Update(true, 1);
+        edit.Update(state, true);
+        edit.EditTone(0.5f);
+        check(mode.BeginFitting("pair-B", edit, routed: false) is null && mode.Pending is null,
+            "A delayed gesture for A cannot be submitted using B's identifier.");
+        var fitting = mode.BeginFitting(state.DeviceId, edit, routed: false);
+        mode.Reset();
+        state.DeviceId = "pair-B";
+        mode.Update(true, 1);
+        edit.Update(state, true);
+        check(aidCommand is SetHearingAidModeCmd { DeviceId: "pair-A", On: false } &&
+            mediaCommand is SetMediaAssistCmd { DeviceId: "pair-A", On: true } &&
+            fitting is { DeviceId: "pair-A", ExpectedBoostRequest: true, Settings.LeftTone: 0.5f } &&
+            fitting.Expected!.SameValues(state.HearingAidSettings),
+            "All queued commands retain A's identity when B reports identical settings.");
+        check(!edit.Dirty && mode.BeginFitting(state.DeviceId, edit, routed: false) is null &&
+            edit.EditTone(-0.5f) && mode.BeginFitting(state.DeviceId, edit, routed: false) is { DeviceId: "pair-B" },
+            "Only a new gesture on B can submit a fitting for B.");
+        mode.Reset();
+        state.DeviceId = "dongle:1:2";
+        edit.Update(state, true);
+        mode.Update(true, 1);
+        check(edit.EditTone(0.25f) && mode.BeginFitting(state.DeviceId, edit, routed: true) is { DeviceId: null },
+            "A wrapped fitting does not send its synthetic identifier as a native target.");
+        mode.Reset();
+        check(mode.BeginMode(state.DeviceId, true, routed: true) is SetHearingAidModeCmd { DeviceId: null } &&
+            media.BeginMode(state.DeviceId, false, routed: true) is SetMediaAssistCmd { DeviceId: null },
+            "Wrapped commands keep the dongle route outside the native device ID.");
+    }
+
+    private static void CheckSentMode(Action<bool, string> check)
+    {
+        const string command = "set_hearing_aid_mode";
+        var mode = new HearingAidRequest(command);
+        mode.Update(false, 1);
+        ulong on = mode.Begin(true);
+        mode.Update(false, 2, sentMode: true);
+        check(mode.Complete(new(command, on, true, "")) && mode.SwitchOn && mode.Enabled == false &&
+            mode.CanDisable && !mode.EnableUnconfirmed && !mode.QueueEdit(),
+            "A silent On can be reversed without authorizing edits or changing the last report.");
+        ulong off = mode.Begin(false);
+        check(!mode.SwitchOn && !mode.Complete(new(command, on, true, "")) &&
+            mode.Complete(new(command, off, false, "")) && mode.SwitchOn,
+            "A rejected reversal restores the sent selection and ignores the earlier result.");
+        off = mode.Begin(false);
+        mode.Complete(new(command, off, true, ""));
+        mode.Update(false, 3, sentMode: false);
+        mode.Update(false, 2, sentMode: true);
+        check(!mode.SwitchOn && !mode.CanDisable && mode.CanEnable(true) && !mode.CanEnable(false),
+            "Silent Off survives an older snapshot and still requires enrollment for the next On.");
+
+        var state = new Snapshot {
+            DeviceId = "pair", Model = "A3063", Connected = true, MicState = "idle",
+            HearingAidEnrolled = true, HearingAidEnabled = true, HearingAidEditable = true, MediaAssistEnabled = false,
+            HearingAidSettings = new() { LeftEq = new float[8], RightEq = new float[8] },
+        };
+        state.DeviceControls[ControlId.GainSwipe] = 2;
+        var edit = new HearingAidEditState();
+        mode.Update(true, 4);
+        edit.Update(state, true);
+        check(mode.ConfirmedOn && mode.CanSetGainSwipe(state) && edit.EditTone(0.5f) && mode.QueueEdit(),
+            "A device report allows a fresh gesture.");
+        state.HearingAidRequested = false;
+        mode.Update(true, 5, sentMode: false);
+        edit.Update(state, true);
+        check(!mode.SwitchOn && !mode.TakeEdit() && !mode.QueueEdit() && !mode.CanSetGainSwipe(state) &&
+            !edit.Dirty && !edit.Editable && !edit.EditConversationBoost(true),
+            "Silent Off drops a delayed fitting edit even if the last report still says On.");
+        state.HearingAidRequested = true;
+        mode.Update(true, 5, sentMode: true);
+        edit.Update(state, true);
+        check(mode.SwitchOn && !mode.ConfirmedOn && !mode.QueueEdit() && !mode.CanSetGainSwipe(state) && !edit.Editable,
+            "Reversing to On without a new report cannot unlock fitting or swipe controls.");
+        state.HearingAidRequested = null;
+        mode.Update(true, 6);
+        edit.Update(state, true);
+        check(mode.ConfirmedOn && !mode.TakeEdit() && mode.CanSetGainSwipe(state) && edit.CanApply &&
+            !edit.Dirty && edit.Draft?.LeftTone == 0, "Confirmation must not replay the old gesture.");
+        mode.Update(null, 7, sentMode: true);
+        check(mode.CanDisable && !mode.QueueEdit(), "Unknown mode still permits reversal of a sent On.");
+        mode.Reset();
+        check(mode.SentMode is null && !mode.SwitchOn && !mode.CanDisable, "Sent modes are connection-specific.");
+    }
+
+    private static void CheckGainSwipe(Action<bool, string> check)
+    {
+        const byte swipe = ControlId.GainSwipe;
+        var state = new Snapshot {
+            DeviceId = "pair", Model = "A3063", Connected = true, MicState = "idle",
+            HearingAidEnrolled = true, HearingAidEnabled = true,
+        };
+        var request = new HearingAidRequest("set_hearing_aid_mode");
+        request.Update(true, 1);
+        check(!request.CanSetGainSwipe(state), "Swipe needs a report from this connection.");
+        state.DeviceControls[swipe] = 2;
+        check(request.CanSetGainSwipe(state) && DeviceSettingStatus.ToggleValue(swipe, true) == 1 &&
+            DeviceSettingStatus.ToggleValue(swipe, false) == 2, "A fitted device supports both swipe directions.");
+        state.DeviceControlsPending[swipe] = 1;
+        check(!request.CanSetGainSwipe(state) && DeviceSettingStatus.DisplayValue(state, swipe) == 1,
+            "A pending swipe choice is visible and cannot be submitted twice.");
+        state.DeviceControlsPending.Clear();
+        state.DeviceControlsRequested[swipe] = 1;
+        check(request.CanSetGainSwipe(state) && DeviceSettingStatus.DisplayValue(state, swipe) == 1 &&
+            state.DeviceControls[swipe] == 2, "A quiet swipe change stays reversible without rewriting the report.");
+        state.DeviceControls[swipe] = 3;
+        check(!request.CanSetGainSwipe(state) && DeviceSettingStatus.DisplayValue(state, swipe) is null,
+            "An invalid swipe report takes precedence over a previously sent choice.");
+        state.DeviceControls[swipe] = 2;
+        state.HearingAidEnrolled = null;
+        check(!request.CanSetGainSwipe(state), "Unknown enrollment cannot enable the swipe control.");
+        state.HearingAidEnrolled = true;
+        state.MicCaptureActive = true;
+        check(!request.CanSetGainSwipe(state), "Swipe changes wait while the microphone is active.");
+        state.MicCaptureActive = false;
+        state.LinkStale = true;
+        check(!request.CanSetGainSwipe(state), "An old link must not receive swipe changes.");
+        state.LinkStale = false;
+        state.Model = "unknown";
+        check(!request.CanSetGainSwipe(state), "Unsupported devices cannot inherit the gesture.");
+        state.Model = "A3063";
+        check(request.QueueEdit() && !request.CanSetGainSwipe(state) &&
+            !request.QueueEdit(dirty: false) && !request.TakeEdit() && request.CanSetGainSwipe(state),
+            "Returning to the original fitting cancels a queued write and releases the swipe control.");
+        request.Begin(false);
+        check(!request.CanSetGainSwipe(state), "A pending mode change blocks the gesture.");
+        request.Update(false, 2);
+        request.Cancel();
+        check(!request.CanSetGainSwipe(state), "A reported Off wins over an older On snapshot.");
+    }
+
+    private static void CheckBoostRequests(Action<bool, string> check)
+    {
+        var reported = new HearingAidSettings {
+            LeftEq = new float[8], RightEq = new float[8], RightAmplification = 0.25f, OwnVoice = 0.75f
+        };
+        var state = new Snapshot {
+            DeviceId = "pair", HearingAidEnabled = true, HearingAidEditable = true, HearingAidSettings = reported,
+            MediaAssistEnabled = false,
+        };
+        var edit = new HearingAidEditState();
+        edit.Update(state, true);
+        check(edit.EditConversationBoost(true) && edit.Dirty, "Boost changes the current draft.");
+        edit.BeginWrite(state.DeviceId);
+        edit.EditTone(0.5f);
+        state.HearingAidBoostRequested = true;
+        edit.Update(state, true);
+        check(!edit.Sending && edit.Dirty && edit.ExpectedBoostRequest == true && edit.Baseline!.SameValues(reported) &&
+            edit.Draft is { LeftConversationBoost: true, RightConversationBoost: true, LeftTone: 0.5f },
+            "A silent boost write retains a newer tone edit and the raw expected fitting.");
+        edit.CancelWrite();
+        check(edit.Draft is { LeftConversationBoost: true, RightConversationBoost: true, LeftTone: 0 } &&
+            !edit.Dirty && edit.EditConversationBoost(false) && edit.Dirty && edit.Draft!.SameValues(reported),
+            "Turning boost back off must write even if the device's last read was already Off.");
+        edit.BeginWrite(state.DeviceId);
+        state.HearingAidBoostRequested = false;
+        edit.Update(state, true);
+        check(!edit.Sending && !edit.Dirty && edit.ExpectedBoostRequest == false,
+            "A sent Off is distinct from an absent request.");
+        edit.EditTone(-0.25f);
+        state.HearingAidBoostRequested = null;
+        check(!edit.Update(state, true) && edit.ExpectedBoostRequest is null && edit.Dirty &&
+            edit.Draft is { LeftTone: -0.25f, OwnVoice: 0.75f, RightAmplification: 0.25f },
+            "Confirming boost while dragging must preserve the newer edit and untouched fitting values.");
+        state.HearingAidBoostRequested = true;
+        edit.Update(state, true);
+        check(!edit.Dirty && edit.Draft!.LeftConversationBoost, "An unrelated boost change supersedes a stale draft.");
+        state.HearingAidEnabled = false;
+        edit.Update(state, true);
+        check(edit.ExpectedBoostRequest is null && edit.Draft!.SameValues(reported),
+            "Disabling hearing assistance removes any old boost choice.");
+        state.HearingAidEnabled = true;
+        edit.Update(state, true);
+        edit.Update(state, false);
+        check(edit.Draft is null && edit.ExpectedBoostRequest is null, "A disconnect clears the requested boost.");
+    }
+
     private static void CheckMediaRequest(Action<bool, string> check)
     {
         var request = new HearingAidRequest("set_media_assist");
@@ -86,28 +398,30 @@ internal static class HearingAidChecks
     {
         var request = new HearingAidRequest("set_hearing_aid_mode");
         request.Update(true, 1);
-        check(request.QueueEdit(requireApply: true) && request.ManualEditQueued && !request.TakeEdit() && request.EditQueued,
-            "An audiogram edit must remain queued until Apply, even after the tuning debounce expires.");
-        check(request.QueueEdit() && request.ManualEditQueued && !request.TakeEdit(),
-            "A later slider gesture must not automatically send an uncommitted audiogram.");
-        check(request.TakeEdit(explicitApply: true) && !request.ManualEditQueued && !request.EditQueued,
-            "Apply must take a complete audiogram draft once and clear its manual queue.");
+        check(request.QueueEdit() && request.TakeEdit() && !request.EditQueued,
+            "A tuning gesture is submitted without an Apply action.");
+        ulong writing = request.Begin(true, "set_hearing_aid");
+        check(request.QueueEdit() && !request.TakeEdit() && request.EditQueued,
+            "New gestures wait behind the current profile write without losing the final value.");
+        request.Complete(new("set_hearing_aid", writing, true, ""));
+        check(request.TakeEdit() && !request.EditQueued,
+            "Completion releases the coalesced next edit exactly once.");
         check(request.QueueEdit() && request.TakeEdit(),
             "A tuning-only gesture retains automatic debouncing after a manual draft has finished.");
-        request.QueueEdit(requireApply: true);
+        request.QueueEdit();
         check(!request.Update(false, 1) && request.EditQueued,
             "An old mode report must not discard a newer audiogram draft.");
-        check(request.Update(false, 2) && !request.EditQueued && !request.ManualEditQueued,
+        check(request.Update(false, 2) && !request.EditQueued,
             "A fresh Off report must invalidate the card draft and its queued Apply.");
         request.Update(true, 3);
-        check(!request.TakeEdit(explicitApply: true),
+        check(!request.TakeEdit(),
             "Re-enabling the mode must not revive edits discarded by Off.");
-        request.QueueEdit(requireApply: true);
+        request.QueueEdit();
         check(request.Update(null, 4) && !request.EditQueued,
             "A fresh unknown mode must invalidate an unsent personal draft.");
 
         var original = new HearingAidSettings { LeftEq = new float[8], RightEq = new float[8] };
-        var snapshot = new Snapshot { DeviceId = "pair", HearingAidEditable = true, HearingAidSettings = original };
+        var snapshot = new Snapshot { DeviceId = "pair", HearingAidEditable = true, HearingAidSettings = original, MediaAssistEnabled = false };
         var edit = new HearingAidEditState();
         edit.Update(snapshot, true);
         edit.EditTone(0.75f);
@@ -118,7 +432,7 @@ internal static class HearingAidChecks
         request.Update(true, 7);
         check(!edit.Dirty && edit.Draft!.SameValues(original) && !request.TakeEdit(),
             "Turning the mode off and on must restore actual settings instead of resurrecting an unsent tone draft.");
-        request.QueueEdit(requireApply: true);
+        request.QueueEdit();
         check(!request.Update(false, 8, verifying: true) && !request.EditQueued,
             "Temporary verification state cancels scheduling without discarding the preserved readback.");
 
@@ -265,7 +579,7 @@ internal static class HearingAidChecks
                 "The wider amplification range must not widen tone validation.");
         var balancedRead = original with { LeftAmplification = 0.75f, RightAmplification = 1.25f };
         edit.Update(new Snapshot { DeviceId = "balanced", HearingAidSettings = balancedRead,
-            HearingAidEditable = true }, true);
+            HearingAidEditable = true, MediaAssistEnabled = false }, true);
         check(edit.Draft!.SameValues(balancedRead) && edit.Editable && !edit.Dirty &&
               edit.Amplification == 1 && edit.Balance == 0.5f && edit.EditTone(0) &&
               edit.Draft.SameValues(balancedRead with { LeftTone = 0, RightTone = 0 }),
@@ -274,7 +588,7 @@ internal static class HearingAidChecks
         {
             var uncommon = original with { LeftAmplification = gains.Item1, RightAmplification = gains.Item2 };
             edit.Update(new Snapshot { DeviceId = "uncommon", HearingAidSettings = uncommon,
-                HearingAidEditable = true }, true);
+                HearingAidEditable = true, MediaAssistEnabled = false }, true);
             check(edit.Editable && !edit.Dirty && edit.Draft!.SameValues(uncommon) &&
                 edit.Amplification is >= 0 and <= 1 && edit.Balance is >= -1 and <= 1 &&
                 edit.EditTone(0) && edit.Draft.SameValues(uncommon with { LeftTone = 0, RightTone = 0 }),
@@ -283,7 +597,7 @@ internal static class HearingAidChecks
                 edit.Draft.RightAmplification == edit.Balance * 0.5f && edit.Baseline!.SameValues(uncommon),
                 "An explicit gain edit uses the displayed balance and preserves the original expected baseline.");
         }
-        var snapshot = new Snapshot { DeviceId = "first", HearingAidSettings = original, HearingAidEditable = true };
+        var snapshot = new Snapshot { DeviceId = "first", HearingAidSettings = original, HearingAidEditable = true, MediaAssistEnabled = false };
         check(edit.Update(snapshot, true) && edit.Draft!.SameValues(original) && !edit.Dirty,
             "Reading settings populates the draft without queuing a write.");
         check(!ReferenceEquals(edit.Draft!.LeftEq, original.LeftEq), "Draft curves must not mutate device readback.");
@@ -317,7 +631,14 @@ internal static class HearingAidChecks
             "A later editable read starts from device values without restoring discarded edits.");
         edit.Reset();
         edit.Update(snapshot, true);
-        check(edit.EditConversationBoost(false) && edit.Draft!.SameValues(original with { LeftConversationBoost = false }),
+        check(edit.SplitBoostLabel == "HearingAid.LeftOnly", "A mixed Boost report must name the active ear.");
+        snapshot.HearingAidSettings = original with { LeftConversationBoost = false, RightConversationBoost = true };
+        edit.Update(snapshot, true);
+        check(edit.SplitBoostLabel == "HearingAid.RightOnly" && !edit.Dirty, "Displaying right-only Boost must not send a change.");
+        snapshot.HearingAidSettings = original;
+        edit.Update(snapshot, true);
+        check(edit.EditConversationBoost(false) && edit.SplitBoostLabel is null &&
+            edit.Draft!.SameValues(original with { LeftConversationBoost = false }),
             "Changing conversation boost must preserve asymmetric tone and every unrelated setting.");
         edit.Reset();
         edit.Update(snapshot, true);
@@ -326,7 +647,7 @@ internal static class HearingAidChecks
         check(edit.EditBalance(0.25f) && edit.Draft!.LeftAmplification == -0.125f && edit.Draft.RightAmplification == 0.125f,
             "Balance adds and subtracts half its value while preserving mean amplification.");
         var balanced = original with { LeftAmplification = -0.5f, RightAmplification = 0.5f };
-        edit.Update(new Snapshot { DeviceId = snapshot.DeviceId, HearingAidSettings = balanced, HearingAidEditable = true }, true);
+        edit.Update(new Snapshot { DeviceId = snapshot.DeviceId, HearingAidSettings = balanced, HearingAidEditable = true, MediaAssistEnabled = false }, true);
         check(edit.EditAmplification(1) && edit.Amplification == 1 && edit.Balance == 1 &&
             edit.Draft!.LeftAmplification == 0.5f && edit.Draft.RightAmplification == 1.5f,
             "Maximum amplification must retain balance and allow Apple's full per-ear gain range.");
@@ -336,7 +657,7 @@ internal static class HearingAidChecks
             edit.Draft.RightAmplification == -0.5f && edit.Balance == 1,
             "Minimum amplification must retain balance at Apple's negative gain boundary.");
         var amplified = original with { LeftAmplification = 0.5f, RightAmplification = 0.5f };
-        edit.Update(new Snapshot { DeviceId = snapshot.DeviceId, HearingAidSettings = amplified, HearingAidEditable = true }, true);
+        edit.Update(new Snapshot { DeviceId = snapshot.DeviceId, HearingAidSettings = amplified, HearingAidEditable = true, MediaAssistEnabled = false }, true);
         check(edit.EditBalance(1) && edit.Amplification == 0.75f && edit.Balance == 1 &&
             edit.Draft!.LeftAmplification == 0 && edit.Draft.RightAmplification == 1,
             "Maximum balance must retain the requested amplification for the rest of the drag.");
@@ -385,5 +706,28 @@ internal static class HearingAidChecks
         edit.Update(new Snapshot { DeviceId = "legacy", HearingAidSettings = original }, true);
         check(edit.Draft!.SameValues(original) && !edit.Editable && !edit.CanApply,
             "Older snapshots can display reported settings but cannot authorize editing.");
+        snapshot = new Snapshot { DeviceId = "live", HearingAidSettings = original, HearingAidEditable = true, MediaAssistEnabled = false };
+        edit.Update(snapshot, true);
+        edit.EditTone(0.5f);
+        var written = edit.Draft!;
+        edit.BeginWrite(snapshot.DeviceId);
+        edit.EditConversationBoost(false);
+        var latest = edit.Draft!;
+        snapshot.HearingAidPending = true;
+        snapshot.HearingAidEditable = false;
+        check(!edit.Update(snapshot, true) && edit.Sending && edit.Dirty && edit.CanApply,
+            "A pending own write must retain the latest gesture and its validated hearing profile.");
+        snapshot.HearingAidPending = false;
+        snapshot.HearingAidEditable = true;
+        snapshot.HearingAidSettings = written;
+        edit.Update(snapshot, true);
+        check(!edit.Sending && edit.Dirty && edit.Draft!.SameValues(latest) && edit.Baseline!.SameValues(written),
+            "Own readback rebases the next hearing edit while retaining both complete audiograms.");
+        edit.BeginWrite(snapshot.DeviceId);
+        edit.EditTone(-0.5f);
+        snapshot.HearingAidError = "Read failed.";
+        edit.Update(snapshot, true);
+        check(!edit.Sending && !edit.CanApply && edit.Draft is null,
+            "A failed readback discards pending hearing edits and cannot trigger an automatic retry.");
     }
 }

@@ -61,13 +61,20 @@ static void conversion_checks()
     assert(!RenderRingWrite(&ring, input, 12, 8));
     assert(ring.Count == 0);
 
-    std::vector<uint16_t> maximum(RENDER_PACKET_MAX_BYTES / 4, 1);
-    assert(RenderRingWrite(&ring, maximum.data(), (unsigned)maximum.size() * 2, 4));
-    assert(RenderRingWrite(&ring, maximum.data(), (unsigned)maximum.size() * 2, 4));
-    assert(ring.Count == RENDER_RING_BYTES);
-    assert(!RenderRingWrite(&ring, maximum.data(), (unsigned)maximum.size() * 2 + 4, 4));
+    // The largest PCM16 packet replaces exactly one queued frame and wraps.
+    std::vector<uint16_t> maximum(RENDER_PACKET_MAX_BYTES / 2);
+    for (unsigned i = 0; i < maximum.size(); ++i) maximum[i] = (uint16_t)(i * 13);
     assert(RenderRingWrite(&ring, input + 1, 4, 4));
+    assert(RenderRingWrite(&ring, maximum.data(), RENDER_PACKET_MAX_BYTES, 4));
+    assert(!RenderRingWrite(&ring, maximum.data(), RENDER_PACKET_MAX_BYTES + 4, 4));
     assert(ring.DroppedFrames == 1 && ring.Count == RENDER_RING_BYTES);
+    uint32_t chunk[RENDER_READ_MAX_BYTES / 4];
+    for (unsigned offset = 0; offset < maximum.size(); offset += RENDER_READ_MAX_BYTES / 4) {
+        assert(RenderRingTake(&ring, chunk, sizeof(chunk)) == sizeof(chunk));
+        for (unsigned i = 0; i < RENDER_READ_MAX_BYTES / 4; ++i)
+            assert(chunk[i] == float_oracle(maximum[offset + i]));
+    }
+    assert(!ring.Count);
 }
 
 static void gated_packet_checks()
@@ -102,6 +109,157 @@ static void gated_packet_checks()
                 assert(output[channel] == expected);
             }
         }
+    }
+}
+
+static void native_layout_checks()
+{
+    using Result = RenderSubmitResult;
+    for (unsigned stride : {0u, 2u, 4u, 8u, 12u, 16u, 24u, 32u, 36u}) {
+        for (auto mask : {0ull, 3ull, 0x3full, 0x60full, 0x63full, 0x10000063full}) {
+            const bool valid = ((stride == 4 || stride == 8) && mask == 3) ||
+                (stride == 24 && (mask == 0x3f || mask == 0x60f)) || (stride == 32 && mask == 0x63f);
+            assert(RenderSourceLayoutValid(stride, mask) == valid);
+        }
+    }
+    for (unsigned stride : {24u, 32u}) {
+        RenderPackets packets = {};
+        const unsigned bytes = stride * 480;
+        assert(RenderSubmit(&packets, 0, false, 0, 0, 0, 19200 + stride, stride) == Result::Invalid);
+        assert(RenderSubmit(&packets, 0, false, 0, 0, 0, bytes - 4, stride) == Result::Invalid);
+        assert(RenderSubmit(&packets, 0, false, 0, 0x200, 8, bytes, stride) == Result::Invalid);
+        assert(RenderSubmit(&packets, 0, false, 0, 0x200, stride, 19200, stride) == Result::Accepted);
+        assert(RenderPacketLength(&packets, 0, 19200, stride) == stride);
+        assert(RenderPacketLength(&packets, 0, 19200, stride) == 0);
+        assert(MicBytesToHns(bytes, 48000 * stride) == 100000);
+    }
+}
+
+static void native_reader_checks()
+{
+    RenderProvider provider = {};
+    RenderProviderOnline(&provider, true);
+    RenderProviderOpen(&provider, true);
+    provider.Streams = 1;
+    auto& ring = provider.Ring;
+    assert(!RenderMultichannelReadValid(16, 0));
+    assert(!RenderMultichannelReadValid(16 + 481 * 32, 481));
+    assert(!RenderMultichannelReadValid(16, std::numeric_limits<unsigned>::max()));
+    assert(RenderProviderReady(&provider, 1));
+    const uint16_t pcm[] = {0x7fff, 0x8000};
+    assert(RenderProviderWrite(&provider, pcm, sizeof(pcm), 4, 3));
+    uint32_t converted[12] = {};
+    assert(RenderRingTakeMultichannel(&ring, converted, sizeof(converted), ring.Generation, 1) == 24);
+    assert(converted[0] == 1 && converted[1] == ring.Generation && converted[2] == 2 && converted[3] == 3);
+    assert(converted[4] == float_oracle(pcm[0]) && converted[5] == float_oracle(pcm[1]));
+
+    for (unsigned mask : {3u, 0x3fu, 0x60fu, 0x63fu}) {
+        const unsigned channels = mask == 3 ? 2 : mask == 0x63f ? 8 : 6;
+        const unsigned stride = channels * 4;
+        const unsigned old = ring.Generation;
+        assert(RenderProviderReady(&provider, 1));
+        const unsigned generation = ring.Generation;
+        const unsigned drops = ring.DroppedFrames;
+        assert(old != generation && !RenderRingQueuedFrames(&ring));
+
+        // Overflow across a packet boundary. Every sample identifies its channel and frame.
+        std::vector<uint32_t> input(5281 * channels);
+        for (unsigned i = 0; i < input.size(); ++i) input[i] = 0x3e000000u + i;
+        for (unsigned i = 0; i < 11; ++i)
+            assert(RenderProviderWrite(&provider, input.data() + i * 480 * channels, 480 * stride, stride, mask));
+        assert(RenderProviderWrite(&provider, input.data() + 5280 * channels, stride, stride, mask));
+        assert(RenderRingQueuedFrames(&ring) == 4800 && ring.Count == 4800 * stride);
+        assert(ring.DroppedFrames - drops == 481);
+
+        constexpr unsigned capacity = 16 + 480 * 32;
+        std::vector<uint32_t> output(capacity / 4 + 1, 0xdeadbeefu);
+        assert(!RenderRingTakeMultichannel(&ring, output.data(), capacity, old, 480));
+        assert(!RenderRingTakeMultichannel(&ring, output.data(), capacity - 4, generation, 480));
+        assert(!RenderRingTakeMultichannel(&ring, output.data(), capacity + 4, generation, 480));
+        assert(!RenderRingTakeMultichannel(&ring, nullptr, capacity, generation, 480));
+        if (mask == 3) {
+            assert(!RenderProviderWrite(&provider, input.data(), 32, 32, 0x63f));
+        } else {
+            assert(!RenderProviderWrite(&provider, input.data(), 8, 8, 3));
+        }
+        assert(RenderRingQueuedFrames(&ring) == 4800 && ring.DroppedFrames - drops == 481);
+        assert(std::all_of(output.begin(), output.end(), [](auto word) { return word == 0xdeadbeefu; }));
+        unsigned offset = 481;
+        while (offset < 5281) {
+            const unsigned limit = offset == 481 ? 1 : 480;
+            const unsigned frames = (std::min)(5281 - offset, limit);
+            std::fill(output.begin(), output.end(), 0xdeadbeefu);
+            const auto used = RenderRingTakeMultichannel(&ring, output.data(), 16 + limit * 32, generation, limit);
+            assert(used == 16 + frames * stride);
+            assert(output[0] == 1 && output[1] == generation && output[2] == channels && output[3] == mask);
+            assert(!memcmp(output.data() + 4, input.data() + offset * channels, frames * stride));
+            assert(output[used / 4] == 0xdeadbeefu);
+            offset += frames;
+            assert(RenderRingQueuedFrames(&ring) == 5281 - offset);
+        }
+        assert(!RenderRingTakeMultichannel(&ring, output.data(), capacity, generation, 480));
+        if (channels == 6)
+            assert(!RenderProviderWrite(&provider, input.data(), stride, stride, mask == 0x3f ? 0x60f : 0x3f));
+    }
+}
+
+static void legacy_surround_checks()
+{
+    for (unsigned mask : {0x3fu, 0x60fu, 0x63fu}) {
+        const unsigned channels = mask == 0x63f ? 8 : 6;
+        const unsigned stride = channels * 4;
+        RenderRing ring = {};
+        ring.Head = ring.Tail = 4799 * stride;
+        // Isolated inputs in Windows speaker order cross the ring boundary.
+        float input[8 * 8] = {};
+        for (unsigned i = 0; i < channels; ++i) input[i * channels + i] = 1.0f;
+        assert(RenderRingWrite(&ring, input, channels * stride, stride, mask));
+        float output[16] = {};
+        RenderStereoRead read = {};
+        assert(!RenderRingTake(&ring, output, sizeof(output)));
+        assert(!RenderRingTakeCurrent(&ring, output, sizeof(output), ring.Generation - 1, &read));
+        assert(RenderRingQueuedFrames(&ring) == channels);
+        const auto bytes = RenderRingTakeCurrent(&ring, output, channels * 8, ring.Generation, &read);
+        assert(bytes == channels * 8);
+        RenderRingFlush(&ring); // A later stream can reuse the ring before the mix finishes.
+        RenderFinishStereoRead(&read, output, bytes);
+        const float weights[] = {11, 11, 8, 3, 8, 8};
+        const float wide[] = {10, 10, 7, 3, 5, 5, 5, 5};
+        for (unsigned i = 0; i < channels; ++i) {
+            const float gain = (channels == 6 ? weights[i] : wide[i]) / 32.0f;
+            assert(output[2 * i] == (i == 3 || !(i & 1) ? gain : 0.0f));
+            assert(output[2 * i + 1] == (i == 2 || (i & 1) ? gain : 0.0f));
+        }
+        assert(!ring.Count && !ring.DroppedFrames);
+        for (float sample : {-2.0f, -1.0f, 1.0f, 2.0f}) {
+            std::fill_n(input, channels, sample);
+            assert(RenderRingWrite(&ring, input, stride, stride, mask));
+            assert(RenderRingTake(&ring, output, sizeof(output), &read) == 8);
+            RenderFinishStereoRead(&read, output, 8);
+            assert(output[0] == (sample < 0 ? -0.9375f : 0.9375f) && output[1] == output[0]);
+        }
+        std::fill_n(input, channels, 0.0f);
+        input[0] = -0.5f;
+        input[1] = 1.0f / 65536.0f;
+        assert(RenderRingWrite(&ring, input, stride, stride, mask));
+        assert(RenderRingTake(&ring, output, 8, &read) == 8);
+        RenderFinishStereoRead(&read, output, 8);
+        const float front = (channels == 6 ? 11.0f : 10.0f) / 32.0f;
+        assert(output[0] == input[0] * front && output[1] == input[1] * front);
+        const uint32_t invalid[] = {0x7fc00000, 0xff800000, 0x7f800000, 0x80000000, 0, 1, 0, 0};
+        assert(RenderRingWrite(&ring, invalid, stride, stride, mask));
+        assert(RenderRingTake(&ring, output, 8, &read) == 8);
+        RenderFinishStereoRead(&read, output, 8);
+        assert(output[0] == 0 && output[1] == 0);
+
+        std::vector<float> full(480 * channels, 0.125f);
+        std::vector<float> stereo(961, -1.0f);
+        assert(RenderRingWrite(&ring, full.data(), 480 * stride, stride, mask));
+        assert(RenderRingTake(&ring, stereo.data(), 3840, &read) == 3840);
+        RenderFinishStereoRead(&read, stereo.data(), 3840);
+        assert(std::all_of(stereo.begin(), stereo.end() - 1, [](float x) { return x == 0.1171875f; }));
+        assert(stereo.back() == -1.0f && !read.Channels);
+        assert(std::all_of(std::begin(read.Data), std::end(read.Data), [](auto x) { return x == 0; }));
     }
 }
 
@@ -151,6 +309,146 @@ static void ring_checks()
     assert(RenderRingTake(&ring, &output, 3) == 0);
 }
 
+static void stalled_reader_checks()
+{
+    RenderProvider provider = {};
+    RenderProviderOnline(&provider, true);
+    RenderProviderOpen(&provider, true);
+    assert(RenderProviderReady(&provider, 1));
+    provider.Streams = 1;
+    auto& ring = provider.Ring;
+    const unsigned generation = ring.Generation;
+    const unsigned baseline = std::numeric_limits<unsigned>::max() - 479;
+    ring.DroppedFrames = baseline;
+
+    // A 170 ms stall overwrites 70 ms. Only the newest 100 ms can be read.
+    uint64_t packet[480], output[480];
+    for (unsigned tick = 0; tick < 17; ++tick) {
+        std::fill(std::begin(packet), std::end(packet), tick);
+        assert(RenderProviderWrite(&provider, packet, sizeof(packet)));
+        if (tick == 10) assert(ring.DroppedFrames == 0);
+    }
+    assert(ring.DroppedFrames - baseline == 7 * 480);
+    assert(ring.Count == RENDER_RING_BYTES && ring.Generation == generation);
+    for (unsigned tick = 7; tick < 17; ++tick) {
+        assert(RenderRingTakeCurrent(&ring, output, sizeof(output), generation) == sizeof(output));
+        assert(std::all_of(std::begin(output), std::end(output),
+            [tick](auto frame) { return frame == tick; }));
+    }
+    assert(!RenderRingTakeCurrent(&ring, output, sizeof(output), generation));
+    assert(ring.Count == 0 && ring.DroppedFrames - baseline == 7 * 480);
+
+    assert(RenderProviderReady(&provider, 0));
+    assert(RenderProviderReady(&provider, 1));
+    assert(RenderProviderWrite(&provider, packet, sizeof(packet)));
+    assert(!RenderRingTakeCurrent(&ring, output, sizeof(output), generation));
+    assert(ring.Count == sizeof(packet) && ring.DroppedFrames - baseline == 7 * 480);
+    RenderProviderOpen(&provider, false);
+    RenderProviderOpen(&provider, true);
+    assert(ring.Count == 0 && ring.DroppedFrames == 0);
+}
+
+static void delayed_render_checks()
+{
+    using Result = RenderSubmitResult;
+    constexpr unsigned long long period = 100000; // 480 frames
+    for (unsigned current : {1u, 0xffffffffu}) {
+        RenderPackets packets = {};
+        // After notifying Windows of current - 1, the freed slot belongs
+        // to current + 1. Advancing immediately would reject its submission.
+        assert(RenderPacketDelay(&packets, current, true, -1, period) == -10000);
+        assert(RenderPacketDelay(&packets, current, false, -1, period) == -1);
+        assert(RenderPacketDelay(&packets, current, true, -60000, period) == -60000);
+        assert(RenderPacketDelay(&packets, current, true, -1, 20000) == -5000);
+        assert(RenderSubmit(&packets, current, true, current + 1, 0, 0, 3840, 8) == Result::Accepted);
+        assert(RenderPacketDelay(&packets, current, true, -1, period) == -1);
+        assert(RenderPacketLength(&packets, current + 1, 3840, 8) == 3840);
+        assert(RenderSubmit(&packets, current + 1, true, current + 1, 0, 0, 3840, 8) == Result::Late);
+        packets.EndOfStream = true;
+        assert(RenderPacketDelay(&packets, current, true, -1, period) == -1);
+    }
+
+    // Repeated callbacks 12 ms late must not permanently consume 2 ms
+    // of queued audio each time. A larger stall still rebases.
+    RenderClock clock = {};
+    RenderClockReset(&clock, 0);
+    RenderPackets packets = {};
+    unsigned long long rebase = 0;
+    for (unsigned n = 1; n <= 100; n += 3) {
+        const auto now = n * period + 120000;
+        unsigned long long slip = 0;
+        const auto due = RenderClockTimerDelay(&clock, now, (n + 1) * period + rebase, &slip);
+        rebase += RenderPacketRebase(slip, period);
+        assert(slip == 20000 && !rebase);
+        const auto delay = RenderPacketDelay(&packets, n, true, due, period);
+        assert(delay == -10000);
+        const auto next = RenderClockTimerDelay(&clock, now + 10000, (n + 2) * period, &slip);
+        assert(next == -70000);
+    }
+    assert(RenderPacketRebase(10000, 40000) == 0);
+    assert(RenderPacketRebase(10001, 40000) == 10001);
+    assert(RenderPacketRebase(50001, 400000) == 50001);
+}
+
+static void render_recovery_checks()
+{
+    RenderClock clock = {};
+    RenderClockReset(&clock, 0);
+    unsigned long long offset = 0;
+    assert(RenderClockSet(&clock, 0, 11, 10));
+    RenderClockCommit(&clock, 0, 480);
+    for (unsigned n = 1; n <= 10; ++n)
+        RenderClockCommit(&clock, n * 110000ull, 480);
+    assert(clock.Phase == RenderClockCompleted && !clock.SlowdownAcknowledged);
+    assert(RenderClockSet(&clock, 1100000, 10, 0));
+    assert(clock.SlowdownAcknowledged && clock.Phase == RenderClockCancelled);
+    const auto settled = clock;
+    const auto value = RenderClockValue(&clock, 1200000);
+
+    // Nothing to repay on a minor slip. A large slip is repaid at 1%
+    // only when the upcoming completion leaves enough time to refill.
+    assert(RenderPacketSchedule(&clock, -1, 25000, 100000, true, &offset) == -1);
+    assert(!offset && !clock.RecoverableHns);
+    assert(RenderPacketSchedule(&clock, -1, 180000, 100000, true, &offset) == -1);
+    assert(RenderPacketSchedule(&clock, -90000, 0, 100000, true, &offset) == -90000);
+    unsigned long long ignored = 0;
+    assert(RenderClockTimerDelay(&clock, 1200000, value + 100000, &ignored) == -100000);
+    assert(!ignored && offset == 180000 && clock.RecoverableHns == offset);
+    for (unsigned n = 0; n < 180; ++n) {
+        assert(RenderPacketSchedule(&clock, -100000, 0, 100000, true, &offset) == -99000);
+        assert(offset == (179 - n) * 1000 && clock.RecoverableHns == offset);
+    }
+    assert(RenderPacketSchedule(&clock, -100000, 0, 100000, true, &offset) == -100000);
+    assert(RenderClockValue(&clock, 1200000) == value);
+    assert(clock.ActualFrames == settled.ActualFrames && clock.NominalFrames == settled.NominalFrames);
+
+    // Never collect more than 20 ms, or pay off an unrelated old rebase.
+    assert(RenderPacketSchedule(&clock, -1, 220000, 50000, true, &offset) == -1);
+    assert(clock.RecoverableHns == 200000 && offset == 220000);
+    for (unsigned n = 0; n < 400; ++n)
+        assert(RenderPacketSchedule(&clock, -50000, 0, 50000, true, &offset) == -49500);
+    assert(offset == 20000 && !clock.RecoverableHns);
+    for (unsigned period : {39999u, 100001u, 100000u}) {
+        RenderPacketSchedule(&clock, -1, 30000, 100000, true, &offset);
+        assert(clock.RecoverableHns == 30000);
+        assert(RenderPacketSchedule(&clock, -100000, 0, period, period != 100000, &offset) == -100000);
+        assert(!clock.RecoverableHns);
+    }
+    RenderPacketSchedule(&clock, -1, 250001, 100000, true, &offset);
+    assert(!clock.RecoverableHns);
+    RenderPacketSchedule(&clock, -1, 30000, 100000, true, &offset);
+    assert(RenderClockSetRate(&clock, 1200000, 95));
+    assert(!clock.RecoverableHns && !clock.SlowdownAcknowledged);
+    clock = settled;
+    RenderPacketSchedule(&clock, -1, 30000, 100000, true, &offset);
+    RenderClockReset(&clock, 1200000);
+    assert(!clock.RecoverableHns && !clock.SlowdownAcknowledged);
+    assert(RenderClockSet(&clock, 1200000, 11, 10));
+    assert(RenderClockSet(&clock, 1200000, 10, 0)); // cancelled before completion
+    RenderPacketSchedule(&clock, -1, 30000, 100000, true, &offset);
+    assert(!clock.RecoverableHns && !clock.SlowdownAcknowledged);
+}
+
 static void packet_checks()
 {
     RenderPackets packets = {};
@@ -191,12 +489,24 @@ static void packet_checks()
     assert(RenderSubmit(&packets, 0, false, 0, 0x200, 8, 3840, 8) == Result::Accepted);
     assert(RenderPacketLength(&packets, 0, 3840, 8) == 8);
     RenderResetPackets(&packets);
-    assert(RenderSubmit(&packets, 0, false, 0, 0, 0, 9604, 4) == Result::Invalid);
+    assert(RenderSubmit(&packets, 0, false, 0, 0, 0, 19204, 4) == Result::Invalid);
+    assert(RenderSubmit(&packets, 0, false, 0, 0, 0, 19200, 4) == Result::Accepted);
+    assert(RenderPacketLength(&packets, 0, 19200, 4) == 19200);
     assert(RenderSubmit(&packets, 0, false, 0, 0, 0, 19200, 8) == Result::Accepted);
     RenderResetPackets(&packets);
     assert(RenderSubmit(&packets, 0, false, 0, 0, 0, 19208, 8) == Result::Invalid);
     assert(RenderSubmit(&packets, 0, false, 0, 0, 0, 3840, 0) == Result::Invalid);
     assert(RenderPacketLength(&packets, 0, 3840, 0) == 0);
+
+    for (unsigned current : {0u, 0xffffffffu}) {
+        RenderResetPackets(&packets);
+        const unsigned next = current + 1;
+        assert(RenderSubmit(&packets, current, false, current, 0, 0, 1920) == Result::Accepted);
+        assert(RenderSubmit(&packets, current, false, next, 0, 0, 1920) == Result::Accepted);
+        assert(RenderSubmit(&packets, current, false, current, 0x200, 480, 1920) == Result::Accepted);
+        assert(RenderPacketLength(&packets, current, 1920) == 480);
+        assert(RenderPacketLength(&packets, next, 1920) == 0);
+    }
 }
 
 static void pause_restart_generation_checks()
@@ -216,12 +526,32 @@ static void pause_restart_generation_checks()
     assert(RenderRingWrite(&ring, newPacket, sizeof(newPacket)));
     assert(ring.Generation == observedGeneration + 2);
     assert(ring.DroppedFrames == observedDrops);
-    assert(RenderRingTake(&ring, output, sizeof(output)) == sizeof(newPacket));
+    // A read already in flight still carries the old generation. Do not
+    // consume the new stream's onset even if it fits a single read.
+    const unsigned tail = ring.Tail;
+    std::fill(std::begin(output), std::end(output), 0xaaaabbbbu);
+    assert(RenderRingTakeCurrent(&ring, output, sizeof(output), observedGeneration) == 0);
+    assert(ring.Tail == tail && ring.Count == sizeof(newPacket) && ring.DroppedFrames == observedDrops);
+    assert(std::all_of(std::begin(output), std::end(output), [](auto x) { return x == 0xaaaabbbbu; }));
+    assert(RenderRingTakeCurrent(&ring, output, sizeof(output), ring.Generation) == sizeof(newPacket));
     assert(std::equal(std::begin(newPacket), std::end(newPacket), std::begin(output)));
 
     ring.Generation = std::numeric_limits<unsigned>::max();
     RenderRingFlush(&ring);
     assert(ring.Generation == 0 && ring.Count == 0);
+    // Zero after wrap is a real generation. Check partial reads and the same
+    // bounds as READ_PCM, including a wrapped stereo pair.
+    ring.Head = ring.Tail = RENDER_RING_BYTES - RENDER_FRAME_BYTES;
+    const uint64_t onset[] = {0x1122334455667788ull, 0x8877665544332211ull};
+    assert(RenderRingWrite(&ring, onset, sizeof(onset)));
+    assert(!RenderRingTakeCurrent(&ring, output, sizeof(onset), std::numeric_limits<unsigned>::max()));
+    assert(!RenderRingTakeCurrent(&ring, output, RENDER_FRAME_BYTES - 1, 0));
+    assert(!RenderRingTakeCurrent(&ring, output, RENDER_READ_MAX_BYTES + RENDER_FRAME_BYTES, 0));
+    assert(!RenderRingTakeCurrent(&ring, nullptr, RENDER_FRAME_BYTES, 0));
+    assert(RenderRingTakeCurrent(&ring, output, RENDER_FRAME_BYTES, 0) == RENDER_FRAME_BYTES);
+    assert(output[0] == onset[0] && ring.Count == RENDER_FRAME_BYTES);
+    assert(RenderRingTake(&ring, output, sizeof(output)) == RENDER_FRAME_BYTES);
+    assert(output[0] == onset[1] && ring.Count == 0);
     RenderRingFlush(&ring);
     assert(ring.Generation == 1);
 }
@@ -258,12 +588,12 @@ static void provider_checks()
     assert(!RenderProviderReady(&first, 1));
     RenderProviderOpen(&first, true);
     RenderProviderOpen(&second, true);
-    RenderProviderWrite(&first, &sample, sizeof(sample));
+    assert(!RenderProviderWrite(&first, &sample, sizeof(sample)));
     assert(!RenderProviderConnected(&first) && first.Ring.Count == 0);
     assert(!RenderProviderReady(&first, 2));
     assert(RenderProviderReady(&first, 1));
     assert(RenderProviderConnected(&first) && !RenderProviderConnected(&second));
-    RenderProviderWrite(&first, &sample, sizeof(sample));
+    assert(RenderProviderWrite(&first, &sample, sizeof(sample)));
     assert(first.Ring.Count == sizeof(sample) && second.Ring.Count == 0);
 
     // Reconfiguring a codec clears old PCM while preserving the open endpoint.
@@ -271,10 +601,10 @@ static void provider_checks()
     assert(RenderProviderReady(&first, 0));
     assert(RenderProviderConnected(&first) && first.Ring.Count == 0);
     assert(first.Ring.Generation == generation + 1);
-    RenderProviderWrite(&first, &sample, sizeof(sample));
+    assert(!RenderProviderWrite(&first, &sample, sizeof(sample)));
     assert(RenderRingTake(&first.Ring, &output, sizeof(output)) == 0);
     assert(RenderProviderReady(&first, 1));
-    RenderProviderWrite(&first, &sample, sizeof(sample));
+    assert(RenderProviderWrite(&first, &sample, sizeof(sample)));
     assert(RenderRingTake(&first.Ring, &output, sizeof(output)) == sizeof(output));
     assert(output == sample);
 
@@ -283,7 +613,7 @@ static void provider_checks()
     RenderProviderOpen(&first, true);
     assert(!RenderProviderConnected(&first));
     assert(RenderProviderReady(&first, 1));
-    RenderProviderWrite(&first, &sample, sizeof(sample));
+    assert(RenderProviderWrite(&first, &sample, sizeof(sample)));
     RenderProviderOnline(&first, false);
     assert(!RenderProviderConnected(&first) && !first.Ready && first.Ring.Count == 0);
     assert(!RenderProviderReady(&first, 1));
@@ -291,8 +621,44 @@ static void provider_checks()
     assert(!RenderProviderConnected(&first));
     assert(RenderProviderReady(&first, 1));
     first.Streams = 0;
-    RenderProviderWrite(&first, &sample, sizeof(sample));
+    assert(!RenderProviderWrite(&first, &sample, sizeof(sample)));
     assert(first.Ring.Count == 0);
+}
+
+static void restart_during_adjustment_checks()
+{
+    for (unsigned interval : {9u, 11u}) {
+        RenderProvider provider = {};
+        RenderClock clock = {};
+        RenderProviderOnline(&provider, true);
+        RenderProviderOpen(&provider, true);
+        provider.Streams = 1;
+        assert(RenderProviderReady(&provider, 1));
+        const auto previous = provider.Ring.Generation;
+        RenderClockReset(&clock, 0);
+        assert(RenderClockSet(&clock, 0, interval, 20));
+        uint16_t pcm[480] = {0x4000u, 0xc000u};
+        assert(RenderProviderWrite(&provider, pcm, sizeof(pcm), 4));
+        RenderClockCommit(&clock, 50000, 240);
+        const auto now = 50000ull + interval * 2500u;
+        assert(RenderClockNow(&clock, now) == 75000);
+        assert(RenderProviderReady(&provider, 0));
+        RenderClockReset(&clock, now);
+        assert(!RenderProviderWrite(&provider, pcm, sizeof(pcm), 4));
+        assert(RenderProviderReady(&provider, 1));
+        RenderClockReset(&clock, now);
+        // Half of the next 5 ms period has elapsed. A reset keeps that phase.
+        assert(RenderClockDeadline(&clock, now, 100000) == now + 25000);
+        assert(clock.Phase == RenderClockIdle && provider.Ring.Count == 0);
+        assert(!RenderProviderWrite(&provider, pcm, sizeof(pcm) - 1, 4));
+        assert(RenderProviderWrite(&provider, pcm, sizeof(pcm), 4));
+        uint32_t output[480] = {};
+        assert(!RenderRingTakeCurrent(&provider.Ring, output, sizeof(output), previous));
+        assert(RenderRingTakeCurrent(&provider.Ring, output, sizeof(output), provider.Ring.Generation)
+            == sizeof(output));
+        assert(output[0] == float_oracle(0x4000u) && output[1] == float_oracle(0xc000u));
+        assert(provider.Ring.Count == 0 && provider.Ring.DroppedFrames == 0);
+    }
 }
 
 static void finite_clock_checks()
@@ -369,6 +735,7 @@ static void clock_expiry_and_delay_checks()
         const auto expiry = epoch + 100000000;
         const auto expiryValue = RenderClockValue(&clock, expiry);
         // Timer inversion must account for the switch to nominal at expiry.
+        assert(RenderClockValue(&clock, expiry + 12345) == expiryValue + 12345);
         assert(RenderClockDeadline(&clock, expiry - 100, expiryValue + 12345) == expiry + 12345);
         const auto before = RenderClockNow(&clock, expiry - 1);
         assert(clock.Phase == RenderClockActive);
@@ -393,16 +760,18 @@ static void clock_expiry_and_delay_checks()
     RenderClockCommit(&clock, epoch, 480);
     // 100 ms elapsed would accrue >10 ms from the requested rate alone, but
     // only one actual packet arrived. It cannot count as a completed budget.
-    assert(RenderClockNow(&clock, epoch + 1000000) - epoch > 1100000);
+    assert(RenderClockNow(&clock, epoch + 1000000) - epoch == 1100000);
     assert(clock.Phase == RenderClockActive);
     RenderClockCommit(&clock, epoch + 1000000, 480);
     assert(clock.Phase == RenderClockActive && clock.ActualFrames == 480 && clock.NominalFrames == 4800);
     const auto virtualNow = RenderClockNow(&clock, epoch + 1000000);
     unsigned long long glitch = 17;
     assert(RenderClockTimerDelay(&clock, epoch + 1000000, virtualNow - 300, &glitch) == -1);
-    assert(glitch == 317);
+    assert(glitch == 17);
+    assert(RenderClockTimerDelay(&clock, epoch + 1000000, virtualNow - 10300, &glitch) == -1);
+    assert(glitch == 10317);
     assert(RenderClockTimerDelay(&clock, epoch + 1000000, virtualNow + 100000, &glitch) < 0);
-    assert(glitch == 317);
+    assert(glitch == 10317);
 
     // A late slow packet can fulfill a real frame deficit. Completion still
     // happens on that commit, not on a query that merely predicts the drift.
@@ -430,23 +799,165 @@ static void clock_expiry_and_delay_checks()
     assert(RenderClockNow(&clock, armedDue + 5000) == packetStart + 100000);
 }
 
+static void fractional_clock_checks()
+{
+    constexpr uint64_t epoch = (1ull << 54) + 71;
+    for (int ppm : {-1000, -92, -1, 1, 92, 1000}) {
+        RenderClock clock = {};
+        RenderClockReset(&clock, epoch);
+        assert(RenderClockSetRate(&clock, epoch, ppm));
+        assert(!RenderClockSetRate(&clock, epoch + 100, 1001));
+        assert(!RenderClockSetRate(&clock, epoch + 100, -1001));
+        const auto expiry = epoch + 150000000;
+        const uint64_t atExpiry = epoch + 150ull * (unsigned)(1000000 + ppm);
+        assert(clock.RatePpm == ppm && clock.RateDeadlineReal == expiry);
+        assert(RenderClockNow(&clock, epoch - 1) == epoch);
+        assert(RenderClockValue(&clock, expiry) == atExpiry);
+        assert(RenderClockValue(&clock, expiry + epoch) == atExpiry + epoch);
+        for (auto target : {epoch + 1, epoch + 100000, atExpiry - 1, atExpiry, atExpiry + 1, atExpiry + epoch}) {
+            const auto due = RenderClockDeadline(&clock, epoch, target);
+            assert(RenderClockValue(&clock, due - 1) < target);
+            assert(RenderClockValue(&clock, due) >= target);
+            unsigned long long glitch = 0;
+            const auto delay = RenderClockTimerDelay(&clock, epoch, target, &glitch);
+            assert(delay == (due == epoch + 1 ? -2 : -(long long)(due - epoch)));
+            auto wake = clock;
+            assert(RenderClockTimerDelay(&wake, due - 1, target, &glitch) == -2);
+            assert(RenderClockTimerDelay(&wake, due, target, &glitch) == -1);
+            assert(!glitch);
+        }
+        RenderClockCommit(&clock, expiry - 1, 480);
+        assert(clock.RatePpm == ppm && clock.Phase == RenderClockIdle);
+        assert(RenderClockNow(&clock, expiry + 777) == atExpiry + 777);
+        assert(!clock.RatePpm && !clock.RateDeadlineReal && clock.Phase == RenderClockIdle);
+        assert(RenderClockValue(&clock, expiry - 1) == atExpiry);
+    }
+
+    // Uneven updates, including time at nominal speed, must retain sub-HNS
+    // phase. Compare an hour of packet deadlines with one exact time integral.
+    RenderClock clock = {};
+    RenderClockReset(&clock, epoch);
+    uint64_t real = epoch, integral = 0;
+    std::mt19937 random(17);
+    for (unsigned step = 0; step < 720; ++step) {
+        const int ppm = step % 7 ? (int)(random() % 2001) - 1000 : 0;
+        const auto elapsed = 50000000ull + random() % 10000;
+        const auto start = epoch + integral / 1000000;
+        assert(RenderClockSetRate(&clock, real, ppm));
+        assert(RenderClockNow(&clock, real) == start);
+        assert(clock.RateDeadlineReal == (ppm ? real + 150000000 : 0));
+        const auto rate = (unsigned)(1000000 + ppm);
+        for (uint64_t offset = 100000; offset < 49000000; offset += 100000) {
+            const auto due = RenderClockDeadline(&clock, real, start + offset);
+            const auto atDue = integral + (due - real) * rate;
+            const auto target = (start + offset - epoch) * 1000000;
+            assert(atDue - rate < target && atDue >= target);
+        }
+        integral += elapsed * rate;
+        real += elapsed;
+        assert(RenderClockNow(&clock, real) == epoch + integral / 1000000);
+    }
+}
+
+static void fractional_clock_transition_checks()
+{
+    // Two half-HNS corrections still add up across an expired rate and a
+    // nominal gap. A delayed update must not extend the expired adjustment.
+    RenderClock expired = {};
+    assert(RenderClockSetRate(&expired, 0, 1000));
+    assert(RenderClockSetRate(&expired, 500, -1000));
+    const auto expiry = expired.RateDeadlineReal;
+    assert(RenderClockSetRate(&expired, expiry + 10000, 1000));
+    assert(RenderClockNow(&expired, expiry + 10500) == expiry + 10501 - 150000);
+
+    for (unsigned interval : {9u, 11u}) {
+        RenderClock clock = {};
+        RenderClockReset(&clock, 500);
+        assert(RenderClockSetRate(&clock, 500, 1000));
+        assert(RenderClockSetRate(&clock, 1000, 1000));
+        assert(RenderClockSetRate(&clock, 900, 1000));
+        assert(RenderClockNow(&clock, 1000) == 1000);
+        assert(RenderClockNow(&clock, 1500) == 1501);
+        assert(RenderClockSet(&clock, 1500, interval, 1));
+        assert(!clock.RatePpm && !clock.RateDeadlineReal);
+        assert(!RenderClockSetRate(&clock, 1500, 1));
+        assert(clock.Phase == RenderClockArmed);
+        RenderClockCommit(&clock, 1500, 480);
+        assert(!RenderClockSetRate(&clock, 1500, -1));
+        assert(!RenderClockSetRate(&clock, 1500, 0));
+        assert(clock.Phase == RenderClockActive);
+        const auto end = 1500ull + interval * 10000;
+        RenderClockCommit(&clock, end, 480);
+        assert(clock.Phase == RenderClockCompleted);
+        assert(RenderClockSetRate(&clock, end, -1000));
+        assert(clock.Phase == RenderClockCompleted && clock.ActualFrames == 480);
+        assert(RenderClockNow(&clock, end + 1000) == 102500);
+        assert(RenderClockSet(&clock, end + 1000, 10, 0));
+        assert(!clock.RatePpm && !clock.RateDeadlineReal && clock.Phase == RenderClockCancelled);
+        assert(RenderClockNow(&clock, end + 2000) == 103500);
+        assert(RenderClockSetRate(&clock, end + 2000, -1));
+        RenderClockReset(&clock, end + 2001);
+        assert(!clock.RatePpm && !clock.RateDeadlineReal && !clock.RateFraction);
+        assert(RenderClockNow(&clock, end + 3001) == 104500);
+    }
+}
+
+static void long_render_clock_checks()
+{
+    constexpr uint64_t epoch = 1234567890123ull;
+    for (unsigned frames : {192u, 240u, 480u}) {
+        RenderClock clock = {};
+        RenderClockReset(&clock, epoch);
+        unsigned long long glitch = 0;
+        const auto period = MicBytesToHns(frames * 8, 48000 * 8);
+        // Sample isolated late callbacks across the 32-bit ACX packet wrap.
+        // Each overdue completion is queued immediately, then the next one
+        // must still match the original frame clock.
+        for (uint64_t packet = 0xffffff00ull; packet < 0x100000100ull; packet += 4) {
+            const auto due = epoch + MicBytesToHns(packet * frames * 8, 48000 * 8);
+            const auto now = due + glitch + 10000;
+            assert(RenderClockTimerDelay(&clock, now, due + glitch, &glitch) == -1);
+            assert(RenderClockTimerDelay(&clock, now, due + period + glitch, &glitch)
+                == -(long long)(period - 10000));
+            assert(MicPositionBytes(0, due + period - epoch, glitch, 48000 * 8)
+                == (packet + 1) * frames * 8);
+        }
+        assert(glitch == 0);
+        const auto stalled = epoch + 0x100000100ull * period;
+        assert(RenderClockTimerDelay(&clock, stalled + 10001, stalled, &glitch) == -1);
+        assert(glitch == 10001);
+        assert(RenderClockTimerDelay(&clock, stalled + 10001, stalled + period + glitch, &glitch)
+            == -(long long)period);
+    }
+}
+
 static void shared_clock_queue_checks()
 {
-    for (unsigned interval : {9u, 11u}) {
+    for (unsigned interval : {9u, 10u, 11u}) {
         RenderClock clock = {};
         RenderRing ring = {};
         uint64_t packet[480] = {}, output[480] = {};
         RenderClockReset(&clock, 0);
         uint64_t producerDue = 100000, consumerDue = 500000;
+        auto completion = producerDue;
         unsigned produced = 0, consumed = 0;
-        for (uint64_t real = 0; real <= 100000000; real += 10000) {
-            if (real == 10000000) assert(RenderClockSet(&clock, real, interval, 100));
+        // The fractional shift in each direction exceeds the 40 ms reserve.
+        const auto duration = interval == 10 ? 1100000000ull : 100000000ull;
+        for (uint64_t real = 0; real <= duration; real += 10000) {
+            if (interval == 10 && real % 50000000 == 0) {
+                assert(RenderClockSetRate(&clock, real, real < duration / 2 ? 1000 : -1000));
+                completion = RenderClockDeadline(&clock, real, producerDue);
+            } else if (interval != 10 && real == 10000000) {
+                assert(RenderClockSet(&clock, real, interval, 100));
+            }
             const auto now = RenderClockNow(&clock, real);
-            if (now >= producerDue) {
+            if (real >= completion) {
+                assert(now >= producerDue);
                 std::fill(std::begin(packet), std::end(packet), ++produced);
                 assert(RenderRingWrite(&ring, packet, sizeof(packet)));
                 RenderClockCommit(&clock, real, 480);
                 producerDue += 100000;
+                completion = RenderClockDeadline(&clock, real, producerDue);
             }
             if (now >= consumerDue) {
                 assert(RenderRingTake(&ring, output, sizeof(output)) == sizeof(output));
@@ -455,9 +966,107 @@ static void shared_clock_queue_checks()
                     [consumed](auto frame) { return frame == consumed; }));
                 consumerDue += 100000;
             }
+            if (interval == 10 && real == duration / 2) assert(produced == 5505);
             assert(ring.DroppedFrames == 0 && ring.Count <= 5 * sizeof(packet));
         }
-        assert(clock.Phase == RenderClockCompleted && produced - consumed == 4);
+        assert(clock.Phase == (interval == 10 ? RenderClockIdle : RenderClockCompleted));
+        assert(produced - consumed == 4);
+    }
+}
+
+static void finite_phase_limit_checks()
+{
+    constexpr uint64_t epoch = (1ull << 54) + 71;
+    for (unsigned interval : {9u, 11u}) {
+        for (unsigned delta : {1u, 3u, 110u, 111u, 500u}) {
+            RenderClock clock = {};
+            RenderClockReset(&clock, epoch);
+            assert(RenderClockSet(&clock, epoch, interval, delta));
+            RenderClockCommit(&clock, epoch, 192);
+            const auto end = epoch + delta * interval * 10000ull;
+            const auto position = epoch + delta * 100000ull;
+            assert(RenderClockDeadline(&clock, epoch, position) == end);
+            assert(RenderClockDeadline(&clock, epoch, position + 35000) == end + 35000);
+            assert(RenderClockEffectiveInterval(&clock, end - 1) == interval);
+            assert(RenderClockEffectiveInterval(&clock, end) == 10);
+            for (unsigned packet = 1; packet < delta; ++packet) {
+                RenderClockCommit(&clock, epoch + packet * interval * 10000ull, 480);
+                assert(clock.Phase == RenderClockActive);
+            }
+            // A late query cannot by itself complete the command or apply
+            // more adjustment than requested. The next packet confirms it.
+            assert(RenderClockNow(&clock, end + 5000) == position + 5000);
+            assert(clock.Phase == RenderClockActive);
+            RenderClockCommit(&clock, end + 5000, 480);
+            assert(clock.Phase == RenderClockCompleted);
+            assert(RenderClockNow(&clock, end + 200000) == position + 200000);
+        }
+    }
+    // Completing ten packets after a stall does not prove a 10 ms lead.
+    for (uint64_t last : {912500ull, 2000000ull}) {
+        RenderClock clock = {};
+        RenderClockReset(&clock, epoch);
+        assert(RenderClockSet(&clock, epoch, 9, 10));
+        for (unsigned i = 0; i < 10; ++i)
+            RenderClockCommit(&clock, epoch + i * 90000ull, 480);
+        RenderClockCommit(&clock, epoch + last, 480);
+        assert(clock.Phase == RenderClockActive && clock.ActualFrames == 4800);
+        assert(RenderClockNow(&clock, epoch + last) == epoch + last + 100000);
+        (void)RenderClockNow(&clock, epoch + 100000000);
+        assert(clock.Phase == RenderClockExpired);
+    }
+}
+
+static void eld_transition_queue_checks()
+{
+    constexpr unsigned reserveMs = 20;
+    for (unsigned frames : {192u, 240u, 480u}) {
+        RenderClock clock = {};
+        RenderClockReset(&clock, 0);
+        RenderRing ring = {};
+        uint64_t packet[480], output[480];
+        unsigned produced = 0, consumed = 0;
+        const auto period = MicBytesToHns(frames * RENDER_FRAME_BYTES, 48000 * RENDER_FRAME_BYTES);
+        uint64_t real = 0, completion = period, consumerDue = reserveMs * 10000ull;
+
+        // A 110 ms drain and refill each span 1100 ms of PCM. Use an
+        // independent real timeline to check both ACX and 10 ms ELD deadlines.
+        for (unsigned ms = 1; ms <= 2600; ++ms) {
+            const unsigned interval = ms > 200 && ms <= 1300 ? 11 :
+                ms > 1400 && ms <= 2500 ? 9 : 10;
+            real += interval * 1000ull;
+            const auto now = RenderClockNow(&clock, real);
+            assert(now == ms * 10000ull);
+            if (ms == 199 || ms == 1399) {
+                assert(RenderClockSet(&clock, real, ms == 199 ? 11 : 9, 110));
+                assert(clock.Phase == RenderClockArmed);
+            }
+            if (now % period == 0) {
+                assert(completion == real);
+                for (unsigned i = 0; i < frames; ++i) packet[i] = ++produced;
+                assert(RenderRingWrite(&ring, packet, frames * RENDER_FRAME_BYTES));
+                RenderClockCommit(&clock, real, frames);
+                completion = RenderClockDeadline(&clock, real, now + period);
+            }
+            assert(!ring.DroppedFrames && RenderRingQueuedFrames(&ring) <= reserveMs * 48);
+            if (now == consumerDue) {
+                assert(RenderRingTake(&ring, output, sizeof(output)) == sizeof(output));
+                for (auto frame : output) {
+                    ++consumed;
+                    assert(frame == consumed);
+                }
+                consumerDue += 100000;
+            }
+            if (ms == 1300 || ms == 2500) {
+                assert(clock.Phase == RenderClockCompleted && clock.IntervalTenths == 10);
+                assert(clock.ActualFrames == 1100 * 48);
+                assert(clock.NominalFrames == (ms == 1300 ? 1210u : 990u) * 48);
+                assert(RenderClockSet(&clock, real, 10, 0));
+                assert(clock.Phase == RenderClockCancelled && RenderClockNow(&clock, real) == now);
+            }
+        }
+        assert(real == 26000000 && consumed == 259 * 480);
+        assert(RenderRingQueuedFrames(&ring) == 480);
     }
 }
 
@@ -465,13 +1074,25 @@ int main()
 {
     conversion_checks();
     gated_packet_checks();
+    native_layout_checks();
+    native_reader_checks();
+    legacy_surround_checks();
     ring_checks();
+    stalled_reader_checks();
     packet_checks();
+    delayed_render_checks();
+    render_recovery_checks();
     pause_restart_generation_checks();
     stereo_clock_checks();
     provider_checks();
+    restart_during_adjustment_checks();
     finite_clock_checks();
     clock_expiry_and_delay_checks();
+    fractional_clock_checks();
+    fractional_clock_transition_checks();
+    long_render_clock_checks();
     shared_clock_queue_checks();
+    finite_phase_limit_checks();
+    eld_transition_queue_checks();
     std::puts("render bridge checks passed");
 }

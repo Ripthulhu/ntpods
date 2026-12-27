@@ -37,8 +37,6 @@ public sealed partial class HearingAidCard : UserControl
     private readonly HearingAidRequest _media = new("set_media_assist");
     private readonly HearingAidEditState _edit = new();
     private Snapshot _snapshot = new();
-    private bool _reading;
-    private bool _readPendingSeen;
     private string? _errorMessage;
     private readonly DispatcherTimer _timeout = new() { Interval = TimeSpan.FromSeconds(20) };
 
@@ -50,25 +48,26 @@ public sealed partial class HearingAidCard : UserControl
     private readonly TextBlock _leftHeader = Header("");
     private readonly TextBlock _rightHeader = Header("");
     private string _deviceId = "";
+    private ulong _clientEpoch;
     private bool _supported;
     private bool _applying = true;
-    // Coalesce tuning gestures; audiogram changes require Apply.
-    private readonly DispatcherTimer _debounce = new() { Interval = TimeSpan.FromMilliseconds(1500) };
+    private readonly DispatcherTimer _debounce = new() { Interval = TimeSpan.FromMilliseconds(150) };
 
     public HearingAidCard()
     {
         InitializeComponent();
         BuildAudiogramGrid();
-        _debounce.Tick += (_, _) => { _debounce.Stop(); if (_request.TakeEdit()) Apply(); };
+        _debounce.Tick += (_, _) => { _debounce.Stop(); if (CanSend() && _request.TakeEdit()) Apply(); };
         _timeout.Tick += (_, _) =>
         {
-            _timeout.Stop(); _request.Cancel(); _media.Cancel(); _reading = false;
+            _timeout.Stop(); _request.Cancel(); _media.Cancel();
             _edit.Reset();
             RenderValues();
             ShowError(Localize.Get("HearingAid.Unconfirmed"));
             RenderRequest();
         };
-        Loc.Instance.PropertyChanged += (_, _) => UpdateAudiogramNames();
+        Loc.Instance.PropertyChanged += (_, _) => { UpdateAudiogramNames(); RenderRequest(); };
+        Unloaded += (_, _) => StopEditing();
         _applying = false;
         RenderRequest();
     }
@@ -114,8 +113,7 @@ public sealed partial class HearingAidCard : UserControl
     {
         var nb = new NumberBox
         {
-            Minimum = 0,
-            Maximum = 90,
+            // Validate both ears together. NumberBox bounds would silently clamp a typing error.
             Value = double.NaN,
             SmallChange = 5,
             LargeChange = 10,
@@ -123,10 +121,6 @@ public sealed partial class HearingAidCard : UserControl
             IsEnabled = false,
         };
         nb.ValueChanged += (_, _) => CurveChanged();
-        nb.GotFocus += (_, _) =>
-        {
-            if (!_applying && CanEdit && _request.EditQueued) QueueEdit(requireApply: true);
-        };
         return nb;
     }
 
@@ -152,47 +146,88 @@ public sealed partial class HearingAidCard : UserControl
         ApplyMode(_media, MediaSwitch.IsOn);
     }
 
-    private bool Busy => _reading || _snapshot.HearingAidPending || _request.Pending is not null || _media.Pending is not null;
+    private bool Busy => _snapshot.HearingAidPending || _request.Pending is not null || _media.Pending is not null;
+
+    private bool CurrentTarget => _supported && _snapshot.DeviceId == _deviceId &&
+        Client?.IsReady == true && _clientEpoch == Client.SessionEpoch;
+
+    private bool CanSetGainSwipe => SendCommand is null && CurrentTarget && _media.Pending is null &&
+        !_edit.Sending && !_edit.InvalidCurve && _request.CanSetGainSwipe(_snapshot);
+
+    private void GainSwipe_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_applying) return;
+        if (CanSetGainSwipe && Send(new SetDeviceControlCmd
+        {
+            Id = ControlId.GainSwipe,
+            Value = DeviceSettingStatus.ToggleValue(ControlId.GainSwipe, GainSwipeSwitch.IsOn),
+            DeviceId = _deviceId,
+        }))
+            GainSwipeSwitch.IsEnabled = false;
+        else
+            RenderRequest();
+    }
 
     private void RenderRequest()
     {
         _applying = true;
-        EnableSwitch.IsOn = _request.Pending is not null ? _request.Requested : _request.Enabled == true;
-        MediaSwitch.IsOn = _media.Pending is not null ? _media.Requested : _media.Enabled == true;
+        EnableSwitch.IsOn = _request.SwitchOn;
+        MediaSwitch.IsOn = _media.SwitchOn;
+        var split = _edit.SplitBoostLabel;
+        SplitBoost.Visibility = split is null ? Visibility.Collapsed : Visibility.Visible;
+        SplitBoost.PlaceholderText = split is null ? "" : Localize.Get(split);
+        SplitBoost.SelectedIndex = -1;
+        ConvBoostSwitch.Visibility = split is null ? Visibility.Visible : Visibility.Collapsed;
+        ConvBoostSwitch.IsOn = _edit.Draft?.LeftConversationBoost == true && split is null;
+        GainSwipeSwitch.IsOn = _supported && DeviceSettingStatus.DisplayValue(_snapshot, ControlId.GainSwipe) == 1;
         _applying = false;
         bool busy = Busy;
         bool canDisable = _request.CanDisable && (_request.Pending is null || _request.Requested);
         EnableSwitch.IsEnabled = _supported && (canDisable && EnableSwitch.IsOn ||
-            !busy && _request.CanEnable(_snapshot.HearingAidEnrolled));
+            !busy && !OtherBusy && _request.CanEnable(_snapshot.HearingAidEnrolled));
+        GainSwipeRow.Visibility = SendCommand is null && DeviceModels.SupportsControl(_snapshot, ControlId.GainSwipe)
+            ? Visibility.Visible : Visibility.Collapsed;
+        GainSwipeSwitch.IsEnabled = CanSetGainSwipe;
+        string swipeHelp = busy ? Localize.Get("DeviceSetting.Pending") :
+            _request.SentMode.HasValue ? Localize.Get("DeviceSetting.Sent") :
+            _request.Enabled == false ? Localize.Get("HearingAidGainSwipe.RequiresMode") :
+            GainSwipeSwitch.IsEnabled && !_snapshot.DeviceControlsRequested.ContainsKey(ControlId.GainSwipe) ? "" :
+            DeviceSettingStatus.Text(_snapshot, ControlId.GainSwipe);
+        AutomationProperties.SetHelpText(GainSwipeSwitch, swipeHelp);
+        ToolTipService.SetToolTip(GainSwipeRow, string.IsNullOrEmpty(swipeHelp) ? null : swipeHelp);
         bool canDisableMedia = _media.CanDisable && (_media.Pending is null || _media.Requested);
-        MediaSwitch.IsEnabled = _supported && (canDisableMedia && MediaSwitch.IsOn ||
-            !busy && _snapshot.MediaAssistAvailable && _media.CanEnable(_snapshot.HearingAidEnrolled));
+        MediaSwitch.IsEnabled = _supported && _request.SentMode is null && (canDisableMedia && MediaSwitch.IsOn ||
+            !busy && !OtherBusy && _snapshot.MediaAssistAvailable && _media.CanEnable(_snapshot.HearingAidEnrolled));
         DisableButton.Visibility = _request.EnableUnconfirmed && (_request.Pending is null || !_request.Requested)
             ? Visibility.Visible : Visibility.Collapsed;
         DisableButton.IsEnabled = _supported && canDisable;
-        MediaDisableButton.Visibility = _media.EnableUnconfirmed && (_media.Pending is null || !_media.Requested)
+        MediaDisableButton.Visibility = _request.SentMode is null && _media.EnableUnconfirmed && (_media.Pending is null || !_media.Requested)
             ? Visibility.Visible : Visibility.Collapsed;
-        MediaDisableButton.IsEnabled = _supported && canDisableMedia;
-        ReadButton.IsEnabled = _supported && !busy;
-        bool on = _supported && _request.Enabled == true && !busy && _edit.Editable && _edit.Draft is not null;
+        MediaDisableButton.IsEnabled = _supported && _request.SentMode is null && canDisableMedia;
+        bool on = CanEdit;
+        ApplyAudiogram.IsEnabled = CanSend(applyCurve: true);
         AmpSlider.IsEnabled = on && !_edit.InvalidCurve;
         BalanceSlider.IsEnabled = on && !_edit.InvalidCurve;
         ToneSlider.IsEnabled = on && !_edit.InvalidCurve;
-        ConvBoostSwitch.IsEnabled = on && !_edit.InvalidCurve;
+        ConvBoostSwitch.IsEnabled = SplitBoost.IsEnabled = on && !_edit.InvalidCurve;
+        string boostHelp = _edit.ExpectedBoostRequest.HasValue ? Localize.Get("DeviceSetting.Sent") : "";
+        AutomationProperties.SetHelpText(ConvBoostSwitch, boostHelp);
+        ToolTipService.SetToolTip(ConvBoostSwitch, string.IsNullOrEmpty(boostHelp) ? null : boostHelp);
         foreach (var b in _leftEq) b.IsEnabled = on;
         foreach (var b in _rightEq) b.IsEnabled = on;
-        ApplyAudiogramButton.IsEnabled = on && _request.ManualEditQueued && _edit.CanApply;
         string help = busy ? Localize.Get("DeviceSetting.Pending") :
+            _request.SentMode.HasValue ? Localize.Get("DeviceSetting.Sent") :
             _request.EnableUnconfirmed ? Localize.Get("HearingAid.EnableUnconfirmed") :
             _snapshot.HearingAidEnrolled == false ? Localize.Get("HearingAid.SetupRequired") :
             _snapshot.HearingAidEnrolled is null ? Localize.Get("DeviceSetting.Unknown") :
             _request.Enabled is null ? Localize.Get("DeviceSetting.Unknown") : "";
         ToolTipService.SetToolTip(EnableSwitch, string.IsNullOrEmpty(help) ? null : help);
         AutomationProperties.SetHelpText(EnableSwitch, help);
-        ToolTipService.SetToolTip(HearingExpander, string.IsNullOrEmpty(help) ? null : help);
-        AutomationProperties.SetHelpText(HearingExpander, help);
+        ToolTipService.SetToolTip(this, string.IsNullOrEmpty(help) ? null : help);
+        AutomationProperties.SetHelpText(this, help);
         AutomationProperties.SetHelpText(DisableButton, Localize.Get("HearingAid.EnableUnconfirmed"));
         string mediaHelp = busy ? Localize.Get("DeviceSetting.Pending") :
+            _request.SentMode.HasValue ? Localize.Get("MediaAssist.Help") :
             _media.EnableUnconfirmed ? Localize.Get("MediaAssist.EnableUnconfirmed") :
             _snapshot.HearingAidEnrolled == false ? Localize.Get("HearingAid.SetupRequired") :
             _snapshot.HearingAidEnrolled is null ? Localize.Get("DeviceSetting.Unknown") :
@@ -201,10 +236,12 @@ public sealed partial class HearingAidCard : UserControl
         ToolTipService.SetToolTip(MediaSwitch, mediaHelp);
         AutomationProperties.SetHelpText(MediaSwitch, mediaHelp);
         AutomationProperties.SetHelpText(MediaDisableButton, Localize.Get("MediaAssist.EnableUnconfirmed"));
-        string editHelp = _edit.Draft is null ? Localize.Get("HearingAid.ReadFirst") :
+        string editHelp = _edit.Draft is null || SendCommand is null && !_snapshot.MediaAssistEnabled.HasValue
+            ? Localize.Get("HearingAid.ReadFirst") :
             !_edit.Editable ? Localize.Get("HearingAid.ReadOnly") : "";
         ToolTipService.SetToolTip(AudiogramGrid, string.IsNullOrEmpty(editHelp) ? null : editHelp);
         AutomationProperties.SetHelpText(AudiogramGrid, editHelp);
+        RenderBackup();
         RenderError();
     }
 
@@ -220,13 +257,13 @@ public sealed partial class HearingAidCard : UserControl
         AmpSlider.Value = 100 * _edit.Amplification;
         BalanceSlider.Value = 100 * _edit.Balance;
         ToneSlider.Value = value is null ? 0 : 50 * (value.LeftTone + value.RightTone);
-        ConvBoostSwitch.IsOn = value?.LeftConversationBoost == true && value.RightConversationBoost;
         _applying = false;
     }
 
     private void ResetSession()
     {
-        _supported = _reading = _readPendingSeen = false;
+        ClearBackup();
+        _supported = false;
         _debounce.Stop();
         _timeout.Stop();
         _request.Reset();
@@ -244,7 +281,13 @@ public sealed partial class HearingAidCard : UserControl
 
     public void Update(Snapshot snapshot)
     {
-        bool supported = Client?.IsReady == true && snapshot.Connected && !snapshot.LinkStale && DeviceModels.Find(snapshot.Model).HearingAid;
+        if (_clientEpoch != (Client?.SessionEpoch ?? 0))
+        {
+            _clientEpoch = Client?.SessionEpoch ?? 0;
+            ResetSession();
+        }
+        bool supported = Client?.IsReady == true && snapshot.Connected && !snapshot.LinkStale &&
+            !string.IsNullOrWhiteSpace(snapshot.DeviceId) && DeviceModels.Find(snapshot.Model).HearingAid;
         bool refreshing = Client?.IsReady == true &&
             HearingAidRequest.RetainWhileRefreshing(snapshot, _deviceId, _request, _media);
         if (_deviceId != snapshot.DeviceId || !supported && !refreshing)
@@ -253,29 +296,27 @@ public sealed partial class HearingAidCard : UserControl
             ResetSession();
         }
         string? previousError = _snapshot.HearingAidError;
+        bool? previousMode = _request.SentMode;
         _snapshot = snapshot;
         _supported = supported;
         if (_supported)
         {
-            if (_request.Update(snapshot.HearingAidEnabled, snapshot.HearingAidRevision, refreshing))
+            if (_request.Update(snapshot.HearingAidEnabled, snapshot.HearingAidRevision, refreshing, snapshot.HearingAidRequested))
                 _edit.Reset();
             _media.Update(snapshot.MediaAssistEnabled, snapshot.MediaAssistRevision, refreshing);
         }
-        if (!refreshing && _edit.Update(snapshot, _supported))
+        if (!refreshing && _edit.Update(snapshot, _supported, routed: SendCommand is not null))
         {
-            _request.CancelEdit();
+            if (!_edit.TuningDirty) _request.CancelEdit();
             RenderValues();
         }
         if (_edit.Draft is null) _request.CancelEdit();
-        if (_reading)
-        {
-            _readPendingSeen |= snapshot.HearingAidPending;
-            if (!snapshot.HearingAidPending && (_readPendingSeen || snapshot.HearingAidError is not null)) _reading = false;
-        }
         if (!_request.EditQueued) _debounce.Stop();
-        if (_request.Pending is null && _media.Pending is null && !_reading) _timeout.Stop();
-        if (snapshot.HearingAidError != previousError) ShowError(snapshot.HearingAidError);
+        if (_request.Pending is null && _media.Pending is null && !_edit.Sending) _timeout.Stop();
+        if (snapshot.HearingAidError != previousError || previousMode != _request.SentMode)
+            ShowError(snapshot.HearingAidError);
         RenderRequest();
+        if (CanSend()) QueueEdit();
     }
 
     private void Settings_Changed(object sender, RangeBaseValueChangedEventArgs e)
@@ -292,7 +333,18 @@ public sealed partial class HearingAidCard : UserControl
         if (!_applying && CanEdit && _edit.EditConversationBoost(ConvBoostSwitch.IsOn)) QueueEdit();
     }
 
-    private bool CanEdit => _supported && _edit.Editable && _request.Enabled == true && !Busy && _edit.Draft is not null;
+    private void SplitBoost_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_applying && CanEdit && _edit.SplitBoostLabel is not null && SplitBoost.SelectedIndex is 0 or 1 &&
+            _edit.EditConversationBoost(SplitBoost.SelectedIndex == 0)) QueueEdit();
+    }
+
+    private bool OtherBusy => HearingAidRequest.OtherBusy(_snapshot) ||
+        _snapshot.DeviceControlsPending.ContainsKey(ControlId.GainSwipe);
+    private bool CanEdit => CurrentTarget && !OtherBusy && _edit.Editable && _request.ConfirmedOn &&
+        _snapshot.HearingAidEnabled == true && _snapshot.HearingAidRequested is null &&
+        (!Busy || _request.ProfilePending) && _edit.Draft is not null;
+    private bool CanSend(bool applyCurve = false) => CanEdit && !Busy && _edit.CanApplyTo(_deviceId, applyCurve);
 
     private void CurveChanged()
     {
@@ -300,7 +352,7 @@ public sealed partial class HearingAidCard : UserControl
         if (_edit.EditCurve(CurveValues(_leftEq), CurveValues(_rightEq)))
         {
             ShowError(null);
-            QueueEdit(requireApply: true);
+            if (_edit.TuningDirty) QueueEdit();
         }
         else
         {
@@ -311,40 +363,34 @@ public sealed partial class HearingAidCard : UserControl
         RenderRequest();
     }
 
+    private void ApplyAudiogram_Click(object sender, RoutedEventArgs e)
+    {
+        if (!CanSend(applyCurve: true)) return;
+        CurveChanged();
+        if (CanSend(applyCurve: true)) Apply(applyCurve: true);
+    }
+
     private static double[] CurveValues(NumberBox[] boxes) => boxes
         .Select(box => string.IsNullOrWhiteSpace(box.Text) ? double.NaN : box.Value).ToArray();
 
-    private void QueueEdit(bool requireApply = false)
+    private void QueueEdit()
     {
-        if (!_applying && CanEdit && _edit.CanApply && _request.QueueEdit(requireApply))
+        if (!_applying && CanEdit && _edit.CanApply && _request.QueueEdit(_edit.TuningDirty))
         {
-            _debounce.Stop();
-            if (!_request.ManualEditQueued) _debounce.Start();
+            if (!_debounce.IsEnabled) _debounce.Start();
         }
+        else if (!_request.EditQueued) _debounce.Stop();
         RenderRequest();
     }
 
-    private void ApplyAudiogram_Click(object sender, RoutedEventArgs e)
+    public void StopEditing()
     {
-        if (ApplyAudiogramButton.IsEnabled && _request.TakeEdit(explicitApply: true)) Apply();
-    }
-
-    private void Read_Click(object sender, RoutedEventArgs e)
-    {
-        if (!ReadButton.IsEnabled) return;
+        ClearBackup();
         _debounce.Stop();
         _request.CancelEdit();
-        ShowError(null);
-        if (!Send(new GetHearingAidCmd()))
-        {
-            ShowError(Localize.Get("HearingAid.Unconfirmed"));
-            return;
-        }
-        _reading = true;
-        _readPendingSeen = false;
-        _edit.Reset();
+        if (_edit.InvalidCurve) ShowError(_snapshot.HearingAidError);
+        _edit.CancelWrite();
         RenderValues();
-        _timeout.Start();
         RenderRequest();
     }
 
@@ -360,9 +406,10 @@ public sealed partial class HearingAidCard : UserControl
 
     private void ApplyMode(HearingAidRequest request, bool on)
     {
-        bool allowed = on ? !Busy && request.CanEnable(_snapshot.HearingAidEnrolled) &&
+        bool allowed = on ? !Busy && !OtherBusy && request.CanEnable(_snapshot.HearingAidEnrolled) &&
             (request != _media || _snapshot.MediaAssistAvailable) : request.CanDisable;
-        if (!_supported || !allowed)
+        if (!CurrentTarget || !allowed || request == _media && _request.SentMode.HasValue ||
+            request.BeginMode(_deviceId, on, routed: SendCommand is not null) is not { } command)
         {
             RenderRequest();
             return;
@@ -370,24 +417,17 @@ public sealed partial class HearingAidCard : UserControl
         _debounce.Stop();
         _request.CancelEdit();
         _edit.Reset();
-        _edit.Update(_snapshot, _supported);
+        _edit.Update(_snapshot, _supported, routed: SendCommand is not null);
         RenderValues();
-        if (!on)
-        {
-            _reading = _readPendingSeen = false;
-        }
-        ulong id = request.Begin(on);
         ShowError(null);
-        bool sent = request == _media
-            ? Send(new SetMediaAssistCmd { RequestId = id, On = on })
-            : Send(new SetHearingAidModeCmd { RequestId = id, On = on });
+        bool sent = Send(command);
         _timeout.Stop();
         if (sent) _timeout.Start();
         else { request.Cancel(); ShowError(Localize.Get("HearingAid.Unconfirmed")); }
         RenderRequest();
     }
 
-    private void Apply()
+    private void Apply(bool applyCurve = false)
     {
         if (_edit.Draft is not null && CurveValues(_leftEq).Concat(CurveValues(_rightEq))
             .Any(value => !double.IsFinite(value) || value is < 0 or > 90))
@@ -398,23 +438,17 @@ public sealed partial class HearingAidCard : UserControl
             RenderRequest();
             return;
         }
-        if (!CanEdit || !_edit.CanApply)
+        if (!CanSend(applyCurve) ||
+            _request.BeginFitting(_deviceId, _edit, routed: SendCommand is not null, applyCurve: applyCurve) is not { } command)
         {
             RenderRequest();
             return;
         }
-        ulong id = _request.Begin(true, "set_hearing_aid");
         ShowError(null);
-        bool sent = Send(new SetHearingAidCmd
-        {
-            RequestId = id,
-            On = true,
-            Expected = _edit.Baseline,
-            Settings = _edit.Draft,
-        });
+        bool sent = Send(command);
         _timeout.Stop();
         if (sent) _timeout.Start();
-        else { _request.Cancel(); ShowError(Localize.Get("HearingAid.Unconfirmed")); }
+        else { _request.Cancel(); _edit.CancelWrite(); RenderValues(); ShowError(Localize.Get("HearingAid.Unconfirmed")); }
         RenderRequest();
     }
 
@@ -422,11 +456,18 @@ public sealed partial class HearingAidCard : UserControl
     {
         if (!_request.Complete(result) && !_media.Complete(result)) return;
         _timeout.Stop();
-        if (_request.Pending is not null || _media.Pending is not null || _reading) _timeout.Start();
         // A superseded request only releases its pending state.
         if (result.Ok || !string.IsNullOrEmpty(result.Message))
             ShowError(result.Ok ? null : result.Message);
+        if (!result.Ok && result.Command == "set_hearing_aid")
+        {
+            _edit.CancelWrite();
+            _request.CancelEdit();
+            RenderValues();
+        }
+        if (_request.Pending is not null || _media.Pending is not null || _edit.Sending) _timeout.Start();
         RenderRequest();
+        if (CanSend()) QueueEdit();
     });
 
     private void ShowError(string? message)
@@ -443,7 +484,7 @@ public sealed partial class HearingAidCard : UserControl
             string recovery = Localize.Get("HearingAid.EnableUnconfirmed");
             message = message.Length == 0 ? recovery : $"{message} {recovery}";
         }
-        if (_media.EnableUnconfirmed && _media.Pending is null)
+        if (_request.SentMode is null && _media.EnableUnconfirmed && _media.Pending is null)
         {
             string recovery = Localize.Get("MediaAssist.EnableUnconfirmed");
             message = message.Length == 0 ? recovery : $"{message} {recovery}";

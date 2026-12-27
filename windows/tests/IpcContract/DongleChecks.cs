@@ -8,6 +8,8 @@ internal static class DongleChecks
     {
         var result = new List<string>();
         var lines = File.ReadAllLines(input);
+        var currentEq = new Equalizer { Mode = 2, Low = 40, Mid = 50, High = 60 };
+        var nextEq = new Equalizer { Mode = 1, Low = 50, Mid = 50, High = 50 };
         if (lines.Length != 2) throw new InvalidOperationException("Expected connected and removed dongle states.");
         foreach (string line in lines)
         {
@@ -15,6 +17,10 @@ internal static class DongleChecks
                 ?? throw new InvalidOperationException("USB state did not parse.");
             if (!JsonNode.DeepEquals(JsonNode.Parse(line)!["dongle"], JsonSerializer.SerializeToNode(state.Dongle, Wire.Json)))
                 throw new InvalidOperationException("USB fields changed across IPC.");
+            if (line == lines[0] && (state.Dongle.Health.Eq != currentEq || state.Dongle.Health.EqPending != nextEq))
+                throw new InvalidOperationException("Confirmed and pending USB EQ values must stay separate.");
+            if (line == lines[0] && state.Dongle.BatteryAgeAsOfMs != 1_750_000_000_200)
+                throw new InvalidOperationException("The USB observation time changed across IPC.");
             var roundtrip = JsonSerializer.SerializeToNode(state, Wire.Json)!.AsObject();
             roundtrip["event"] = "state";
             result.Add(roundtrip.ToJsonString());
@@ -22,6 +28,32 @@ internal static class DongleChecks
         var legacy = JsonNode.Parse(lines[1])!.AsObject(); legacy.Remove("dongle");
         if ((Wire.ParseEvent(legacy.ToJsonString()) as DaemonEvent.State)?.Snapshot.Dongle is not { Present: false, Session: 0 })
             throw new InvalidOperationException("Older daemons must not invent a dongle.");
+        foreach (string serial in new[] { "", "a b", new string('x', 65), "board\n" })
+        {
+            var broken = JsonNode.Parse(lines[0])!.AsObject();
+            broken["dongle"]!["serial"] = serial;
+            if (Wire.ParseEvent(broken.ToJsonString()) is not null)
+                throw new InvalidOperationException("Malformed board identities must not become selection keys.");
+        }
+        var duplicate = JsonNode.Parse(lines[0])!.AsObject();
+        duplicate["dongle"]!["available_devices"]![1]!["serial"] = "BOARD-A";
+        if (Wire.ParseEvent(duplicate.ToJsonString()) is not null)
+            throw new InvalidOperationException("Duplicate board identities must not become an unambiguous selection.");
+        var nullSerial = JsonNode.Parse(lines[0])!.AsObject();
+        nullSerial["dongle"]!["available_devices"]![0]!["serial"] = null;
+        if (Wire.ParseEvent(nullSerial.ToJsonString()) is not null)
+            throw new InvalidOperationException("Null discovery identities must be rejected without throwing.");
+        var oldBoard = JsonNode.Parse(lines[0])!.AsObject();
+        foreach (string field in new[] { "serial", "available_devices", "usb_audio_available" }) oldBoard["dongle"]!.AsObject().Remove(field);
+        if (Wire.ParseEvent(oldBoard.ToJsonString()) is not DaemonEvent.State)
+            throw new InvalidOperationException("Legacy dongle snapshots must remain readable without board discovery metadata.");
+        foreach (string identity in new[] { "", "000000000000", "00112233445z", "dongle:7:1" })
+        {
+            var broken = JsonNode.Parse(lines[0])!.AsObject();
+            broken["dongle"]!["paired_device_id"] = identity;
+            if (Wire.ParseEvent(broken.ToJsonString()) is not null)
+                throw new InvalidOperationException("Malformed durable USB peer identities must not become preference keys.");
+        }
         foreach (string field in new[] { "battery_present", "battery_case_source" })
         {
             var broken = JsonNode.Parse(lines[0])!.AsObject();
@@ -41,8 +73,9 @@ internal static class DongleChecks
         var old = JsonNode.Parse(lines[1])!.AsObject();
         old["dongle"]!.AsObject().Remove("battery_present");
         old["dongle"]!.AsObject().Remove("battery_case_source");
-        if (Wire.ParseEvent(old.ToJsonString()) is not DaemonEvent.State)
-            throw new InvalidOperationException("Older dongle snapshots remain readable without battery masks.");
+        old["dongle"]!.AsObject().Remove("battery_age_as_of_ms");
+        if (Wire.ParseEvent(old.ToJsonString()) is not DaemonEvent.State { Snapshot.Dongle.BatteryAgeAsOfMs: null })
+            throw new InvalidOperationException("Older dongle snapshots remain readable without battery masks or observation time.");
         result.Add(Wire.ToLine(new DongleControlCmd { Session = ulong.MaxValue, Generation = uint.MaxValue, Opcode = 3, Argument = 2 }).TrimEnd('\n'));
         object[] healthCommands = [
             new SetHearingAidModeCmd { RequestId = ulong.MaxValue, On = false },
@@ -50,10 +83,15 @@ internal static class DongleChecks
             new StartHardwareCheckCmd { RequestId = ulong.MaxValue, DeviceId = $"dongle:{ulong.MaxValue}:{uint.MaxValue}", BudsInCaseConfirmed = true },
             new SetDongleAudioProfileCmd { Codec = 3, Variable = true, Bitrate = 174000 },
             new GetDonglePerformanceCmd(),
+            new SetDeviceControlCmd { Id = 0x2E, Value = 50, DeviceId = $"dongle:{ulong.MaxValue}:{uint.MaxValue}" },
+            new SetAncCmd { Mode = 4, DeviceId = $"dongle:{ulong.MaxValue}:{uint.MaxValue}" },
+            new SetDongleEqCmd { DeviceId = $"dongle:{ulong.MaxValue}:{uint.MaxValue}", PairToken = ulong.MaxValue - 2,
+                Expected = currentEq, Requested = nextEq },
         ];
         foreach (object command in healthCommands)
             result.Add(Wire.ToLine(new DongleHealthCmd { Session = ulong.MaxValue, Generation = uint.MaxValue, Command = command }).TrimEnd('\n'));
-        foreach (string field in new[] { "health", "hearing_aid_settings", "hardware_diagnostics", "hearing_metadata" })
+        result.Add(Wire.ToLine(new SelectDongleCmd { Serial = "BOARD-B" }).TrimEnd('\n'));
+        foreach (string field in new[] { "health", "hearing_aid_settings", "hardware_diagnostics", "hearing_metadata", "transparency" })
         {
             var broken = JsonNode.Parse(lines[0])!.AsObject();
             if (field == "health") broken["dongle"]!["health"] = null;
@@ -68,6 +106,13 @@ internal static class DongleChecks
             else broken["dongle"]!["health"]![field]![field == "audio" ? "priming_ms" : "input"] = 255;
             if (Wire.ParseEvent(broken.ToJsonString()) is not null)
                 throw new InvalidOperationException("Malformed dongle feature data must not authorize controls.");
+        }
+        foreach (string field in new[] { "eq", "eq_pending" })
+        {
+            var broken = JsonNode.Parse(lines[0])!.AsObject();
+            broken["dongle"]!["health"]![field]!["high"] = 101;
+            if (Wire.ParseEvent(broken.ToJsonString()) is not null)
+                throw new InvalidOperationException("Out-of-range USB EQ bands must not become editable.");
         }
         File.WriteAllLines(output, result);
     }

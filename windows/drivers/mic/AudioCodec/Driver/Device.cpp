@@ -181,11 +181,8 @@ Return Value:
 
     RETURN_NTSTATUS_IF_FAILED(CodecC_AddStaticCapture(device, &CODEC_CAPTURE_COMPONENT_GUID, &MIC_CUSTOM_NAME, &captureCircuitName));
 
-    //
-    // If control-device creation fails, the capture endpoint still opens with silence.
-    //
     MicPipeInit();
-    (VOID)MicPipeCreateControlDevice(device);
+    RETURN_NTSTATUS_IF_FAILED(MicPipeCreateControlDevice(device));
 
     return status;
 }

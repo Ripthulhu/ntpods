@@ -10,7 +10,7 @@ Start with the [Windows guide](../README.md) for setup and usage, or the
 | Heart-rate channel, stream and report format | [Heart rate](heart-rate.md) |
 | Capturing and inspecting Bluetooth traffic | [Packet discovery](aap-packet-discovery.md) |
 | Current protocol implementation | [AirPods protocol](../../docs/AIRPODS-PROTOCOL.md) |
-| AAP commands and packet layouts | [AAP definitions](../../docs/AAP%20Definitions.md) |
+| Historical AAP layouts and hardware observations | [AAP definitions](../../docs/AAP%20Definitions.md) and [research index](../../docs/research/README.md) |
 
 Driver contracts are documented in [AAP](../drivers/aap/README.md) and
 [microphone](../drivers/mic/README.md); the [playback guide](../playback/README.md)

@@ -7,6 +7,14 @@ internal readonly record struct ListeningModeLayout(double Width, double Segment
 {
     public double AdaptiveStart => OffWidth + Segment;
     public double AncStart => AdaptiveStart + AdaptiveWidth;
+    // At rest on a collapsed rail, interpolated widths can differ by a rounding error.
+    public bool CanAdjustStrength => AdaptiveWidth - Segment >= 1;
+
+    // Hidden Off and unsupported Adaptive take no caption space. The end icons
+    // move toward the edges on expansion, but their labels stay inside the track.
+    public double LabelSlot => Width / (2 + (HasAdaptive ? 1 : 0) + (OffWidth > 0 ? 1 : 0));
+    public double LabelLeft(double start, double span) =>
+        Math.Clamp(start + (span - LabelSlot) / 2, 0, Width - LabelSlot);
 
     public static ListeningModeLayout Create(double width, uint mode, bool allowOff, bool adaptive = true)
     {
@@ -22,7 +30,7 @@ internal readonly record struct ListeningModeLayout(double Width, double Segment
         left = ClampLeft(left);
         uint mode = ModeAt(left);
         if (mode == 1 && !allowOff) mode = 3;
-        return (mode, mode == 4 ? StrengthAt(left) : strength, left);
+        return (mode, mode == 4 && CanAdjustStrength ? StrengthAt(left) : strength, left);
     }
 
     public double ClampLeft(double left) =>

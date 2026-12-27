@@ -117,7 +117,7 @@ static VOID AudioCleanup(WDFOBJECT object)
 {
     auto device = static_cast<WDFDEVICE>(object);
     if (!AudioContext(device)->BridgeInitialized) return;
-    RenderPipeSetJack(device, nullptr);
+    RenderPipeSetEndpoint(device, nullptr, nullptr);
     RenderPipeDeleteControlDevice(device);
 }
 

@@ -14,7 +14,7 @@ The black capsule clips its final-layout content as one layer. Keep text and
 artwork opaque during the fold; never squeeze or reflow them. Measure the final height before
 opening a hidden popup so new content is not clipped by the previous size.
 Earbuds show Left, Right and Case; headphones show one centered readout. These
-remain visible during listening-mode messages. A charging bolt requires a live
+remain visible during handoffs and listening-mode messages. Render artwork at the current display density. A charging bolt requires a live
 reading. Missing values use an em dash; cached values dim and expose their age
 through tooltips and accessible help. When all known readings are stale and share
 an age, show one last-seen line; otherwise show cached ages under their cells.
@@ -33,6 +33,13 @@ scaling. Use DESIGN.md for dimensions and motion timings.
 Animate ring changes from the displayed position. Battery reports update the
 open island without restarting dismissal or producing repeated notifications.
 The tray's Show batteries action opens existing readings without reconnecting.
+Keep that action and microphone notices available when automatic Island
+notices are off. App Settings groups three switches under Dynamic Island
+for connections and case openings, handoffs and listening mode changes.
+Apply the pair's popup preference as well. Observe muted changes without
+replaying them when a switch turns on. The tray tooltip and menu share
+the confirmed listening mode. Fit battery digits to the taskbar monitor's
+icon size, including at fractional scales.
 Animation updates follow WinUI rendering frames while moving. Use a one-shot
 timer only for dismissal while idle, and update the native window region only
 when its rounded pixel bounds change.

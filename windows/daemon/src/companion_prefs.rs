@@ -31,6 +31,8 @@ struct Saved {
     local_call_consent: bool,
     #[serde(default)]
     observed: BTreeMap<String, CompanionPreference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selected_dongle: Option<String>,
 }
 
 pub struct Store {
@@ -107,6 +109,7 @@ pub fn valid(key: &str, value: &Value) -> bool {
         | "call_takeover_enabled"
         | "call_return_enabled" => value.is_boolean(),
         "theme" => word(value, &["system", "light", "dark"]),
+        "stem_shortcuts" => value.as_str().and_then(crate::stems::Assignments::parse).is_some(),
         "conversation_policy" => {
             serde_json::from_value::<ConversationPolicy>(value.clone()).is_ok_and(|v| v.is_valid())
         }
@@ -278,6 +281,22 @@ impl Store {
             self.saved.host.get(key)
         }
     }
+    pub(crate) fn stem_shortcuts(&self, address: u64) -> Option<crate::stems::Preference> {
+        use crate::stems::{Assignments, Preference};
+        // Never reinterpret an unreadable opt-out as a first-time connection.
+        if self.error.is_some() {
+            return None;
+        }
+        let entries = self.saved.devices.get(&device(address))?;
+        match entries.get("stem_shortcuts") {
+            None => Some(Preference::Automatic),
+            Some(r) if r.origin == "pc" => Some(Preference::Saved(
+                Assignments::parse(r.value.as_str()?)?,
+                revision(&r.rev)?,
+            )),
+            _ => None,
+        }
+    }
     fn put(&mut self, address: u64, value: CompanionPreference) {
         if !global(&value.key) {
             self.saved
@@ -301,14 +320,24 @@ impl Store {
             .filter_map(|key| self.get(address, key).cloned())
             .collect()
     }
-    pub fn status(&self, address: u64) -> CompanionPreferences {
+    pub fn status(&mut self, address: u64) -> CompanionPreferences {
+        // WinUI treats a missing stem record as automatic when there is no error.
+        // Keep initialization failures local to this pair so saved pairs still work.
+        let error = self.error.clone().or_else(|| {
+            self.ensure_device(address)
+                .is_err()
+                .then(|| "Could not save preferences for this device.".into())
+        });
+        // The Windows stem assignment is local to this pair. Keep it out of phone sync.
+        let mut records = self.records(address);
+        records.extend(self.get(address, "stem_shortcuts").cloned());
         CompanionPreferences {
             device_id: (address != 0).then(|| device(address)),
-            records: self.records(address),
+            records,
             local_call_consent: self.saved.local_call_consent,
             peer_prefs: self.peer_prefs,
             peer_calls: self.peer_calls,
-            error: self.error.clone(),
+            error,
         }
     }
     pub fn local(
@@ -364,10 +393,15 @@ impl Store {
             }
             return Err(error);
         }
-        self.dirty.insert(key.into());
+        if key != "stem_shortcuts" {
+            self.dirty.insert(key.into());
+        }
         Ok(new)
     }
     pub fn merge(&mut self, address: u64, incoming: CompanionPreference) -> io::Result<Merge> {
+        if incoming.key == "stem_shortcuts" {
+            return Ok(Merge::Unsupported);
+        }
         if !valid(&incoming.key, &incoming.value) || rank(&incoming).is_none() {
             return Err(invalid());
         }
@@ -421,6 +455,9 @@ impl Store {
         incoming: CompanionPreference,
         supported: bool,
     ) -> io::Result<Merge> {
+        if incoming.key == "stem_shortcuts" {
+            return Ok(Merge::Unsupported);
+        }
         if !valid(&incoming.key, &incoming.value) || rank(&incoming).is_none() {
             return Err(invalid());
         }
@@ -493,6 +530,20 @@ impl Store {
     pub fn consent(&self) -> bool {
         self.saved.local_call_consent
     }
+    pub fn selected_dongle(&self) -> Option<&str> {
+        self.saved.selected_dongle.as_deref()
+    }
+    pub fn set_selected_dongle(&mut self, serial: &str) -> io::Result<()> {
+        if self.error.is_some() || !ntpods_ipc::valid_dongle_serial(serial) {
+            return Err(invalid());
+        }
+        let old = self.saved.selected_dongle.replace(serial.into());
+        if let Err(error) = self.persist() {
+            self.saved.selected_dongle = old;
+            return Err(error);
+        }
+        Ok(())
+    }
     pub fn set_consent(&mut self, enabled: bool) -> io::Result<()> {
         if self.error.is_some() {
             return Err(invalid());
@@ -530,7 +581,7 @@ pub fn from_control(id: u8, value: u32) -> Option<(&'static str, Value)> {
         ),
         0x16 => (
             "desired_hold_actions",
-            json!({"left":match value&255 {1=>"listening",5=>"assistant",_=>return None},"right":match value>>8 {1=>"listening",5=>"assistant",_=>return None}}),
+            json!({"left":match value>>8 {5=>"listening",1=>"assistant",_=>return None},"right":match value&255 {5=>"listening",1=>"assistant",_=>return None}}),
         ),
         0x1a => ("desired_noise_modes_cycle", json!(format!("{value:02x}"))),
         0x23 => ("desired_swipe_duration", json!(value.to_string())),
@@ -592,8 +643,8 @@ pub fn to_control(key: &str, value: &Value) -> Option<(u8, Option<u32>)> {
             if left == "unset" {
                 return Some((id, None));
             }
-            (if left == "listening" { 1 } else { 5 })
-                | ((if right == "listening" { 1 } else { 5 }) << 8)
+            ((if left == "listening" { 5 } else { 1 }) << 8)
+                | (if right == "listening" { 5 } else { 1 })
         }
         _ => text.parse().ok()?,
     };
@@ -622,19 +673,70 @@ pub fn supported(ctx: &Ctx, key: &str, value: &Value) -> bool {
     crate::device_models::explicit_choice(&state, id, probe)
         && crate::device_models::control(&state, id, probe)
 }
+fn selected_address(ctx: &Ctx) -> Option<u64> {
+    let state = ctx.state.lock().unwrap();
+    route_address(ctx.mac(), &state.dongle)
+}
+pub(super) fn route_address(native: u64, d: &ntpods_ipc::DongleState) -> Option<u64> {
+    if !d.present && !d.ambiguous && d.available_devices.is_empty() {
+        return Some(native);
+    }
+    if !d.present || d.ambiguous || d.session == 0 || !d.selected || d.capabilities & 512 == 0 {
+        return None;
+    }
+    d.paired_device_id
+        .as_ref()
+        .filter(|id| id.len() == 12)
+        .and_then(|id| u64::from_str_radix(id, 16).ok())
+        .filter(|address| *address != 0 && *address < 0xffff_ffff_ffff)
+}
+fn selected_preferences(ctx: &Ctx) -> CompanionPreferences {
+    let mac = selected_address(ctx).unwrap_or(0);
+    ctx.companion_preferences.lock().unwrap().status(mac)
+}
 pub fn publish(ctx: &Ctx) {
-    let mac = ctx.mac();
-    let mut store = ctx.companion_preferences.lock().unwrap();
-    let _ = store.ensure_device(mac);
-    let preferences = store.status(mac);
-    drop(store);
+    let preferences = selected_preferences(ctx);
     ctx.send_event(&Event::CompanionPreferences { preferences });
 }
+pub(super) fn refresh_playback(ctx: &Ctx) {
+    let _actions = ctx.companion_actions.lock().unwrap();
+    // Revoke the old pair's resume permission even when both pairs enable auto-pause.
+    ctx.auto_pause.lock().unwrap().set_enabled(false);
+    ctx.conv_duck.lock().unwrap().cancel();
+    let preferences = selected_preferences(ctx);
+    let saved = |key: &str| {
+        preferences.records.iter().find(|r| r.key == key).map(|r| &r.value)
+    };
+    // An ambiguous or unavailable pair must not inherit the previous pair's policy.
+    let on = saved("host_auto_pause")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let policy = saved("conversation_policy")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let _ = crate::update_auto_pause(&ctx.auto_pause, &ctx.state, on, || Ok(()));
+    set_conversation_policy(ctx, policy);
+    ctx.send_event(&Event::CompanionPreferences { preferences });
+}
+fn set_conversation_policy(ctx: &Ctx, policy: ConversationPolicy) {
+    let limit = policy
+        .first
+        .parse::<f32>()
+        .unwrap_or(25.0)
+        .round()
+        .clamp(0.0, 100.0) as u8;
+    let mut duck = ctx.conv_duck.lock().unwrap();
+    duck.set_policy(policy);
+    let mut state = ctx.state.lock().unwrap();
+    state.conversation_volume = limit;
+    state.conversation_ducking = duck.ducking();
+}
 pub fn value(ctx: &Ctx, key: &str) -> Option<Value> {
+    let address = if global(key) { 0 } else if desired(key) { ctx.mac() } else { selected_address(ctx)? };
     ctx.companion_preferences
         .lock()
         .unwrap()
-        .get(ctx.mac(), key)
+        .get(address, key)
         .map(|r| r.value.clone())
 }
 pub fn enabled(ctx: &Ctx, key: &str) -> bool {
@@ -653,14 +755,7 @@ pub fn apply(ctx: &Ctx, key: &str, value: &Value) {
         }
         "conversation_policy" => {
             if let Ok(policy) = serde_json::from_value::<ConversationPolicy>(value.clone()) {
-                ctx.conv_duck.lock().unwrap().set_policy(policy.clone());
-                ctx.state.lock().unwrap().conversation_volume = policy
-                    .first
-                    .parse::<f32>()
-                    .unwrap_or(25.0)
-                    .round()
-                    .clamp(0.0, 100.0)
-                    as u8;
+                set_conversation_policy(ctx, policy);
                 ctx.push_state();
             }
         }
@@ -791,8 +886,8 @@ pub fn apply_local(ctx: &Ctx, cmd: &Command) -> bool {
             request_id,
         } => {
             let _actions = ctx.companion_actions.lock().unwrap();
-            let ok = u64::from_str_radix(device_id, 16).ok() == Some(ctx.mac())
-                && ctx.mac() != 0
+            let address = selected_address(ctx).filter(|address| *address != 0);
+            let ok = address.is_some() && u64::from_str_radix(device_id, 16).ok() == address
                 && ctx
                     .companion_preferences
                     .lock()
@@ -819,14 +914,20 @@ pub fn apply_local(ctx: &Ctx, cmd: &Command) -> bool {
         _ => return false,
     };
     let _actions = ctx.companion_actions.lock().unwrap();
-    let current = device_id.is_none_or(|id| u64::from_str_radix(id, 16).ok() == Some(ctx.mac()));
-    let outcome = if !current || !supported(ctx, key, &value) {
+    let address = if desired(key) { Some(ctx.mac()) } else { selected_address(ctx) };
+    let current = (global(key) || address.is_some_and(|address| address != 0)) &&
+        device_id.is_none_or(|id| u64::from_str_radix(id, 16).ok() == address);
+    let stem_ok = key != "stem_shortcuts" || (address == Some(ctx.mac())
+        && device_id == Some(device(ctx.mac()).as_str())
+        && value.as_str().and_then(crate::stems::Assignments::parse)
+            .is_some_and(|choice| choice.can_save(&ctx.state.lock().unwrap())));
+    let outcome = if !current || !stem_ok || !supported(ctx, key, &value) {
         Err(invalid())
     } else {
         ctx.companion_preferences
             .lock()
             .unwrap()
-            .local(ctx.mac(), key, value.clone())
+            .local(address.unwrap_or(0), key, value.clone())
             .map(|_| ())
     };
     if outcome.is_ok() {
@@ -857,7 +958,11 @@ fn legacy(enabled: bool, name: &str) -> Option<String> {
         .and_then(|p| std::fs::read_to_string(PathBuf::from(p).join("NTPods").join(name)).ok())
 }
 fn valid_saved(saved: &Saved) -> bool {
-    saved.observed.len() <= 241
+    saved
+        .selected_dongle
+        .as_deref()
+        .is_none_or(ntpods_ipc::valid_dongle_serial)
+        && saved.observed.len() <= 241
         && saved.observed.iter().all(|(key, record)| {
             rank(record).is_some()
                 && valid(&record.key, &record.value)
@@ -888,6 +993,7 @@ fn valid_saved(saved: &Saved) -> bool {
                 && entries.len() <= KEYS.len()
                 && entries.iter().all(|(key, r)| {
                     !global(key) && key == &r.key && valid(key, &r.value) && rank(r).is_some()
+                        && (key != "stem_shortcuts" || r.origin == "pc")
                 })
         })
 }

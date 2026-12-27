@@ -5,120 +5,149 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     <UserControl.Resources>
         <Style x:Key="DeviceLabel" TargetType="TextBlock">
-            <Setter Property="FontSize" Value="16" />
+            <Setter Property="FontSize" Value="14" />
             <Setter Property="TextWrapping" Value="Wrap" />
         </Style>
         <Style x:Key="DeviceStatus" TargetType="TextBlock">
-            <Setter Property="FontSize" Value="13" />
+            <Setter Property="FontSize" Value="12" />
             <Setter Property="TextWrapping" Value="Wrap" />
             <Setter Property="Foreground" Value="{ThemeResource AppleSecondaryBrush}" />
         </Style>
     </UserControl.Resources>
-    <StackPanel>
-        <TextBlock Text="{Binding [DeviceControls_Title], Source={StaticResource Loc}}" Style="{StaticResource SectionTitle}" />
-        <StackPanel Spacing="16">
-            <InfoBar x:Name="ErrorBar" IsOpen="False" IsClosable="False" Severity="Warning" Title="{Binding [DeviceControls_ErrorTitle], Source={StaticResource Loc}}" />
-            <Border x:Name="AutoPauseRow" Style="{StaticResource Card}" Padding="20,16">
-                <Grid ColumnSpacing="16" MinHeight="36">
+    <StackPanel x:Name="SettingsRows" Spacing="16">
+        <InfoBar x:Name="ErrorBar" Visibility="Collapsed" IsOpen="False" IsClosable="False" Severity="Warning" Title="{Binding [DeviceControls_ErrorTitle], Source={StaticResource Loc}}" />
+        <Border x:Name="AutoPauseRow" Padding="16,12" MinHeight="58">
+            <Grid ColumnSpacing="12" MinHeight="32">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <TextBlock x:Name="AutoPauseLabel" Text="{Binding [DeviceControls_AutoPause], Source={StaticResource Loc}}"
+                           TextWrapping="Wrap" FontSize="14" VerticalAlignment="Center" />
+                <ToggleSwitch x:Name="AutoPauseSwitch" Grid.Column="1" Style="{StaticResource SettingToggle}" VerticalAlignment="Center"
+                              AutomationProperties.Name="{Binding [DeviceControls_AutoPause], Source={StaticResource Loc}}" Toggled="AutoPause_Toggled" />
+            </Grid>
+        </Border>
+        <Grid x:Name="PlaybackGameModeRow" Padding="16,12" MinHeight="58" ColumnSpacing="12" Visibility="Collapsed">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <StackPanel VerticalAlignment="Center">
+                <TextBlock Text="{Binding [Playback_GameMode], Source={StaticResource Loc}}" Style="{StaticResource DeviceLabel}" />
+                <TextBlock x:Name="GameModeSummary" Style="{StaticResource DeviceStatus}" Visibility="Collapsed" />
+            </StackPanel>
+            <ToggleSwitch x:Name="PlaybackGameModeSwitch" Grid.Column="1" Style="{StaticResource SettingToggle}" VerticalAlignment="Center"
+                          AutomationProperties.Name="{Binding [Playback_GameMode], Source={StaticResource Loc}}"
+                          Toggled="PlaybackGameMode_Toggled" />
+        </Grid>
+        <Border x:Name="PlaybackGameTargetRow" Style="{StaticResource Card}" Visibility="Collapsed">
+            <StackPanel Spacing="8">
+                <TextBlock Text="{Binding [Playback_GameTarget], Source={StaticResource Loc}}" Style="{StaticResource DeviceLabel}" />
+                <ComboBox x:Name="PlaybackGameTargetPicker" HorizontalAlignment="Stretch" SelectionChanged="PlaybackGameTarget_Changed"
+                          AutomationProperties.Name="{Binding [Playback_GameTarget], Source={StaticResource Loc}}"
+                          AutomationProperties.HelpText="{Binding [Playback_GameTargetHelp], Source={StaticResource Loc}}" />
+                <TextBlock Text="{Binding [Playback_GameTargetHelp], Source={StaticResource Loc}}" Style="{StaticResource DeviceStatus}" />
+                <Grid x:Name="PlaybackAdaptiveRow" ColumnSpacing="12" RowSpacing="8" Margin="0,8,0,0" Visibility="Collapsed">
                     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                    <TextBlock x:Name="AutoPauseLabel" Text="{Binding [DeviceControls_AutoPause], Source={StaticResource Loc}}"
-                               TextWrapping="Wrap" FontSize="16" VerticalAlignment="Center" />
-                    <ToggleSwitch x:Name="AutoPauseSwitch" Grid.Column="1" Style="{StaticResource SettingToggle}" VerticalAlignment="Center"
-                                  AutomationProperties.Name="{Binding [DeviceControls_AutoPause], Source={StaticResource Loc}}" Toggled="AutoPause_Toggled" />
+                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                    <TextBlock Text="{Binding [Playback_Adaptive], Source={StaticResource Loc}}"
+                               Style="{StaticResource DeviceLabel}" VerticalAlignment="Center" />
+                    <ToggleSwitch x:Name="PlaybackAdaptiveSwitch" Grid.Column="1" Style="{StaticResource SettingToggle}" VerticalAlignment="Center"
+                                  AutomationProperties.Name="{Binding [Playback_Adaptive], Source={StaticResource Loc}}"
+                                  AutomationProperties.HelpText="{Binding [Playback_AdaptiveHelp], Source={StaticResource Loc}}"
+                                  Toggled="PlaybackAdaptive_Toggled" />
+                    <TextBlock Grid.Row="1" Grid.ColumnSpan="2" Text="{Binding [Playback_AdaptiveHelp], Source={StaticResource Loc}}"
+                               Style="{StaticResource DeviceStatus}" />
                 </Grid>
-            </Border>
-            <Expander x:Name="PlaybackExpander" Style="{StaticResource GroupExpander}" Header="{Binding [DeviceControls_Playback], Source={StaticResource Loc}}">
-                <StackPanel>
-                    <StackPanel x:Name="PlaybackRouteRow" Spacing="8" Margin="0,14" Visibility="Collapsed">
-                        <TextBlock Text="{Binding [Playback_Title], Source={StaticResource Loc}}" Style="{StaticResource DeviceLabel}" />
-                        <ComboBox x:Name="PlaybackPicker" HorizontalAlignment="Stretch" PlaceholderText="—" SelectionChanged="Playback_Changed"
-                                  AutomationProperties.Name="{Binding [Playback_Title], Source={StaticResource Loc}}">
-                            <ComboBoxItem Tag="aac" Content="AAC" />
-                            <ComboBoxItem Tag="aac_eld" Content="AAC-ELD" />
-                            <ComboBoxItem x:Name="DongleAutomaticItem" Tag="automatic" Visibility="Collapsed"><TextBlock Text="{Binding [DeviceControls_Automatic], Source={StaticResource Loc}}" /></ComboBoxItem>
-                            <ComboBoxItem x:Name="DongleSbcItem" Tag="sbc" Content="SBC" Visibility="Collapsed" />
+            </StackPanel>
+        </Border>
+        <Border x:Name="PlaybackGroup" Style="{StaticResource Card}" Padding="16,0">
+            <StackPanel>
+                <StackPanel x:Name="PlaybackRouteRow" Spacing="8" Margin="0,14" Visibility="Collapsed">
+                    <TextBlock Text="{Binding [Playback_Title], Source={StaticResource Loc}}" Style="{StaticResource DeviceLabel}" />
+                    <ComboBox x:Name="PlaybackPicker" HorizontalAlignment="Stretch" PlaceholderText="—" SelectionChanged="Playback_Changed"
+                              AutomationProperties.Name="{Binding [Playback_Title], Source={StaticResource Loc}}">
+                        <ComboBoxItem Tag="aac" Content="AAC" />
+                        <ComboBoxItem Tag="aac_eld" Content="AAC-ELD" />
+                        <ComboBoxItem x:Name="DongleAutomaticItem" Tag="automatic" Visibility="Collapsed"><TextBlock Text="{Binding [DeviceControls_Automatic], Source={StaticResource Loc}}" /></ComboBoxItem>
+                        <ComboBoxItem x:Name="DongleSbcItem" Tag="sbc" Content="SBC" Visibility="Collapsed" />
+                    </ComboBox>
+                    <StackPanel x:Name="PlaybackQualityRow" Spacing="8" Margin="0,12,0,0">
+                        <TextBlock Text="{Binding [Playback_Quality], Source={StaticResource Loc}}" Style="{StaticResource DeviceLabel}" />
+                        <ComboBox x:Name="PlaybackQualityPicker" HorizontalAlignment="Stretch" SelectionChanged="PlaybackQuality_Changed"
+                                  AutomationProperties.Name="{Binding [Playback_Quality], Source={StaticResource Loc}}">
+                            <ComboBoxItem x:Name="BestEffortItem"><TextBlock Text="{Binding [Playback_BestEffort], Source={StaticResource Loc}}" /></ComboBoxItem>
+                            <ComboBoxItem><TextBlock Text="{Binding [Playback_Manual], Source={StaticResource Loc}}" /></ComboBoxItem>
+                            <ComboBoxItem x:Name="VariableBitrateItem"><TextBlock Text="{Binding [Playback_Variable], Source={StaticResource Loc}}" TextWrapping="Wrap" /></ComboBoxItem>
                         </ComboBox>
-                        <StackPanel x:Name="PlaybackQualityRow" Spacing="8" Margin="0,12,0,0">
-                            <TextBlock Text="{Binding [Playback_Quality], Source={StaticResource Loc}}" Style="{StaticResource DeviceLabel}" />
-                            <ComboBox x:Name="PlaybackQualityPicker" HorizontalAlignment="Stretch" SelectionChanged="PlaybackQuality_Changed"
-                                      AutomationProperties.Name="{Binding [Playback_Quality], Source={StaticResource Loc}}">
-                                <ComboBoxItem x:Name="BestEffortItem"><TextBlock Text="{Binding [Playback_BestEffort], Source={StaticResource Loc}}" /></ComboBoxItem>
-                                <ComboBoxItem><TextBlock Text="{Binding [Playback_Manual], Source={StaticResource Loc}}" /></ComboBoxItem>
-                                <ComboBoxItem x:Name="VariableBitrateItem"><TextBlock Text="{Binding [Playback_Variable], Source={StaticResource Loc}}" /></ComboBoxItem>
+                        <StackPanel x:Name="PlaybackBitrateRow" Spacing="8">
+                            <TextBlock Text="{Binding [Playback_Bitrate], Source={StaticResource Loc}}" Style="{StaticResource DeviceLabel}" />
+                            <ComboBox x:Name="DongleBitratePicker" Visibility="Collapsed" HorizontalAlignment="Stretch"
+                                      AutomationProperties.Name="{Binding [Playback_Bitrate], Source={StaticResource Loc}}"
+                                      SelectionChanged="DongleBitrate_Changed" />
+                            <NumberBox x:Name="PlaybackKbps"
+                                       AutomationProperties.Name="{Binding [Playback_Bitrate], Source={StaticResource Loc}}"
+                                       GotFocus="PlaybackNumber_GotFocus" LostFocus="PlaybackNumber_LostFocus"
+                                       Minimum="96" Maximum="512" SmallChange="8" LargeChange="32"
+                                       SpinButtonPlacementMode="Compact" ValueChanged="PlaybackKbps_Changed" />
+                        </StackPanel>
+                        <StackPanel x:Name="PlaybackLinkRow" Spacing="8" Margin="0,12,0,0" Visibility="Collapsed">
+                            <TextBlock Text="{Binding [Playback_LinkLimit], Source={StaticResource Loc}}" Style="{StaticResource DeviceLabel}" />
+                            <ComboBox x:Name="PlaybackLinkPicker" HorizontalAlignment="Stretch" SelectionChanged="PlaybackLink_Changed"
+                                      AutomationProperties.Name="{Binding [Playback_LinkLimit], Source={StaticResource Loc}}">
+                                <ComboBoxItem Tag="off"><TextBlock Text="{Binding [Playback_LinkOff], Source={StaticResource Loc}}" /></ComboBoxItem>
+                                <ComboBoxItem Tag="automatic"><TextBlock Text="{Binding [Playback_LinkAutomatic], Source={StaticResource Loc}}" /></ComboBoxItem>
+                                <ComboBoxItem Tag="manual"><TextBlock Text="{Binding [Playback_LinkCustom], Source={StaticResource Loc}}" /></ComboBoxItem>
                             </ComboBox>
-                            <StackPanel x:Name="PlaybackBitrateRow" Spacing="8">
-                                <TextBlock Text="{Binding [Playback_Bitrate], Source={StaticResource Loc}}" Style="{StaticResource DeviceLabel}" />
-                                <ComboBox x:Name="DongleBitratePicker" Visibility="Collapsed" HorizontalAlignment="Stretch"
-                                          AutomationProperties.Name="{Binding [Playback_Bitrate], Source={StaticResource Loc}}"
-                                          SelectionChanged="DongleBitrate_Changed" />
-                                <NumberBox x:Name="PlaybackKbps"
-                                           AutomationProperties.Name="{Binding [Playback_Bitrate], Source={StaticResource Loc}}"
-                                           Minimum="96" Maximum="512" SmallChange="8" LargeChange="32"
-                                           SpinButtonPlacementMode="Compact" ValueChanged="PlaybackKbps_Changed" />
-                                <Button x:Name="PlaybackBitrateApply" Content="{Binding [DeviceControls_Apply], Source={StaticResource Loc}}"
-                                        AutomationProperties.Name="{Binding [Playback_ApplyBitrate], Source={StaticResource Loc}}" Click="PlaybackBitrateApply_Click" />
-                            </StackPanel>
-                            <StackPanel x:Name="PlaybackLinkRow" Spacing="8" Margin="0,12,0,0" Visibility="Collapsed">
-                                <TextBlock Text="{Binding [Playback_LinkLimit], Source={StaticResource Loc}}" Style="{StaticResource DeviceLabel}" />
-                                <ComboBox x:Name="PlaybackLinkPicker" HorizontalAlignment="Stretch" SelectionChanged="PlaybackLink_Changed"
-                                          AutomationProperties.Name="{Binding [Playback_LinkLimit], Source={StaticResource Loc}}">
-                                    <ComboBoxItem Tag="off"><TextBlock Text="{Binding [Playback_LinkOff], Source={StaticResource Loc}}" /></ComboBoxItem>
-                                    <ComboBoxItem Tag="automatic"><TextBlock Text="{Binding [Playback_LinkAutomatic], Source={StaticResource Loc}}" /></ComboBoxItem>
-                                    <ComboBoxItem Tag="manual"><TextBlock Text="{Binding [Playback_LinkCustom], Source={StaticResource Loc}}" /></ComboBoxItem>
-                                </ComboBox>
-                                <TextBlock x:Name="PlaybackLinkHelp" Style="{StaticResource DeviceStatus}" />
-                                <StackPanel x:Name="PlaybackLinkCustomRow" Spacing="8" Visibility="Collapsed">
-                                    <TextBlock Text="{Binding [Playback_LinkKbps], Source={StaticResource Loc}}" Style="{StaticResource DeviceLabel}" />
-                                    <NumberBox x:Name="PlaybackLinkKbps" Minimum="128" Maximum="256" SmallChange="1" LargeChange="8"
-                                               SpinButtonPlacementMode="Compact" ValueChanged="PlaybackLinkKbps_Changed"
-                                               AutomationProperties.Name="{Binding [Playback_LinkKbps], Source={StaticResource Loc}}"
-                                               AutomationProperties.HelpText="{Binding [Playback_LinkCustomHelp], Source={StaticResource Loc}}"
-                                               ToolTipService.ToolTip="{Binding [Playback_LinkCustomHelp], Source={StaticResource Loc}}" />
-                                    <Button x:Name="PlaybackLinkApply" Content="{Binding [DeviceControls_Apply], Source={StaticResource Loc}}"
-                                            AutomationProperties.Name="{Binding [Playback_LinkApply], Source={StaticResource Loc}}" Click="PlaybackLinkApply_Click" />
-                                </StackPanel>
+                            <TextBlock x:Name="PlaybackLinkHelp" Style="{StaticResource DeviceStatus}" />
+                            <StackPanel x:Name="PlaybackLinkCustomRow" Spacing="8" Visibility="Collapsed">
+                                <TextBlock Text="{Binding [Playback_LinkKbps], Source={StaticResource Loc}}" Style="{StaticResource DeviceLabel}" />
+                                <NumberBox x:Name="PlaybackLinkKbps" Minimum="128" Maximum="256" SmallChange="1" LargeChange="8"
+                                           GotFocus="PlaybackNumber_GotFocus" LostFocus="PlaybackNumber_LostFocus"
+                                           SpinButtonPlacementMode="Compact" ValueChanged="PlaybackLinkKbps_Changed"
+                                           AutomationProperties.Name="{Binding [Playback_LinkKbps], Source={StaticResource Loc}}"
+                                           AutomationProperties.HelpText="{Binding [Playback_LinkCustomHelp], Source={StaticResource Loc}}"
+                                           ToolTipService.ToolTip="{Binding [Playback_LinkCustomHelp], Source={StaticResource Loc}}" />
                             </StackPanel>
                         </StackPanel>
-                        <Grid x:Name="PlaybackGameModeRow" ColumnSpacing="16" RowSpacing="8" Margin="0,14,0,0" Visibility="Collapsed">
-                            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-                            <TextBlock Text="{Binding [Playback_GameMode], Source={StaticResource Loc}}" Style="{StaticResource DeviceLabel}" VerticalAlignment="Center" />
-                            <ToggleSwitch x:Name="PlaybackGameModeSwitch" Grid.Column="1" Style="{StaticResource SettingToggle}" VerticalAlignment="Center"
-                                          AutomationProperties.Name="{Binding [Playback_GameMode], Source={StaticResource Loc}}"
-                                          AutomationProperties.HelpText="{Binding [Playback_GameModeHelp], Source={StaticResource Loc}}" Toggled="PlaybackGameMode_Toggled" />
-                            <TextBlock Grid.Row="1" Grid.ColumnSpan="2" Text="{Binding [Playback_GameModeHelp], Source={StaticResource Loc}}" Style="{StaticResource DeviceStatus}" />
-                        </Grid>
-                        <TextBlock x:Name="PlaybackError" Style="{StaticResource DeviceStatus}" Visibility="Collapsed"
-                                   AutomationProperties.LiveSetting="Polite" />
-                        <Button x:Name="PlaybackRetry" Content="{Binding [Playback_Retry], Source={StaticResource Loc}}"
-                                Click="PlaybackRetry_Click" Visibility="Collapsed" />
                     </StackPanel>
-                    <StackPanel x:Name="PlaybackPanel" />
-                </StackPanel>
-            </Expander>
-            <Expander x:Name="StemExpander" Style="{StaticResource GroupExpander}" Header="{Binding [DeviceControls_Stem], Source={StaticResource Loc}}">
-                <StackPanel x:Name="StemPanel" />
-            </Expander>
-            <Expander x:Name="ComfortExpander" Style="{StaticResource GroupExpander}" Header="{Binding [DeviceControls_Comfort], Source={StaticResource Loc}}">
-                <StackPanel>
-                    <StackPanel x:Name="ComfortPanel" />
-                    <Border x:Name="LoudSoundReductionDivider" Style="{StaticResource InsetDivider}" Margin="0" Visibility="Collapsed" />
-                    <Grid x:Name="LoudSoundReductionRow" Margin="0,14" ColumnSpacing="16" MinHeight="36" Visibility="Collapsed">
-                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <TextBlock x:Name="PlaybackError" Style="{StaticResource DeviceStatus}" Visibility="Collapsed"
+                               AutomationProperties.LiveSetting="Polite" />
+                    <Button x:Name="PlaybackRetry" Content="{Binding [Playback_Retry], Source={StaticResource Loc}}"
+                            Click="PlaybackRetry_Click" Visibility="Collapsed" />
+                    <Border x:Name="ReadingsDivider" Style="{StaticResource InsetDivider}" Margin="0,8" Visibility="Collapsed" />
+                    <Grid x:Name="PlaybackReadings" ColumnSpacing="12" RowSpacing="4" Visibility="Collapsed">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="2*"/><ColumnDefinition Width="3*"/></Grid.ColumnDefinitions>
                         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-                        <TextBlock Text="{Binding [LoudSoundReduction_Title], Source={StaticResource Loc}}" Style="{StaticResource DeviceLabel}" VerticalAlignment="Center" />
-                        <ToggleSwitch x:Name="LoudSoundReductionSwitch" Grid.Column="1" Style="{StaticResource SettingToggle}" VerticalAlignment="Center"
-                                      AutomationProperties.Name="{Binding [LoudSoundReduction_Title], Source={StaticResource Loc}}" Toggled="LoudSoundReduction_Toggled" />
-                        <TextBlock x:Name="LoudSoundReductionError" Grid.Row="1" Grid.ColumnSpan="2" Margin="0,8,0,0" Visibility="Collapsed"
-                                   Style="{StaticResource DeviceStatus}" AutomationProperties.LiveSetting="Polite" />
+                        <TextBlock x:Name="CurrentAudioLabel" Text="{Binding [Playback_CurrentAudio], Source={StaticResource Loc}}"
+                                   Style="{StaticResource DeviceStatus}" />
+                        <TextBlock x:Name="CurrentAudioValue" Grid.Column="1" TextAlignment="Right" Style="{StaticResource DeviceStatus}"
+                                   AutomationProperties.LabeledBy="{Binding ElementName=CurrentAudioLabel}" />
+                        <TextBlock x:Name="AirPodsDelayLabel" Grid.Row="1" Text="{Binding [Playback_AirPodsDelay], Source={StaticResource Loc}}"
+                                   Style="{StaticResource DeviceStatus}" ToolTipService.ToolTip="{Binding [Playback_AirPodsDelayHelp], Source={StaticResource Loc}}" />
+                        <TextBlock x:Name="AirPodsDelayValue" Grid.Row="1" Grid.Column="1" TextAlignment="Right" Style="{StaticResource DeviceStatus}"
+                                   AutomationProperties.LabeledBy="{Binding ElementName=AirPodsDelayLabel}"
+                                   AutomationProperties.HelpText="{Binding [Playback_AirPodsDelayHelp], Source={StaticResource Loc}}"
+                                   ToolTipService.ToolTip="{Binding [Playback_AirPodsDelayHelp], Source={StaticResource Loc}}" />
                     </Grid>
                 </StackPanel>
-            </Expander>
-            <StackPanel Spacing="8" Margin="16,0">
-                <Button x:Name="RefreshButton" Style="{StaticResource QuietButton}" Content="{Binding [DeviceControls_Refresh], Source={StaticResource Loc}}"
-                        ToolTipService.ToolTip="{Binding [DeviceControls_RefreshHint], Source={StaticResource Loc}}"
-                        AutomationProperties.HelpText="{Binding [DeviceControls_RefreshHint], Source={StaticResource Loc}}" Click="Refresh_Click" />
+                <StackPanel x:Name="PlaybackPanel" />
             </StackPanel>
-        </StackPanel>
+        </Border>
+        <Expander x:Name="StemExpander" Style="{StaticResource GroupExpander}" Header="{Binding [DeviceControls_Stem], Source={StaticResource Loc}}">
+            <StackPanel x:Name="StemPanel" />
+        </Expander>
+        <Expander x:Name="ComfortExpander" Style="{StaticResource GroupExpander}" Header="{Binding [DeviceControls_Comfort], Source={StaticResource Loc}}">
+            <StackPanel x:Name="LoudSoundReductionPanel">
+                <StackPanel x:Name="ComfortPanel" />
+                <Border x:Name="LoudSoundReductionDivider" Style="{StaticResource InsetDivider}" Margin="0" Visibility="Collapsed" />
+                <Grid x:Name="LoudSoundReductionRow" Margin="0,14" ColumnSpacing="16" MinHeight="36" Visibility="Collapsed">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                    <TextBlock Text="{Binding [LoudSoundReduction_Title], Source={StaticResource Loc}}" Style="{StaticResource DeviceLabel}" VerticalAlignment="Center" />
+                    <ToggleSwitch x:Name="LoudSoundReductionSwitch" Grid.Column="1" Style="{StaticResource SettingToggle}" VerticalAlignment="Center"
+                                  AutomationProperties.Name="{Binding [LoudSoundReduction_Title], Source={StaticResource Loc}}" Toggled="LoudSoundReduction_Toggled" />
+                    <Button x:Name="LoudSoundReductionRead" Grid.Column="1" Content="{Binding [HardwareChecks_Refresh], Source={StaticResource Loc}}"
+                            Visibility="Collapsed" Click="LoudSoundReductionRead_Click" VerticalAlignment="Center" />
+                    <TextBlock x:Name="LoudSoundReductionError" Grid.Row="1" Grid.ColumnSpan="2" Margin="0,8,0,0" Visibility="Collapsed"
+                               Style="{StaticResource DeviceStatus}" AutomationProperties.LiveSetting="Polite" />
+                </Grid>
+            </StackPanel>
+        </Expander>
     </StackPanel>
 </UserControl>

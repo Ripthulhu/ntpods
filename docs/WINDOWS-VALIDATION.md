@@ -105,6 +105,7 @@ runs playback recovery. A quiet uplink alone is insufficient to verify recovery.
 | --- | --- | --- |
 | Pro 1 listening modes and automatic pause | Off, Transparency and ANC worked; removal paused playback, reinsertion resumed it, and manually paused playback stayed paused (0.1.24) | Other models need their own check |
 | Pro 3 native EQ | Custom values and Recommended mode returned the requested values after a fresh control connection (0.1.8) | Audible EQ effect not checked |
+| USB EQ | Offline checks cover reported bands, pending changes and invalidated targets | Check Custom EQ and Recommended sound on hardware, verify readback after reconnect and restore the original settings. Check the audible effect separately. |
 | Pro 3 stored settings | Press speed, hold duration, one-bud ANC, tone volume, call-gesture preference, volume swipe, personalized volume, Conversation Awareness, sleep detection and optimized charging passed change/readback/restore checks (0.1.8) | Stored values do not verify acoustic effects or physical gestures |
 | Pro 3 Adaptive strength | Moving between the slider ends audibly changed outside sound (0.1.11); later continuous dragging was confirmed smooth in the installed app | Readback was coarse and absent immediately after writes; audible resolution was not measured |
 | Pro 3 Allow Off | Off selection worked, and saved enabled/disabled choices survived reconnects (0.1.15) | Firmware did not acknowledge the Allow Off write itself |
@@ -234,7 +235,7 @@ The 0.9 ms trial difference does not demonstrate an improvement. Delay was
 already declining before restoration; rejected markers and timestamp variation
 limit comparison of the phase medians. This single run cannot exclude a small
 or delayed effect. Exact remote buffer restoration also remains unverified. See the
-[coordinated macOS transition](MACOS-AUDIO-CAPTURE-2026-10-12.md#coordinated-audio-adjustment)
+[coordinated macOS transition](research/MACOS-AUDIO-CAPTURE-2026-10-12.md#coordinated-audio-adjustment)
 for the additional host audio adjustment absent from this trial.
 
 With 0.2.28 on the same Pro 3/AX200 setup, an AAC 256 kbps trial requested
@@ -314,6 +315,10 @@ identifiers out of the repository.
   against the three NTPods drivers during I/O, removal and suspend/resume.
 - Test unverified models, AAC-only fallback, sustained AAC-ELD Variable playback,
   Custom Transparency, hearing controls and sensor coexistence separately.
+- On Pro 3, check that stale heart rate clears and a different pair cannot
+  inherit live readings. Verify the raw graph and head-tracked audio separately.
+  Switch to [USB](PICO-DONGLE.md) and check that native sensor controls disappear.
+  Keep heart rate history and hearing profiles out of test reports.
 
 ## Production release requirements
 

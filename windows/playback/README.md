@@ -19,7 +19,7 @@ use a dedicated test PC. See [TESTING.md](TESTING.md) for the test procedure.
 
 Keep NTPods running while playing audio. Enable Start with Windows to start it
 after login. Select the AirPods in Windows Sound as usual, then choose AAC or
-AAC-ELD under **Playback and microphone**. AAC-ELD is the initial choice;
+AAC-ELD under **Audio → Advanced Audio**. AAC-ELD is the initial choice;
 upgrades preserve your saved codec. Stop recording before changing codecs or
 bitrate. Use shared-mode playback for testing.
 Volume and mute use Windows' AVRCP service to control the earbuds' gain; the
@@ -51,14 +51,33 @@ connection; Custom accepts a 128–256 kbps frame limit. The limit is not an ave
 bitrate. Lower limits reduce encoding headroom. The saved choice stays inactive
 during AAC or fixed-bitrate playback. See [frame limits](../../docs/WINDOWS-AUDIO-LATENCY.md#saved-frame-limits).
 
-Every stream start includes 100 ms of encoded silence while retaining the source
-audio for ordered playback. This smooths startup and adds 100 ms of source delay;
-it is not a selectable quality mode. Packet grouping is managed internally.
+Single-frame AAC-ELD uses up to 20 ms of priming on Game Mode starts and
+returns from parked silence at 15, 30 and 60 ms. Settled fixed 30 and 60 ms
+streams also keep the short primer on same-channel recovery. See the
+[priming and recovery rules](../../docs/WINDOWS-AUDIO-LATENCY.md) for when
+the 100 ms primer applies. The receiver target is one part of total playback delay.
 
-**Game Mode** is enabled by default and saves your choice across restarts.
-On supported AirPods it requests a smaller playback buffer while the microphone
-is idle. Turning it off restores the normal buffer policy; changing it may
-briefly interrupt audio. The 60 ms receiver target is not end-to-end latency.
+The AAC-ELD timing log includes passive receiver estimates when available
+and the measured Windows clock rate. [Fractional clock control](../../docs/WINDOWS-AUDIO-LATENCY.md#fractional-clock-control)
+is an opt-in comparison for Pro 3 firmware 9B47 and the matching ACX driver.
+It keeps the 15 ms target, codec and packet size fixed.
+
+For direct Bluetooth playback, choose 15, 30 or 60 ms under **Advanced
+Audio → Game Mode buffer target (ms)**. Game Mode starts enabled at
+60 ms. NTPods saves your choice and requests that buffer on supported AirPods
+while the microphone is idle. Changes may briefly interrupt audio. If playback
+skips, try 60 ms. Both fixed 30 and 60 ms settings can use a brief
+[clock adjustment](../../docs/WINDOWS-AUDIO-LATENCY.md) on single-frame AAC-ELD. The end-to-end delay
+of this path has not been measured.
+
+With native AAC-ELD and a 15 or 30 ms target, you can turn on
+[Adaptive buffer](../../docs/WINDOWS-AUDIO-LATENCY.md#adaptive-buffer).
+This option is off by default. When enabled, your choice becomes the minimum.
+With a 30 ms minimum, playback starts at 60 ms. Game Mode can raise the
+target to 30 or 60 ms if packets run late, then lower
+it after steady playback. You can save the preference while Game Mode is off.
+Choosing 60 ms clears it. The option is unavailable during AAC fallback or
+USB playback.
 
 A failed stream supplies silence and offers Retry. Closing or crashing the
 backend also stops playback. It cannot fall back to Microsoft's driver while
@@ -79,7 +98,7 @@ ZIP after MSI removal, since the installed helper files will be gone.
 Use the [Windows build prerequisites](../../docs/BUILD-WINDOWS.md), then run:
 
 ```powershell
-pwsh -File windows/build.ps1
+pwsh -File windows/build.ps1 -Version 0.3.0
 ```
 
 The build tests both codecs and creates `windows/build-output/NTPods-experimental.msi`.
@@ -91,20 +110,21 @@ FDK's notice and complete pinned source archive.
 ## Transport
 
 The ACX playback driver binds Apple's model-qualified AudioSink IDs and exposes
-a per-device PCM bridge. The backend checks the bridge's Bluetooth address and a
-current explicit Connect, Repair, audio rebuild or pairing request before opening
-AVDTP. A nearby advertisement or control-only Windows link cannot claim playback.
-After startup or a completed Bluetooth-link loss, use Connect to resume custom
-playback; the driver currently provides no verified peer-initiated audio-return
-signal. Windows' own profile reconnection is independent of this policy.
+a per-device PCM bridge. Before opening AVDTP, the backend checks the bridge's
+Bluetooth address and the current audio request. When Windows connects the
+selected AirPods over Classic Bluetooth, NTPods can start stereo automatically,
+including when the pair is already connected at sign-in. See
+[automatic return](../../docs/WINDOWS-FEATURES.md#automatic-return).
+
 Ear detection pauses or resumes local media only while the selected audio output
 is ready; passive control reports cannot pause or resume PC media.
 The AAP driver's shared handle keeps playback alive across AAP control-channel
 retries. Each bridge accepts one reader and holds at most 100 ms
-of PCM; it clears queued audio when that reader closes. PCM overruns and missed
-processing deadlines retry the stream after one second while keeping existing
-Windows audio clients connected. Failed cleanup stops playback until an explicit
-retry or reconnection.
+of PCM and clears queued audio when that reader closes. After an overrun or
+missed deadline, AAC-ELD can [restart on the same channel](../../docs/WINDOWS-AUDIO-LATENCY.md#playback-continuity).
+If the stall requires a new session, NTPods keeps the reader open for Windows
+audio clients during the one-second retry delay. Failed cleanup stops playback
+until an explicit retry or reconnection.
 
 The Windows endpoint prefers 48 kHz stereo Float32 and also accepts PCM16.
 The driver retains float precision through the PCM bridge. AAC-LC accepts Float32;
@@ -130,15 +150,21 @@ Microphone recovery restarts the AVDTP stream while this driver owns playback.
 It must never disable the Windows AudioSink service, which would remove the
 playback endpoint.
 
-When offered by the earbuds, NTPods negotiates AVDTP Delay Reporting and records
-their reported delay. This is separate from measured Windows-to-sound latency.
-Receiver reports stay in IPC and diagnostics. The ACX hardware-latency callback
-returns zero: publishing the remote delay there can prevent Windows from
-initializing playback. It is not an end-to-end latency estimate.
+When playback is ready and the microphone is idle, **Current audio** shows
+the active codec and bitrate. For variable bitrate, the rate is an upper
+limit. **AirPods delay** shows the receiver's AVDTP delay report in milliseconds
+to one decimal place. A dash means no reading is available. The Game Mode
+target is a separate setting, and
+[measuring PC-to-ear latency](../../docs/WINDOWS-AUDIO-LATENCY.md#measurement)
+requires an acoustic recording. The ACX hardware-latency callback returns zero
+because publishing the remote delay there can prevent Windows from initializing playback.
+
 With Game Mode enabled, the [receiver-buffer policy](../../docs/WINDOWS-AUDIO-LATENCY.md#automatic-receiver-buffer-policy)
-requests 60 ms for gaming-capable AAC-ELD devices and Pro 3, with a coordinated host-clock adjustment
-and media flush timeout. It restores a chosen 150 ms target for microphone use,
-pause and playback changes. Other models without capability evidence retain their receiver settings.
+applies to gaming-capable AAC-ELD devices and Pro 3. All targets use a 60 ms
+media flush timeout. If the initial reported delay is 0.1–60 ms, NTPods first
+requests 150 ms to refill the receiver, then applies the selected target on
+the same media channel. Microphone use, pause and playback changes restore a
+150 ms target and the normal 200 ms flush timeout.
 Pro 3 listening checks with 0.2.48 and the default 48 kHz timestamp format
 confirmed clean AAC-ELD playback through pause/resume and microphone
 capture/recovery, with unchanged volume. See

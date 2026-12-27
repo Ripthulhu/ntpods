@@ -4,6 +4,11 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+mod spatial;
+#[path = "../../spatial/src/layout.rs"]
+pub mod spatial_layout;
+pub use spatial::{valid_spatial_pose, valid_spatial_room, valid_spatial_settings, SpatialState};
+
 /// Separate event and command pipes avoid synchronous-handle serialization:
 /// a blocking ReadFile would otherwise stall WriteFile on the same handle.
 pub const PIPE_EVENTS: &str = r"\\.\pipe\NTPods-events";
@@ -66,13 +71,20 @@ impl ConversationPolicy {
     }
 
     pub fn is_valid(&self) -> bool {
-        percent_units(&self.first).zip(percent_units(&self.second))
+        percent_units(&self.first)
+            .zip(percent_units(&self.second))
             .is_some_and(|(first, second)| second <= first)
     }
 
     pub fn target(&self, original: f32, status: u8) -> Option<f32> {
-        if !self.is_valid() || !original.is_finite() || !(0.0..=1.0).contains(&original) { return None; }
-        let value = if status == 2 { &self.second } else { &self.first };
+        if !self.is_valid() || !original.is_finite() || !(0.0..=1.0).contains(&original) {
+            return None;
+        }
+        let value = if status == 2 {
+            &self.second
+        } else {
+            &self.first
+        };
         let fraction = value.parse::<f32>().ok()? / 100.0;
         Some(match self.mode {
             ConversationVolumeMode::AbsCap => original.min(fraction),
@@ -86,13 +98,28 @@ pub fn canonical_percent(value: &str) -> bool {
 }
 
 fn percent_units(value: &str) -> Option<u64> {
-    if value.is_empty() || value.len() > 13 { return None; }
-    let (whole, fraction) = value.split_once('.').map_or((value, None), |(whole, fraction)| (whole, Some(fraction)));
-    if whole.is_empty() || !whole.bytes().all(|b| b.is_ascii_digit()) ||
-        whole.len() > 3 || whole.len() > 1 && whole.starts_with('0') { return None; }
+    if value.is_empty() || value.len() > 13 {
+        return None;
+    }
+    let (whole, fraction) = value
+        .split_once('.')
+        .map_or((value, None), |(whole, fraction)| (whole, Some(fraction)));
+    if whole.is_empty()
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || whole.len() > 3
+        || whole.len() > 1 && whole.starts_with('0')
+    {
+        return None;
+    }
     let mut units = whole.parse::<u64>().ok()? * 1_000_000_000;
     if let Some(fraction) = fraction {
-        if fraction.is_empty() || fraction.len() > 9 || !fraction.bytes().all(|b| b.is_ascii_digit()) || fraction.ends_with('0') { return None; }
+        if fraction.is_empty()
+            || fraction.len() > 9
+            || !fraction.bytes().all(|b| b.is_ascii_digit())
+            || fraction.ends_with('0')
+        {
+            return None;
+        }
         units += fraction.parse::<u64>().ok()? * 10_u64.pow(9 - fraction.len() as u32);
     }
     (units <= 100_000_000_000).then_some(units)
@@ -190,6 +217,8 @@ impl HardwareCheckState {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct TransparencySettings {
     pub enabled: bool,
+    pub left_eq: [f32; 8],
+    pub right_eq: [f32; 8],
     pub left_amplification: f32,
     pub right_amplification: f32,
     pub left_tone: f32,
@@ -198,25 +227,92 @@ pub struct TransparencySettings {
     pub right_conversation_boost: bool,
     pub left_ambient_noise_reduction: f32,
     pub right_ambient_noise_reduction: f32,
+    pub own_voice: f32,
 }
 
 impl TransparencySettings {
     pub fn is_valid(&self) -> bool {
-        [
-            self.left_amplification,
-            self.right_amplification,
-            self.left_tone,
-            self.right_tone,
-        ]
-        .iter()
-        .all(|v| v.is_finite() && (-1.0..=1.0).contains(v))
+        [self.left_amplification, self.right_amplification]
+            .iter()
+            .all(|v| v.is_finite() && (-1.0..=2.0).contains(v))
+            && [self.left_tone, self.right_tone]
+                .iter()
+                .all(|v| v.is_finite() && (-1.0..=1.0).contains(v))
             && [
                 self.left_ambient_noise_reduction,
                 self.right_ambient_noise_reduction,
+                self.own_voice,
             ]
             .iter()
             .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            && self
+                .left_eq
+                .iter()
+                .chain(&self.right_eq)
+                .all(|v| v.is_finite() && (0.0..=100.0).contains(v))
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccommodationsTuning {
+    BalancedTone,
+    VocalRange,
+    Brightness,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccommodationsOptimization {
+    Slight,
+    Moderate,
+    Strong,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccommodationsPreset {
+    pub tuning: AccommodationsTuning,
+    pub optimization: AccommodationsOptimization,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccommodationsResult {
+    Reported,
+    NoChange,
+    NotSent,
+    Sent,
+    Unconfirmed,
+    Confirmed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccommodationsSelection {
+    pub phone: bool,
+    pub media: bool,
+    pub preset: Option<AccommodationsPreset>,
+    #[serde(default)]
+    pub audiogram: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HeadphoneAccommodationsState {
+    pub session: u64,
+    pub revision: u64,
+    pub edit_version: u64,
+    /// An ordered local send, separate from the last device report below.
+    pub requested: Option<AccommodationsSelection>,
+    pub audiogram: bool,
+    pub audiogram_available: bool,
+    pub phone: Option<bool>,
+    pub media: Option<bool>,
+    pub preset: Option<AccommodationsPreset>,
+    pub editable: bool,
+    pub pending: bool,
+    pub result: Option<AccommodationsResult>,
+    pub error: Option<String>,
 }
 
 /// Complete confirmed hearing settings; absent data must never become a zero audiogram.
@@ -257,6 +353,19 @@ impl HearingAidSettings {
     }
 }
 
+pub fn valid_game_target_ms(target: u16) -> bool {
+    matches!(target, 15 | 30 | 60)
+}
+
+fn deserialize_game_target<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u16>, D::Error> {
+    let target = Option::<u16>::deserialize(d)?;
+    if target.is_none_or(valid_game_target_ms) {
+        Ok(target)
+    } else {
+        Err(serde::de::Error::custom("unsupported Game Mode receiver target"))
+    }
+}
+
 fn deserialize_stop_delay<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     let seconds = u32::deserialize(d)?;
     if seconds <= 3600 {
@@ -293,6 +402,9 @@ pub struct BatteryObservation {
     /// Last reported presence; independent of the retained battery percentage.
     #[serde(default)]
     pub present: Option<bool>,
+    /// Connection keeps a bud's percentage current, but cannot confirm charging.
+    #[serde(default)]
+    pub connected_bud: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,7 +415,44 @@ pub struct BatteryFreshness {
     pub headphone: BatteryObservation,
 }
 
-/// Temporary signal view for the selected, IRK-verified pair. RSSI is not distance.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatteryHealthReport {
+    pub received_ms: u64,
+    pub cycles: Option<u16>,
+    pub capacity_deci_mah: Option<u32>,
+    pub charging_seconds: Option<u32>,
+    pub wireless_seconds: Option<u32>,
+    /// Minimum, average and maximum in degrees Celsius.
+    pub temperature_c: Option<[i16; 3]>,
+}
+
+/// Present only after this AAP connection reports a supported model and build.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatteryHealth {
+    pub session: u64,
+    pub pending: bool,
+    pub unavailable: bool,
+    #[serde(default)]
+    pub reconnect_required: bool,
+    pub left: Option<BatteryHealthReport>,
+    pub right: Option<BatteryHealthReport>,
+    pub case: Option<BatteryHealthReport>,
+}
+
+/// The countdown is local to this PC and the selected pair. None waits for
+/// the first match. Zero waits for a new, verified lid opening.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaseKeepAwakeState {
+    pub revision: u64,
+    pub supported: bool,
+    pub enabled: bool,
+    pub active: bool,
+    pub remaining_ms: Option<u64>,
+    pub request_id: u64,
+    pub save_failed: bool,
+}
+
+/// Temporary signal view for a verified component of the selected pair. RSSI is not distance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NearbyFinderState {
     #[serde(default)]
@@ -377,6 +526,9 @@ pub struct DonglePerformanceState {
 #[serde(default)]
 pub struct DongleHealthState {
     pub available: bool,
+    pub transparency: Option<TransparencySettings>,
+    pub transparency_pending: bool,
+    pub transparency_error: Option<String>,
     pub model: String,
     pub firmware: String,
     pub earbuds_in_case: Option<bool>,
@@ -388,6 +540,8 @@ pub struct DongleHealthState {
     pub device_controls_pending: BTreeMap<u8, u32>,
     pub device_settings_pending: bool,
     pub device_settings_error: Option<String>,
+    pub eq: Option<Equalizer>,
+    pub eq_pending: Option<Equalizer>,
     pub allow_off_requested: Option<bool>,
     pub adaptive_strength_requested: Option<u32>,
     pub anc_unconfirmed: bool,
@@ -400,6 +554,7 @@ pub struct DongleHealthState {
     pub media_assist_enabled: Option<bool>,
     pub media_assist_revision: u64,
     pub media_assist_available: bool,
+    pub headphone_accommodations: Option<HeadphoneAccommodationsState>,
     pub hearing_aid_settings: Option<HearingAidSettings>,
     pub hearing_aid_editable: bool,
     pub hearing_aid_pending: bool,
@@ -407,6 +562,11 @@ pub struct DongleHealthState {
     pub hardware_diagnostics: Option<HardwareDiagnostics>,
     pub hardware_diagnostics_pending: bool,
     pub hardware_diagnostics_error: Option<String>,
+    pub loud_sound_reduction_available: bool,
+    pub loud_sound_reduction: Option<bool>,
+    pub loud_sound_reduction_writable: bool,
+    pub loud_sound_reduction_pending: bool,
+    pub loud_sound_reduction_error: Option<String>,
     pub hearing_metadata: Option<HearingMetadata>,
     pub hearing_metadata_pending: bool,
     pub hearing_metadata_error: Option<String>,
@@ -416,13 +576,25 @@ pub struct DongleHealthState {
 /// The daemon's authoritative state, pushed to clients on connect and on change.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct DongleDevice {
+    #[serde(deserialize_with = "deserialize_dongle_serial")]
+    pub serial: String,
+    pub usb_audio_available: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DongleState {
     pub present: bool,
     pub ambiguous: bool,
+    pub serial: Option<String>,
+    pub available_devices: Vec<DongleDevice>,
+    pub usb_audio_available: bool,
     pub session: u64,
     pub generation: u32,
     /// Opaque selected-pair identity; AACP-only reconnects do not change it.
     pub pair_token: u64,
+    pub paired_device_id: Option<String>,
     pub selected: bool,
     pub connected: bool,
     pub controls_ready: bool,
@@ -434,6 +606,8 @@ pub struct DongleState {
     pub anc: u8,
     pub battery: Battery,
     pub battery_age_ms: [Option<u32>; 3],
+    /// Unix time when the worker measured these ages, unchanged on IPC replays.
+    pub battery_age_as_of_ms: Option<u64>,
     #[serde(deserialize_with = "deserialize_battery_mask")]
     pub battery_present: u8,
     #[serde(deserialize_with = "deserialize_battery_mask")]
@@ -455,6 +629,18 @@ fn deserialize_battery_mask<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8
     Ok(mask)
 }
 
+fn deserialize_dongle_serial<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let serial = String::deserialize(d)?;
+    if !valid_dongle_serial(&serial) {
+        return Err(serde::de::Error::custom("invalid dongle serial"));
+    }
+    Ok(serial)
+}
+
+pub fn valid_dongle_serial(serial: &str) -> bool {
+    !serial.is_empty() && serial.len() <= 64 && serial.bytes().all(|b| b.is_ascii_graphic())
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     #[serde(default)]
@@ -472,6 +658,17 @@ pub struct Snapshot {
     /// Independent report ages; None identifies a legacy snapshot without this metadata.
     #[serde(default)]
     pub battery_freshness: Option<BatteryFreshness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_health: Option<BatteryHealth>,
+    /// A valid charge-limit report has arrived since the last preference edit.
+    #[serde(default)]
+    pub charge_limit_fresh: bool,
+    /// End of the requested UTC window, in Unix seconds. The case returns no receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge_to_full_requested_until: Option<u32>,
+    /// The latest attempt on this connection failed, possibly after clearing the prediction.
+    #[serde(default)]
+    pub charge_to_full_failed: bool,
     /// A current AAP session or a recent BLE battery observation; source identifies assurance.
     #[serde(default)]
     pub battery_live: bool,
@@ -516,6 +713,12 @@ pub struct Snapshot {
     pub mic_manual_active: bool,
     /// Conversational Awareness: lower the volume automatically when you speak.
     pub conversational_awareness: bool,
+    /// Reported ownership of this PC's audio route. Unknown until a device report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_owned: Option<bool>,
+    /// Current host attenuation, independent of the Conversational Awareness switch.
+    #[serde(default)]
+    pub conversation_ducking: bool,
     /// Requested setting awaiting a device report, which may arrive on reconnect.
     #[serde(default)]
     pub conversational_awareness_pending: Option<bool>,
@@ -555,16 +758,24 @@ pub struct Snapshot {
     /// Confirmed AAP 0x2C state; unknown until the current connection reports it.
     #[serde(default)]
     pub hearing_aid_enabled: Option<bool>,
+    /// Last toggle sent without a matching report from the AirPods.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hearing_aid_requested: Option<bool>,
     #[serde(default)]
     pub hearing_aid_revision: u64,
     #[serde(default)]
     pub hearing_aid_enrolled: Option<bool>,
+    /// Requested boost can differ from the effective fitting reported by the buds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hearing_aid_boost_requested: Option<bool>,
     #[serde(default)]
     pub media_assist_enabled: Option<bool>,
     #[serde(default)]
     pub media_assist_revision: u64,
     #[serde(default)]
     pub media_assist_available: bool,
+    #[serde(default)]
+    pub headphone_accommodations: Option<HeadphoneAccommodationsState>,
     #[serde(default)]
     pub hearing_aid_settings: Option<HearingAidSettings>,
     #[serde(default)]
@@ -589,9 +800,11 @@ pub struct Snapshot {
     pub hardware_check: Option<HardwareCheckState>,
     #[serde(default)]
     pub earbuds_in_case: Option<bool>,
-    /// ATT handle 0x1B, independently confirmed; absent until a successful read.
+    /// Confirmed by an independent read of the discovered ATT characteristic.
     #[serde(default)]
     pub loud_sound_reduction: Option<bool>,
+    #[serde(default)]
+    pub loud_sound_reduction_writable: bool,
     #[serde(default)]
     pub loud_sound_reduction_pending: bool,
     #[serde(default)]
@@ -636,6 +849,18 @@ pub struct Snapshot {
     /// Saved receiver-buffer policy; absent on backends without this control.
     #[serde(default)]
     pub playback_game_mode: Option<bool>,
+    /// Saved target, including when Game Mode is off. The active buffer is reported separately.
+    #[serde(default, deserialize_with = "deserialize_game_target")]
+    pub playback_game_target_ms: Option<u16>,
+    /// Saved native preference. Older backends leave adaptive buffering unavailable.
+    #[serde(default)]
+    pub playback_game_adaptive: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "spatial::state",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub spatial: Option<SpatialState>,
     #[serde(default)]
     pub playback_bitrate_kbps: Option<u32>,
     #[serde(default)]
@@ -666,6 +891,10 @@ pub struct Snapshot {
     /// Explicit nearby session. No position or distance is inferred.
     #[serde(default)]
     pub nearby_finder: NearbyFinderState,
+    #[serde(default)]
+    pub case_finder: NearbyFinderState,
+    #[serde(default)]
+    pub case_keep_awake: CaseKeepAwakeState,
     /// Metadata from packet 0x1D, retained across reconnects to the same pair.
     /// The serial is sensitive and remains hidden until revealed in the app.
     #[serde(default)]
@@ -707,18 +936,68 @@ where
     Ok(percent)
 }
 
+// Only wrapped controls may use a USB target in place of a Bluetooth address.
+fn deserialize_dongle_health<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<(u64, u32, Box<Command>), D::Error> {
+    #[derive(Deserialize)]
+    struct Envelope {
+        session: u64,
+        generation: u32,
+        command: Nested,
+    }
+    #[derive(Deserialize)]
+    #[serde(tag = "cmd", rename_all = "snake_case")]
+    enum Nested {
+        SetAnc { mode: u8, device_id: String },
+        SetDeviceControl { id: u8, value: u32, device_id: String },
+        SetDongleEq { expected: Equalizer, requested: Equalizer, device_id: String, pair_token: u64 },
+        #[serde(untagged)]
+        Other(Box<Command>),
+    }
+    let Envelope { session, generation, command } = Envelope::deserialize(deserializer)?;
+    let target = |id: String| -> Result<String, D::Error> {
+        if session == 0 || id != format!("dongle:{session}:{generation}") {
+            return Err(serde::de::Error::custom("dongle control target mismatch"));
+        }
+        Ok(id)
+    };
+    let command = match command {
+        Nested::SetAnc { mode, device_id } => Box::new(Command::SetAnc {
+            mode, device_id: Some(target(device_id)?),
+        }),
+        Nested::SetDeviceControl { id, value, device_id } => Box::new(Command::SetDeviceControl {
+            id, value, device_id: Some(target(device_id)?),
+        }),
+        Nested::SetDongleEq { expected, requested, device_id, pair_token } => {
+            Box::new(Command::SetDongleEq {
+                expected, requested, device_id: target(device_id)?, pair_token,
+            })
+        }
+        Nested::Other(command) => command,
+    };
+    Ok((session, generation, command))
+}
+
 fn deserialize_command_device_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     // Only omission means legacy targeting; an invalid explicit target must fail closed.
+    deserialize_device_id(deserializer).map(Some)
+}
+
+fn deserialize_device_id<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
     let id = String::deserialize(deserializer)?;
     if id.len() != 12 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(serde::de::Error::custom(
             "device ID must be twelve hexadecimal digits",
         ));
     }
-    Ok(Some(id))
+    Ok(id)
 }
 
 fn deserialize_adaptive_strength_requested<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
@@ -764,6 +1043,10 @@ impl Default for Snapshot {
             battery: Battery::default(),
             battery_live: false,
             battery_freshness: Some(BatteryFreshness::default()),
+            battery_health: None,
+            charge_limit_fresh: false,
+            charge_to_full_requested_until: None,
+            charge_to_full_failed: false,
             battery_timestamp_ms: None,
             battery_source: String::new(),
             ble_scan_while_connected: false,
@@ -780,6 +1063,8 @@ impl Default for Snapshot {
             mic_stop_delay_secs: 0,
             mic_manual_active: false,
             conversational_awareness: false,
+            audio_owned: None,
+            conversation_ducking: false,
             conversational_awareness_pending: None,
             conversation_volume: default_conversation_volume(),
             adaptive_volume: false,
@@ -794,11 +1079,14 @@ impl Default for Snapshot {
             eq: None,
             eq_pending: None,
             hearing_aid_enabled: None,
+            hearing_aid_requested: None,
             hearing_aid_revision: 0,
             hearing_aid_enrolled: None,
+            hearing_aid_boost_requested: None,
             media_assist_enabled: None,
             media_assist_revision: 0,
             media_assist_available: false,
+            headphone_accommodations: None,
             hearing_aid_settings: None,
             hearing_aid_editable: false,
             hearing_aid_pending: false,
@@ -812,6 +1100,7 @@ impl Default for Snapshot {
             hardware_check: None,
             earbuds_in_case: None,
             loud_sound_reduction: None,
+            loud_sound_reduction_writable: false,
             loud_sound_reduction_pending: false,
             loud_sound_reduction_error: None,
             transparency: None,
@@ -831,6 +1120,9 @@ impl Default for Snapshot {
             playback_aac_eld_bitrate: PlaybackBitrate::default(),
             playback_link: None,
             playback_game_mode: None,
+            playback_game_target_ms: None,
+            playback_game_adaptive: None,
+            spatial: None,
             playback_bitrate_kbps: None,
             playback_delay_reporting: false,
             playback_delay_tenths_ms: None,
@@ -843,6 +1135,8 @@ impl Default for Snapshot {
             head_tracking_state: default_head_tracking_state(),
             head_tracking_error: None,
             nearby_finder: NearbyFinderState::default(),
+            case_finder: NearbyFinderState::default(),
+            case_keep_awake: CaseKeepAwakeState::default(),
             model: String::new(),
             firmware: String::new(),
             serial: String::new(),
@@ -886,7 +1180,12 @@ pub mod feature {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Command {
+    SelectDongle {
+        #[serde(deserialize_with = "deserialize_dongle_serial")]
+        serial: String,
+    },
     /// Only the allowlisted dongle command subset may cross this target-pinned envelope.
+    #[serde(deserialize_with = "deserialize_dongle_health")]
     DongleHealth {
         session: u64,
         generation: u32,
@@ -900,26 +1199,50 @@ pub enum Command {
         #[serde(default)]
         argument: u8,
     },
+    #[serde(skip_deserializing)] // Requires the enclosing USB session and generation.
+    SetDongleEq {
+        pair_token: u64,
+        expected: Equalizer,
+        requested: Equalizer,
+        device_id: String,
+    },
     SetDongleAudioProfile {
         codec: u8,
         variable: bool,
         bitrate: u32,
     },
     GetDonglePerformance,
+    /// Only inside DongleHealth. Omit on to read from the selected pair.
+    DongleLoudSoundReduction {
+        pair_token: u64,
+        on: Option<bool>,
+    },
     /// Approve one already-bonded companion app. The secret is never published in events.
     CompanionLink {
         peer_address: String,
         secret_hex: String,
         device_id: String,
+        #[serde(default)]
+        request_id: u64,
     },
     CompanionStatus,
+    CompanionBeginPairing {
+        peer_address: String,
+        device_id: String,
+        code: String,
+        request_id: u64,
+    },
+    CompanionCancelPairing { request_id: u64 },
     CompanionSwitch {
         target: CompanionTarget,
         device_id: String,
         #[serde(default)]
         request_id: u64,
     },
-    CompanionForget,
+    CompanionForget {
+        #[serde(default)]
+        request_id: u64,
+    },
     CompanionSetPreference {
         key: String,
         value: serde_json::Value,
@@ -985,8 +1308,34 @@ pub enum Command {
     SetPlaybackLink {
         settings: PlaybackLinkSettings,
     },
+    #[serde(deserialize_with = "spatial::settings")]
+    SetSpatial {
+        device_id: String,
+        mode: String,
+        profile: String,
+    },
+    #[serde(deserialize_with = "spatial::room")]
+    SetSpatialRoom {
+        device_id: String,
+        channel_mask: u32,
+        room: String,
+    },
+    RecenterSpatial {
+        #[serde(deserialize_with = "deserialize_device_id")]
+        device_id: String,
+    },
+    CalibrateSpatial {
+        #[serde(deserialize_with = "deserialize_device_id")]
+        device_id: String,
+        #[serde(deserialize_with = "spatial::stage")]
+        stage: String,
+    },
     SetPlaybackGameMode {
         enabled: bool,
+        #[serde(default, deserialize_with = "deserialize_game_target", skip_serializing_if = "Option::is_none")]
+        target_ms: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        adaptive: Option<bool>,
     },
     /// Toggle an AAP control-command setting (see the `feature` module).
     SetFeature {
@@ -1015,6 +1364,12 @@ pub enum Command {
         low: u8,
         mid: u8,
         high: u8,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_command_device_id"
+        )]
+        device_id: Option<String>,
     },
     SetAutoPause {
         on: bool,
@@ -1029,13 +1384,32 @@ pub enum Command {
     /// Nudge the output volume by `delta` percent (the daemon owns volume).
     StepVolume {
         delta: i32,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_command_device_id"
+        )]
+        device_id: Option<String>,
     },
     /// Set the output volume to an absolute percent 0..=100 (e.g. a slider).
     SetVolume {
         percent: u8,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_command_device_id"
+        )]
+        device_id: Option<String>,
     },
     /// Mute/unmute the output.
-    ToggleMute,
+    ToggleMute {
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_command_device_id"
+        )]
+        device_id: Option<String>,
+    },
     /// Opt-in heart-rate monitoring; disabling stops reporting and clears the reading.
     SetHeartRate {
         on: bool,
@@ -1051,20 +1425,61 @@ pub enum Command {
     StopNearbyFinder {
         device_id: String,
     },
+    SetCaseKeepAwake {
+        device_id: String,
+        enabled: bool,
+        request_id: u64,
+    },
     GetLoudSoundReduction,
     GetTransparency,
     SetTransparency {
         #[serde(default)]
         expected: Option<TransparencySettings>,
         settings: TransparencySettings,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_command_device_id"
+        )]
+        device_id: Option<String>,
     },
     SetLoudSoundReduction {
         on: bool,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_command_device_id"
+        )]
+        device_id: Option<String>,
     },
     /// Read both existing audiograms and per-ear controls without enabling or writing.
     GetHearingAid,
+    GetHeadphoneAccommodations {
+        device_id: String,
+    },
+    SetHeadphoneAccommodations {
+        request_id: u64,
+        device_id: String,
+        session: u64,
+        revision: u64,
+        #[serde(default)]
+        edit_version: u64,
+        #[serde(default)]
+        audiogram: bool,
+        phone: Option<bool>,
+        media: Option<bool>,
+        preset: Option<AccommodationsPreset>,
+    },
     /// Read the last saved hardware checks; never starts a self-test.
     GetHardwareDiagnostics,
+    ReadBatteryHealth {
+        device_id: String,
+        session: u64,
+    },
+    ChargeToFull {
+        device_id: String,
+        session: u64,
+    },
     GetHearingMetadata {
         device_id: String,
     },
@@ -1086,11 +1501,16 @@ pub enum Command {
     /// Toggle the stored fitting without editing its audiogram or adjustments.
     SetHearingAidMode {
         request_id: u64,
+        /// Only a session-bound DongleHealth wrapper can omit the target.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        device_id: String,
         on: bool,
     },
     /// Toggle the stored voice/media fitting while preserving its curves.
     SetMediaAssist {
         request_id: u64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        device_id: String,
         on: bool,
     },
     /// Enabling or editing requires complete settings and a read in this connection.
@@ -1098,9 +1518,13 @@ pub enum Command {
     SetHearingAid {
         #[serde(default)]
         request_id: u64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        device_id: String,
         on: bool,
         #[serde(default)]
         expected: Option<HearingAidSettings>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_boost_request: Option<bool>,
         #[serde(default)]
         settings: Option<HearingAidSettings>,
     },
@@ -1150,6 +1574,18 @@ pub struct CompanionStatus {
     pub held_away: bool,
     pub phase: String,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing: Option<CompanionPairingStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompanionPairingStatus {
+    pub request_id: u64,
+    pub device_id: String,
+    pub peer_address: String,
+    pub phase: String,
+    pub remaining_ms: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1183,26 +1619,66 @@ pub struct HearingTestModeProbeResult {
     pub error: Option<String>,
 }
 
+/// Uncalibrated, model-independent motion report shared by both sensor transports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MotionReport {
+    #[serde(default, deserialize_with = "motion_timestamp")]
+    pub timestamp_ns: Option<u64>,
+    pub attitude_q15: [i16; 3],
+    pub gyro_raw: [i16; 3],
+    pub user_acceleration_raw: [i16; 3],
+    pub gravity_raw: [i16; 3],
+    pub counter: Option<u32>,
+}
+
+fn motion_timestamp<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    let value = Option::<u64>::deserialize(d)?;
+    if value.is_some_and(|v| v > i64::MAX as u64) {
+        return Err(serde::de::Error::custom("sensor timestamp exceeds signed 64-bit range"));
+    }
+    Ok(value)
+}
+
 /// Daemon → client.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
-    CompanionStatus { status: CompanionStatus },
-    CompanionPreferences { preferences: CompanionPreferences },
+    CompanionStatus {
+        status: CompanionStatus,
+    },
+    CompanionPreferences {
+        preferences: CompanionPreferences,
+    },
     /// Full state, pushed on connect and whenever it changes.
     State(Snapshot),
-    /// At most 25 Hz; signed sensor values, not degrees or calibrated acceleration.
+    /// Latest renderer pose and channel levels, independent of raw motion samples.
+    SpatialPose {
+        #[serde(deserialize_with = "spatial::pose")]
+        pose: String,
+    },
+    /// At most 50 Hz; signed raw units, with optional full motion fields.
     HeadTracking {
         timestamp_ms: u64,
         horizontal: i16,
         vertical: i16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        motion: Option<MotionReport>,
     },
     /// A notification for the client to render with its overlay UI.
-    Overlay { title: String, body: String },
+    Overlay {
+        title: String,
+        body: String,
+    },
     /// Report a nearby device that the client may offer to connect.
-    ConnectPrompt { name: String },
+    ConnectPrompt {
+        name: String,
+    },
     /// Public lid report; the model is an invitation hint, not a paired identity.
-    PairingNearby { model: u16, lid_open: bool },
+    PairingNearby {
+        model: u16,
+        lid_open: bool,
+    },
     /// Authenticated selected-pair lid edge, ordered within this daemon session.
     PairedLid {
         device_id: String,
@@ -1249,6 +1725,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dongle_selection_requires_a_bounded_printable_serial() {
+        assert!(
+            matches!(from_line::<Command>(r#"{"cmd":"select_dongle","serial":"BOARD-A"}"#),
+            Some(Command::SelectDongle { serial }) if serial == "BOARD-A")
+        );
+        for invalid in ["", "has space", "\n", "é", &"x".repeat(65)] {
+            let bytes = serde_json::json!({"cmd": "select_dongle", "serial": invalid});
+            assert!(serde_json::from_value::<Command>(bytes).is_err());
+        }
+        let legacy: DongleState = serde_json::from_str("{}").unwrap();
+        assert!(
+            legacy.serial.is_none()
+                && legacy.available_devices.is_empty()
+                && !legacy.usb_audio_available
+        );
+    }
+
+    #[test]
     fn dongle_battery_masks_are_bounded_and_legacy_snapshots_default_safely() {
         let state = DongleState::default();
         let mut value = serde_json::to_value(&state).unwrap();
@@ -1267,19 +1761,39 @@ mod tests {
         assert_eq!((legacy.battery_present, legacy.battery_case_source), (0, 0));
     }
 
-
     #[test]
     fn game_mode_requires_an_explicit_boolean() {
         for enabled in [false, true] {
-            assert!(
-                matches!(from_line::<Command>(&to_line(&Command::SetPlaybackGameMode { enabled })),
-                Some(Command::SetPlaybackGameMode { enabled: actual }) if actual == enabled)
-            );
+            for target_ms in [None, Some(15), Some(30), Some(60)] {
+                for adaptive in [None, Some(false), Some(true)] {
+                    let line = to_line(&Command::SetPlaybackGameMode {
+                        enabled,
+                        target_ms,
+                        adaptive,
+                    });
+                    assert_eq!(line.contains("\"adaptive\""), adaptive.is_some());
+                    assert!(matches!(from_line::<Command>(&line),
+                        Some(Command::SetPlaybackGameMode {
+                            enabled: actual, target_ms: target, adaptive: policy,
+                        }) if (actual, target, policy) == (enabled, target_ms, adaptive)));
+                }
+            }
+        }
+        for invalid in ["0", "14", "16", "150", "-1", "15.5", "\"15\"", "true", "65536"] {
+            assert!(from_line::<Command>(&format!(
+                r#"{{"cmd":"set_playback_game_mode","enabled":true,"target_ms":{invalid}}}"#
+            )).is_none());
         }
         assert!(from_line::<Command>(r#"{"cmd":"set_playback_game_mode"}"#).is_none());
         for value in ["null", "1", "\"true\"", "{}", "[]"] {
             assert!(from_line::<Command>(&format!(
                 r#"{{"cmd":"set_playback_game_mode","enabled":{value}}}"#
+            ))
+            .is_none());
+        }
+        for value in ["1", "\"true\"", "{}", "[]"] {
+            assert!(from_line::<Command>(&format!(
+                r#"{{"cmd":"set_playback_game_mode","enabled":true,"adaptive":{value}}}"#
             ))
             .is_none());
         }
@@ -1421,6 +1935,34 @@ mod tests {
     }
 
     #[test]
+    fn usb_controls_require_the_exact_enclosing_session_and_generation() {
+        for mut edit in [
+            serde_json::json!({"cmd":"set_device_control", "id":13, "value":3}),
+            serde_json::json!({"cmd":"set_anc", "mode":3}),
+            serde_json::json!({"cmd":"set_dongle_eq","pair_token":7,
+                "expected":{"mode":1,"low":50,"mid":50,"high":50},
+                "requested":{"mode":2,"low":60,"mid":50,"high":30}}),
+        ] {
+            let wrap = |command: &serde_json::Value| serde_json::json!({
+                "cmd":"dongle_health", "session":u64::MAX, "generation":42, "command":command,
+            });
+            let legacy = wrap(&edit);
+            assert_eq!(from_line::<Command>(&legacy.to_string()).is_some(), edit["cmd"] != "set_dongle_eq");
+            edit["device_id"] = format!("dongle:{}:42", u64::MAX).into();
+            let wire = wrap(&edit);
+            let parsed = from_line::<Command>(&wire.to_string()).unwrap();
+            assert_eq!(serde_json::to_value(parsed).unwrap(), wire);
+            assert!(from_line::<Command>(&edit.to_string()).is_none());
+            for id in ["dongle:1:42", "dongle:18446744073709551615:43", "001122334455", ""] {
+                edit["device_id"] = id.into();
+                assert!(from_line::<Command>(&wrap(&edit).to_string()).is_none());
+            }
+            edit["device_id"] = serde_json::Value::Null;
+            assert!(from_line::<Command>(&wrap(&edit).to_string()).is_none());
+        }
+    }
+
+    #[test]
     fn device_controls_preserve_legacy_targeting_and_reject_invalid_explicit_targets() {
         for legacy in [
             Command::SetAnc {
@@ -1514,6 +2056,11 @@ mod tests {
             Command::StopNearbyFinder {
                 device_id: "001122334455".into(),
             },
+            Command::SetCaseKeepAwake {
+                device_id: "001122334455".into(),
+                enabled: true,
+                request_id: u64::MAX,
+            },
         ] {
             let line = to_line(&cmd);
             assert!(line.contains("\"device_id\":\"001122334455\""));
@@ -1523,13 +2070,19 @@ mod tests {
             r#"{"cmd":"start_nearby_finder"}"#,
             r#"{"cmd":"stop_nearby_finder","device_id":null}"#,
             r#"{"cmd":"start_nearby_finder","device_id":42}"#,
+            r#"{"cmd":"set_case_keep_awake","device_id":"001122334455","enabled":true}"#,
+            r#"{"cmd":"set_case_keep_awake","enabled":true,"request_id":3}"#,
         ] {
             assert!(from_line::<Command>(malformed).is_none());
         }
         let mut old = serde_json::to_value(Snapshot::default()).unwrap();
         old.as_object_mut().unwrap().remove("nearby_finder");
+        old.as_object_mut().unwrap().remove("case_finder");
+        old.as_object_mut().unwrap().remove("case_keep_awake");
         let snapshot: Snapshot = serde_json::from_value(old).unwrap();
         assert_eq!(snapshot.nearby_finder, NearbyFinderState::default());
+        assert_eq!(snapshot.case_finder, NearbyFinderState::default());
+        assert_eq!(snapshot.case_keep_awake, CaseKeepAwakeState::default());
         let finder = NearbyFinderState {
             revision: u64::MAX - 1,
             active: true,
@@ -1548,6 +2101,39 @@ mod tests {
         previous.as_object_mut().unwrap().remove("revision");
         let previous: NearbyFinderState = serde_json::from_value(previous).unwrap();
         assert_eq!(previous.revision, 0);
+    }
+
+    #[test]
+    fn hearing_commands_keep_the_target_or_stay_unbound_for_dongle_health() {
+        for cmd in [
+            "set_hearing_aid",
+            "set_hearing_aid_mode",
+            "set_media_assist",
+        ] {
+            let mut wire = serde_json::json!({"cmd": cmd, "request_id": 7, "on": false});
+            let legacy: Command = serde_json::from_value(wire.clone()).unwrap();
+            assert!(serde_json::to_value(&legacy)
+                .unwrap()
+                .get("device_id")
+                .is_none());
+            assert!(matches!(
+                legacy,
+                Command::SetHearingAid { device_id, .. }
+                    | Command::SetHearingAidMode { device_id, .. }
+                    | Command::SetMediaAssist { device_id, .. } if device_id.is_empty()
+            ));
+
+            wire["device_id"] = serde_json::json!("001122334455");
+            let direct: Command = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(
+                serde_json::to_value(direct).unwrap()["device_id"],
+                "001122334455"
+            );
+            for invalid in [serde_json::Value::Null, serde_json::json!(42)] {
+                wire["device_id"] = invalid;
+                assert!(serde_json::from_value::<Command>(wire.clone()).is_err());
+            }
+        }
     }
 
     #[test]
@@ -1619,6 +2205,7 @@ mod tests {
             from_line::<Command>(legacy),
             Some(Command::SetHearingAid {
                 on: true,
+                expected_boost_request: None,
                 settings: None,
                 ..
             })
@@ -1631,6 +2218,10 @@ mod tests {
                 ..
             })
         ));
+        assert!(from_line::<Command>(
+            r#"{"cmd":"set_hearing_aid","on":true,"expected_boost_request":1}"#
+        )
+        .is_none());
     }
 
     #[test]
@@ -1764,6 +2355,7 @@ mod tests {
         let legacy: BatteryObservation =
             serde_json::from_str(r#"{"timestamp_ms":1000,"live":false}"#).unwrap();
         assert_eq!(legacy.present, None);
+        assert!(!legacy.connected_bud);
         for present in [None, Some(false), Some(true)] {
             let observation = BatteryObservation { present, ..legacy };
             let text = serde_json::to_string(&observation).unwrap();
@@ -1786,13 +2378,15 @@ mod tests {
             timestamp_ms: 42,
             horizontal: -32768,
             vertical: 32767,
+            motion: None,
         };
         assert!(matches!(
             from_line::<Event>(&to_line(&event)),
             Some(Event::HeadTracking {
                 timestamp_ms: 42,
                 horizontal: -32768,
-                vertical: 32767
+                vertical: 32767,
+                motion: None,
             })
         ));
         for axis in ["-32769", "32768", "null", "1.5", "\"12\""] {
@@ -1817,6 +2411,20 @@ mod tests {
         assert!(!old.head_tracking_enabled);
         assert_eq!(old.head_tracking_state, "idle");
         assert!(old.head_tracking_error.is_none());
+    }
+
+    #[test]
+    fn full_motion_fields_are_optional_bounded_and_transport_independent() {
+        let motion = r#"{"timestamp_ns":1234567890,"attitude_q15":[0,0,0],"gyro_raw":[-10,20,-30],"user_acceleration_raw":[100,-200,300],"gravity_raw":[0,0,1000],"counter":77}"#;
+        let report: MotionReport = serde_json::from_str(motion).unwrap();
+        assert_eq!(report.gyro_raw,[-10,20,-30]);
+        for invalid in [motion.replace("[0,0,0]","[0,0]"),
+            motion.replace("[-10,20,-30]","[-32769,20,-30]"),
+            motion.replace("1234567890","9223372036854775808"),
+            motion.replace("\"counter\":77", "\"counter\":77,\"counter\":1"),
+            motion.replace("\"counter\":77", "\"counter\":77,\"unexpected\":1")] {
+            assert!(serde_json::from_str::<MotionReport>(&invalid).is_err());
+        }
     }
 
     #[test]
@@ -1917,6 +2525,7 @@ mod tests {
             adaptive_strength_requested: Some(25),
             anc_unconfirmed: true,
             loud_sound_reduction: Some(false),
+            loud_sound_reduction_writable: true,
             loud_sound_reduction_pending: true,
             loud_sound_reduction_error: Some("AirPods did not apply the setting.".into()),
             eq: Some(Equalizer {
@@ -1945,6 +2554,7 @@ mod tests {
             "eq",
             "eq_pending",
             "loud_sound_reduction",
+            "loud_sound_reduction_writable",
             "loud_sound_reduction_pending",
             "loud_sound_reduction_error",
             "device_settings_error",
@@ -1961,6 +2571,7 @@ mod tests {
         assert!(actual.adaptive_strength_requested.is_none());
         assert!(actual.allow_off_requested.is_none());
         assert!(actual.loud_sound_reduction.is_none());
+        assert!(!actual.loud_sound_reduction_writable);
         assert!(!actual.loud_sound_reduction_pending);
         assert!(actual.loud_sound_reduction_error.is_none());
     }
@@ -1973,8 +2584,8 @@ mod tests {
         ));
         for on in [false, true] {
             assert!(
-                matches!(from_line::<Command>(&to_line(&Command::SetLoudSoundReduction { on })),
-                Some(Command::SetLoudSoundReduction { on: actual }) if actual == on)
+                matches!(from_line::<Command>(&to_line(&Command::SetLoudSoundReduction { on, device_id: None })),
+                Some(Command::SetLoudSoundReduction { on: actual, device_id: None }) if actual == on)
             );
         }
         for invalid in ["null", "0", "1", "\"true\"", "[]", "{}"] {
@@ -2042,6 +2653,34 @@ mod tests {
             let mut state = serde_json::to_value(Event::State(Snapshot::default())).unwrap();
             state["adaptive_strength_requested"] = serde_json::from_str(value).unwrap();
             assert!(from_line::<Event>(&to_line(&state)).is_none(), "{value}");
+        }
+    }
+
+    #[test]
+    fn companion_setup_request_ids_accept_legacy_and_preserve_u64() {
+        for kind in ["companion_link", "companion_forget"] {
+            let mut command = serde_json::json!({ "cmd": kind });
+            if kind == "companion_link" {
+                command["peer_address"] = "AA:BB:CC:DD:EE:FF".into();
+                command["secret_hex"] = "ab".repeat(32).into();
+                command["device_id"] = "001122334455".into();
+            }
+            for request in [None, Some(0), Some(u64::MAX)] {
+                if let Some(request) = request {
+                    command["request_id"] = request.into();
+                }
+                let parsed = from_line::<Command>(&command.to_string()).unwrap();
+                let actual = match parsed {
+                    Command::CompanionLink { request_id, .. }
+                    | Command::CompanionForget { request_id } => request_id,
+                    _ => panic!("wrong setup command"),
+                };
+                assert_eq!(actual, request.unwrap_or(0));
+            }
+            for invalid in ["-1", "18446744073709551616", "1.5", "true", "null", "\"1\""] {
+                command["request_id"] = serde_json::from_str(invalid).unwrap();
+                assert!(from_line::<Command>(&command.to_string()).is_none());
+            }
         }
     }
 

@@ -128,10 +128,7 @@ NTSTATUS LpConnect(PDEVICE_CONTEXT Ctx, BTH_ADDR Address, USHORT Psm, WDFREQUEST
     brb->CallbackContext = Ctx;
     brb->ReferenceObject = Ctx->WdmDeviceObject;
     WdfSpinLockAcquire(Ctx->Lock);
-    Ctx->State = LpConnecting;
-    Ctx->RemoteAddress = Address;
-    Ctx->Psm = Psm;
-    Ctx->LastAapDisconnect = NULL;
+    LpAapBeginOpen(Ctx, Address, Psm);
     WdfSpinLockRelease(Ctx->Lock);
 
     status = LpSubmitBrbSync(Ctx, (PBRB)brb, Request);
@@ -144,6 +141,7 @@ NTSTATUS LpConnect(PDEVICE_CONTEXT Ctx, BTH_ADDR Address, USHORT Psm, WDFREQUEST
     }
     Ctx->ChannelHandle = remotelyClosed ? NULL : brb->ChannelHandle;
     Ctx->State = NT_SUCCESS(status) ? LpConnected : LpDisconnected;
+    if (NT_SUCCESS(status)) ++Ctx->AapGeneration;
     WdfSpinLockRelease(Ctx->Lock);
     if (!NT_SUCCESS(status) && brb->ChannelHandle != NULL && !remotelyClosed) {
         LpDisconnect(Ctx);
@@ -235,15 +233,15 @@ NTSTATUS LpDisconnect(PDEVICE_CONTEXT Ctx)
 {
     L2CAP_CHANNEL_HANDLE handle;
     BTH_ADDR address;
-    NTSTATUS attStatus = LpCloseAttChannel(Ctx);
+    NTSTATUS attStatus;
     NTSTATUS aapStatus;
+    WdfWaitLockAcquire(Ctx->AapSendLock, NULL);
+    attStatus = LpCloseAttChannel(Ctx);
     WdfWaitLockAcquire(Ctx->AapReceiveLock, NULL);
     WdfSpinLockAcquire(Ctx->Lock);
     handle = Ctx->ChannelHandle;
     address = Ctx->RemoteAddress;
-    Ctx->State = LpDisconnected;
-    Ctx->ChannelHandle = NULL;
-    Ctx->RemoteAddress = 0;
+    LpAapLocalClose(Ctx);
     WdfSpinLockRelease(Ctx->Lock);
     aapStatus = LpCloseChannel(Ctx, address, handle);
     if (!NT_SUCCESS(aapStatus) && !InterlockedCompareExchange(&Ctx->Removed, 0, 0)) {
@@ -255,6 +253,7 @@ NTSTATUS LpDisconnect(PDEVICE_CONTEXT Ctx)
         WdfSpinLockRelease(Ctx->Lock);
     }
     WdfWaitLockRelease(Ctx->AapReceiveLock);
+    WdfWaitLockRelease(Ctx->AapSendLock);
     return NT_SUCCESS(attStatus) ? aapStatus : attStatus;
 }
 
@@ -334,12 +333,7 @@ VOID LpIndicationCallback(PVOID Context, INDICATION_CODE Indication,
     if (ctx && Indication == IndicationRemoteDisconnect) {
         Parameters->Parameters.Disconnect.CloseNow = TRUE;
         WdfSpinLockAcquire(ctx->Lock);
-        ctx->LastAapDisconnect = Parameters->ConnectionHandle;
-        if (ctx->ChannelHandle == Parameters->ConnectionHandle) {
-            ctx->State = LpDisconnected;
-            ctx->ChannelHandle = NULL;
-            ctx->AttConnected = FALSE;
-        }
+        LpAapRemoteClose(ctx, Parameters->ConnectionHandle, Parameters->Parameters.Disconnect.Reason);
         WdfSpinLockRelease(ctx->Lock);
     }
 }

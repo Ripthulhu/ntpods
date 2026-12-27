@@ -626,9 +626,16 @@ function Test-NTPodsZipDriverOwnership($installed) {
         ($null -eq $installed.DirectBluetoothDrivers -or $installed.DirectBluetoothDrivers -eq 1)
 }
 
+function Get-NTPodsHelperTask([string]$name) {
+    # A missing exact name raises an error. Query by wildcard so a failed
+    # scheduler lookup can still be distinguished from a fresh install.
+    Get-ScheduledTask -TaskName 'NTPods *' -ErrorAction Stop |
+        Where-Object { $_.TaskPath -eq '\' -and $_.TaskName -eq $name }
+}
+
 # The daemon requests elevated driver recovery and mic renaming through these tasks.
 # Run as the installing user, whose LOCALAPPDATA holds the request files.
-function Register-NTPodsTasks([string]$scriptDir, [string]$userSid) {
+function Register-NTPodsTasks([string]$scriptDir, [string]$userSid, [hashtable]$taskBackup) {
     Assert-UserSid $userSid
     Assert-ProtectedInstallPath $scriptDir
     $user = (New-Object Security.Principal.SecurityIdentifier($userSid)).Translate([Security.Principal.NTAccount]).Value
@@ -642,6 +649,14 @@ function Register-NTPodsTasks([string]$scriptDir, [string]$userSid) {
         $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries `
             -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 2) -StartWhenAvailable
+        if ($null -ne $taskBackup) {
+            $xml = $null
+            if (Get-NTPodsHelperTask $t[0]) {
+                $xml = Export-ScheduledTask -TaskName $t[0] -TaskPath '\' -ErrorAction Stop
+                if ([string]::IsNullOrWhiteSpace($xml)) { throw "Cannot back up the task $($t[0])." }
+            }
+            $taskBackup[$t[0]] = $xml
+        }
         Register-ScheduledTask -TaskName $t[0] -Action $action -Principal $principal `
             -Settings $settings -Description $t[2] -Force | Out-Null
     }

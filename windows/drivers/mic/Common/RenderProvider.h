@@ -37,8 +37,9 @@ inline bool RenderProviderReady(RenderProvider* state, unsigned ready)
     return true;
 }
 
-inline void RenderProviderWrite(RenderProvider* state, const void* data, unsigned length)
+inline bool RenderProviderWrite(RenderProvider* state, const void* data, unsigned length,
+    unsigned sourceFrameBytes = RENDER_FRAME_BYTES, unsigned channelMask = 3)
 {
-    if (state->Online && state->Open && state->Ready && state->Streams)
-        (void)RenderRingWrite(&state->Ring, data, length);
+    return state->Online && state->Open && state->Ready && state->Streams &&
+        RenderRingWrite(&state->Ring, data, length, sourceFrameBytes, channelMask);
 }

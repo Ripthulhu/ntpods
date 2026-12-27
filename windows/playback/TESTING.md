@@ -17,7 +17,7 @@ same files for [manual installation](../../docs/BUILD-WINDOWS.md#development-ins
 1. Connect the AirPods and open NTPods. Select the AirPods output in Windows Sound.
    There should be one playback output for the pair, with no NTPods virtual speaker.
    The first driver replacement may require selecting the output again.
-2. Under **Playback and microphone**, choose **AAC** with **Best effort**. Check
+2. Under **Audio → Advanced Audio**, choose **AAC** with **Best effort**. Check
    system sounds and music at low volume, then distinct left/right tones, speech
    pitch, sustained playback, pause/resume, volume and mute.
 3. Choose **Manual**, enter a bitrate and Apply. Test 128, 256 and 320 kbps where

@@ -1,20 +1,21 @@
 # AirPods protocol reference
 
-Wire formats, implementation links and hardware coverage for NTPods.
+For direct Bluetooth, follow the Windows parser and driver links below.
+For USB, start with the [Pico integration](PICO-DONGLE.md) and
+[generated HID definitions](../windows/daemon/src/dongle_control_protocol.rs).
+Use the [model table](WINDOWS-MODEL-SUPPORT.md) and
+[hardware checks](WINDOWS-VALIDATION.md) to verify coverage for each path.
 
 | Reference | Contents |
 | --- | --- |
 | [Controls, battery and sensors](WINDOWS-AIRPODS-CONTROL-PROTOCOL.md) | AAP setup, settings, accessory reports, nearby BLE battery and signal finding, DULT case information, ATT and sensors |
 | [Playback and microphone](WINDOWS-AIRPODS-AUDIO-PROTOCOL.md) | AAC/AAC-ELD negotiation, media packets, mic uplink, recovery, and the limits of LE Audio/HDR findings |
 | [Apple Profile Fast Connect](APPLE-FAST-CONNECT.md) | Discovery, channel assignment, profile descriptors and the Windows driver boundary |
-| [macOS capture procedure](MACOS-PROTOCOL-CAPTURE.md) | Repeatable comparisons with Apple's implementation and a record for unknown traffic |
-| [macOS audio captures](MACOS-AUDIO-CAPTURE-2026-10-12.md) | Codec negotiation, gaming-audio buffer control and host timing |
-| [macOS case and sensor captures](MACOS-CASE-CAPTURE-2026-10-12.md) | Battery/charger checks, sensor descriptors, Transparency settings, UARP assets and a primary-bud handoff on Pro 3 |
-| [Model support](WINDOWS-MODEL-SUPPORT.md) | Capability profiles and which models have passed hardware checks |
-| [Hardware validation](WINDOWS-VALIDATION.md) | Test conditions, results and unresolved failures |
+| [Sensor contract](SENSOR-PROTOCOL.md) | Motion descriptors, report validation and stream ownership |
+| [Heart rate](../windows/docs/heart-rate.md) | Native channel requirements, activation and readings |
 | [Audio timing](WINDOWS-AUDIO-LATENCY.md) | Windows buffering, clocks and latency measurements |
 | [Windows volume bridge](WINDOWS-AVRCP-VOLUME.md) | Native endpoint/AVRCP synchronization, gain mapping and subscription lifetime |
-| [Microphone research](WINDOWS-MIC-PROTOCOL-RESEARCH.md) | Pinned upstream sources, clock assumptions and recovery constraints |
+| [Legacy companion protocol](COMPANION-PROTOCOL.md) | Earlier Windows and Android pilot, separate from ordinary Bluetooth handoff |
 
 ## Transport map
 
@@ -30,43 +31,43 @@ Wire formats, implementation links and hardware coverage for NTPods.
 | Windows driver/IPC | PCM handoff and application state; these formats are local to NTPods | [IPC](../windows/ipc/src/lib.rs), [driver source](../windows/drivers) |
 | USB HID to Pico 2 W | Bounded AACP/ATT settings transactions on the dongle's selected Classic link | [dongle_rpc.rs](../windows/daemon/src/dongle_rpc.rs), [dongle_health.rs](../windows/daemon/src/dongle_health.rs) |
 
-The USB hearing/diagnostic path reuses the native record parsers and complete
-profile readback checks. It keeps separate state pinned to the USB session and
-Bluetooth generation. USB acceptance is not device confirmation. No test-signed
-Windows driver is required for this path, but Pico hardware validation remains
-pending; native Bluetooth results do not establish dongle support.
+The [USB protocol lock](../dongle-protocol.lock.json) identifies the firmware
+definitions used by this branch. Check the board's advertised capabilities
+before sending a command. Standard and diagnostic builds expect phones to
+pair directly with the AirPods. Only boards advertising capability `0x0004`
+offer phone pairing on the dongle.
+
+The USB hearing and diagnostic path reuses the native record parsers and
+profile readback checks. It tracks the USB session and Bluetooth generation
+separately. A USB receipt alone cannot confirm a setting on the AirPods.
 
 Hearing and diagnostic workflows require the dongle's settings-lease capability
-(`0x20`). One client holds it from baseline reads through writes, verification and
-mode cleanup, so concurrent phone edits cannot overwrite the PC's changes. An
-expired lease cannot be reacquired halfway through an edit. Older firmware needs
-an update; unlocked raw transactions are rejected. Queued typed setting writes
-complete only after local transmission and still need device readback.
+(`0x20`). One client holds it from baseline reads through writes, verification
+and mode cleanup. If the lease expires, stop and read a new baseline. Firmware
+without lease support cannot run these transactions. Queued typed settings
+still need device readback after local transmission.
+
+## How to read the evidence
+
+The [research index](research/README.md) separates capture procedures, dated
+hardware observations and source comparisons from current Windows behavior.
 
 An HCI trace shows the host/controller boundary. It can expose L2CAP and media
 payloads after Bluetooth link decryption, but it does not reveal all traffic
 between the earbuds or the earbuds and case. Case state reported through a bud
 is evidence of that report, not a capture of the case's own radio exchange.
 
-## How to read the evidence
+| Label | What the evidence establishes |
+| --- | --- |
+| Implemented | A parser, sender or state machine handles the field. A regression test covers the inputs it supplies. |
+| Hardware checked | A validation record identifies the model, firmware and observed outcome. A successful write alone cannot confirm a setting change. |
+| Reference-derived | A named implementation or capture supplies the mapping. Check the target device before claiming support. |
+| Unknown | The bytes are visible but their meaning remains unresolved. |
 
-- **Implemented:** the current parser, sender or state machine handles it.
-  A regression test establishes that code's behavior on its supplied input.
-- **Hardware checked:** the validation record names the model, firmware and
-  observed outcome. A successful write alone does not confirm a setting changed.
-- **Reference-derived:** the mapping comes from a named upstream implementation
-  or capture. It still needs hardware comparison when marked unverified.
-- **Unknown:** bytes or a suspected purpose without enough evidence to assign
-  semantics. Keep the uncertainty with the field or command.
-
-Recorded hardware checks cover Pro 3 on firmware 9A348 and selected first-generation
-Pro features. A shared parser or catalog entry does not establish the same
-behavior on every AirPods generation. Consult the model table for each feature.
-
-The older [AAP definitions](AAP%20Definitions.md), [opcode list](opcodes.md),
-[control list](control_commands.md) and [device information](device-info.md)
-retain useful upstream material. Prefer the current Windows references above
-when those older tables differ from the implementation.
+For packet lookup, start with [AAP framing](AAP%20Definitions.md) and the
+[opcode list](opcodes.md). The [control list](control_commands.md) and
+[device information fields](device-info.md) include historical observations
+from specific firmware versions.
 
 ## Updating a decoded field
 

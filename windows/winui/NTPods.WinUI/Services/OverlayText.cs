@@ -15,6 +15,7 @@ public static class OverlayText
         ["AirPod in case"] = "Overlay_InCase",
         ["Heart rate monitoring on"] = "Overlay_HrOn",
         ["Heart rate monitoring off"] = "Overlay_HrOff",
+        ["Heart rate unavailable"] = "Overlay_HrUnavailable",
         ["Hi-res microphone on"] = "Overlay_MicOn",
         ["Microphone in use — hi-res on"] = "Overlay_MicInUse",
         ["Microphone released — restoring stereo…"] = "Overlay_MicReleasing",
@@ -30,6 +31,19 @@ public static class OverlayText
         ["Restart Windows to finish recovering the AirPods driver."] = "Overlay_DriverRestartRequired",
         ["Could not recover the AirPods driver. Try Repair in NTPods."] = "Overlay_DriverRecoveryFailed",
     };
+
+    // Listening modes are announced from confirmed snapshots, which also
+    // identify changes caused by Conversation Awareness.
+    public static bool IsListeningMode(string body) =>
+        body is "Transparency" or "Adaptive" or "Noise Cancellation" or "Off" ||
+        body == Localize.Get("Anc_Transparency") || body == Localize.Get("Anc_Adaptive") ||
+        body == Localize.Get("Anc_NoiseCancellation") || body == Localize.Get("Anc_Off");
+
+    public static bool IsConnection(string body) =>
+        body == Localize.Get("Status_Disconnected") || body == Localize.Get("Overlay_InCase") ||
+        body.StartsWith(Localize.Get("Status_Connected") + "  ·  ", StringComparison.Ordinal) ||
+        body.StartsWith(Localize.Get("Overlay_CaseOpened"), StringComparison.Ordinal) ||
+        body.StartsWith(Localize.Get("Overlay_CaseClosed"), StringComparison.Ordinal);
 
     /// Localize a daemon overlay body, falling back to the original text.
     public static string Resolve(string body)

@@ -46,14 +46,23 @@ internal static class IslandBatteryChecks
             BatteryPresentation.SharedFreshnessText(state, false),
             "After grace, the island retains the existing shared-age rendering.");
 
+        check(IslandBatteryPresentation.AgeText(state, BatteryPart.Case, At(89_999)) == "" &&
+            IslandBatteryPresentation.AgeText(state, BatteryPart.Case, At(90_000)) == "Battery.AgeMinutes 1" &&
+            IslandBatteryPresentation.AgeText(state, BatteryPart.Case, At(3_600_000)) == "Battery.AgeHours 1" &&
+            IslandBatteryPresentation.AgeText(state, BatteryPart.Case, At(172_800_000)) == "Battery.AgeDays 2",
+            "A narrow battery cell uses the age of its own observation after grace.");
+        state.BatteryFreshness!.Case.TimestampMs = null;
+        check(IslandBatteryPresentation.AgeText(state, BatteryPart.Case, At(90_000)) == "Battery.LastKnown",
+            "A reading with no observation must never borrow a newer bud timestamp.");
+
         foreach (string source in new[] { "aap", "ble", "ble_case" })
         {
             state = Case(); state.BatterySource = source;
             check(IslandBatteryPresentation.IsCurrentForDisplay(state, BatteryPart.Case, At(1)),
-                "Both known battery sources can retain a recent case percentage.");
+                "Each known battery source can retain a recent case percentage.");
             state.BatteryLive = false;
             check(!IslandBatteryPresentation.IsCurrentForDisplay(state, BatteryPart.Case, At(1)),
-                "Display grace cannot revive a source marked non-live.");
+                "An absent case needs a live report or a confirmed connected bud.");
         }
         foreach (string source in new[] { "", "unknown" })
         {
@@ -61,6 +70,26 @@ internal static class IslandBatteryChecks
             check(!IslandBatteryPresentation.IsCurrentForDisplay(state, BatteryPart.Case, At(1)),
                 "Unknown and legacy source metadata cannot authorize absent-case grace.");
         }
+        state = Case();
+        state.Connected = true;
+        state.BatteryLive = false;
+        state.Battery.Left = 62;
+        state.BatteryFreshness!.Left = new BatteryObservation
+        {
+            TimestampMs = seen - 180_000, Present = true, ConnectedBud = true,
+        };
+        check(IslandBatteryPresentation.CaseGraceExpiresAt(state, At(89_999)) == At(90_000) &&
+            !IslandBatteryPresentation.IsCurrentForDisplay(state, BatteryPart.Case, At(90_000)) &&
+            !BatteryPresentation.IsLive(state) && !BatteryPresentation.IsCharging(state) &&
+            !new IslandPresence().Update(state),
+            "A quiet connected bud preserves the case's remaining display time without implying charging or proximity.");
+        state.LinkStale = true;
+        check(IslandBatteryPresentation.CaseGraceExpiresAt(state, At(1)) is null,
+            "A stale link cannot keep an absent case current through an old bud report.");
+        state.LinkStale = false;
+        state.BatteryFreshness.Left.Present = false;
+        check(IslandBatteryPresentation.CaseGraceExpiresAt(state, At(1)) is null,
+            "An absent bud cannot preserve the case's display grace.");
         foreach (ulong? stamp in new ulong?[] { null, 0, seen + 2, ulong.MaxValue, 253_402_300_800_000 })
         {
             state = Case(); state.BatteryFreshness!.Case.TimestampMs = stamp;

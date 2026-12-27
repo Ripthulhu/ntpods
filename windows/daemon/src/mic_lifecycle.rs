@@ -49,6 +49,9 @@ impl Demand {
         if self.mode != mode {
             self.clear();
         }
+        if stop_delay_secs == 0 {
+            self.unused_since_ms = None;
+        }
         self.mode = mode;
         self.stop_delay_secs = stop_delay_secs;
         true
@@ -89,6 +92,12 @@ impl Demand {
             self.captured = false;
             self.unused_since_ms = Some(now);
         }
+        // A later delay change must not revive an expired recording request.
+        if self.unused_since_ms.is_some_and(|since| {
+            now.saturating_sub(since) >= u64::from(self.stop_delay_secs) * 1000
+        }) {
+            self.unused_since_ms = None;
+        }
     }
 
     pub fn wanted(&mut self, now: u64, permitted: bool, capture: bool, ear_allowed: bool) -> bool {
@@ -108,12 +117,7 @@ impl Demand {
         }
         self.observe_capture(now, capture);
         match self.mode {
-            MicMode::Automatic => {
-                capture
-                    || self.unused_since_ms.is_some_and(|since| {
-                        now.saturating_sub(since) < u64::from(self.stop_delay_secs) * 1000
-                    })
-            }
+            MicMode::Automatic => capture || self.unused_since_ms.is_some(),
             MicMode::KeepActive => true,
             MicMode::Manual => self.manual_active,
         }
@@ -151,6 +155,7 @@ pub enum Action {
     RetryStop,
     ResetAudio,
     Reconnect,
+    CloseControl,
 }
 
 /// Retain confirmed wear state when audio recovery reopens the control channel.
@@ -186,11 +191,13 @@ pub struct Lifecycle {
     stop_started_ms: Option<u64>,
     stop_packets: u32,
     stop_retried: bool,
+    stop_send_failed: bool,
     failed: bool,
     unexpected_audio: bool,
     windows_suspended: bool,
     windows_yield: bool,
     quiet_confirmed: bool,
+    quiet_since_ms: Option<u64>,
 }
 
 impl Lifecycle {
@@ -235,7 +242,7 @@ impl Lifecycle {
                 Action::Stop
             }
             Phase::Stopping if now >= self.deadline_ms => {
-                if self.quiet_for_ms(now) >= QUIET_MS {
+                if self.quiet_at().is_some_and(|at| now >= at) {
                     self.quiet_confirmed = true;
                     self.uplink_active = false;
                     if self.audio_restore_pending {
@@ -251,12 +258,20 @@ impl Lifecycle {
                     // START may complete after a short capture already sent
                     // STOP. Repeat only STOP once before touching playback.
                     self.stop_retried = true;
-                    self.deadline_ms = now + QUIET_MS;
-                    self.recovery_expires_ms = now + DRAIN_TIMEOUT_MS;
+                    self.drain_window(now);
                     Action::RetryStop
                 } else {
                     if self.windows_yield {
                         // A deliberate yield must not rebuild Windows' audio services.
+                        // Keep draining actual audio. If only I/O failures
+                        // prevent confirmation after both windows, close instead.
+                        if self
+                            .last_audio_ms
+                            .is_none_or(|t| now.saturating_sub(t) >= QUIET_MS)
+                        {
+                            self.phase = Phase::Error;
+                            return Action::CloseControl;
+                        }
                         self.deadline_ms = now.saturating_add(QUIET_MS);
                         return Action::None;
                     }
@@ -265,13 +280,11 @@ impl Lifecycle {
                 }
             }
             Phase::Recovering if self.reset_finished && now >= self.deadline_ms => {
-                let still_arriving = self
-                    .last_audio_ms
-                    .is_some_and(|t| now.saturating_sub(t) < QUIET_MS);
-                if still_arriving && !self.reset_failed && now < self.recovery_expires_ms {
+                let unconfirmed = self.quiet_at().is_none_or(|at| now < at);
+                if unconfirmed && !self.reset_failed && now < self.recovery_expires_ms {
                     return Action::None; // drain queued SDUs before judging the stop
                 }
-                if self.reset_failed || still_arriving {
+                if self.reset_failed || unconfirmed {
                     self.phase = Phase::Error;
                     Action::Reconnect
                 } else {
@@ -292,12 +305,42 @@ impl Lifecycle {
         }
     }
 
+    /// An empty successful read observes silence. A failed read leaves an
+    /// unobserved gap until another read succeeds, even if the worker stalls.
+    pub fn observe_read(&mut self, started_ms: u64, succeeded: bool) {
+        if !matches!(self.phase, Phase::Stopping | Phase::Recovering) {
+            return;
+        }
+        if succeeded {
+            self.quiet_since_ms.get_or_insert(started_ms);
+        } else {
+            self.quiet_since_ms = None;
+            self.quiet_confirmed = false;
+        }
+    }
+
+    /// An unsolicited 0x58 header alone must not trigger STOP and a Windows
+    /// audio service reset. Once capture or cleanup is active, keep treating
+    /// even undecodable traffic as evidence that the remote is not quiet.
+    pub fn observe_audio_packet(&mut self, now: u64, data: &[u8]) -> bool {
+        if !crate::aap::is_audio_packet(data)
+            || (!self.accepts_pcm()
+                && !self.cleanup_pending()
+                && !crate::aap::for_each_au(data, |_, _| {}))
+        {
+            return false;
+        }
+        self.audio_packet(now);
+        true
+    }
+
     pub fn audio_packet(&mut self, now: u64) {
         self.quiet_confirmed = false;
         self.last_audio_ms = Some(now);
         self.uplink_active = true;
         self.audio_restore_pending |= !self.windows_yield && !self.windows_suspended;
         if matches!(self.phase, Phase::Stopping | Phase::Recovering) {
+            self.quiet_since_ms = Some(now);
             self.stop_packets = self.stop_packets.saturating_add(1);
         }
         if matches!(self.phase, Phase::Idle | Phase::Error) {
@@ -326,6 +369,11 @@ impl Lifecycle {
     pub fn cleanup_pending(&self) -> bool {
         self.uplink_active || self.audio_restore_pending
     }
+    #[cfg(feature = "experimental-playback")]
+    pub fn drained_for_playback_reset(&self) -> bool {
+        self.phase == Phase::Recovering && self.quiet_confirmed && !self.uplink_active
+            && !self.stop_send_failed && !self.reset_finished && !self.windows_suspended
+    }
     pub fn quiet_for_windows(&self) -> Option<bool> {
         if self.cleanup_pending() || !matches!(self.phase, Phase::Idle | Phase::Error) {
             Some(false)
@@ -336,9 +384,12 @@ impl Lifecycle {
             None
         }
     }
-    /// Retry after permission was revoked and microphone cleanup finished.
+    /// A revocation can arrive before cleanup finishes. Only a successful
+    /// stop consults this latch, and a new start still requires current demand.
     pub fn retry_after_revocation(&mut self) {
-        if self.phase == Phase::Error && !self.cleanup_pending() {
+        if matches!(self.phase, Phase::Stopping | Phase::Recovering) {
+            self.failed = false;
+        } else if self.phase == Phase::Error && !self.cleanup_pending() {
             *self = Self {
                 windows_suspended: self.windows_suspended,
                 ..Self::default()
@@ -359,26 +410,41 @@ impl Lifecycle {
         self.failed = true;
         self.begin_stop(now);
     }
+    fn drain_window(&mut self, now: u64) {
+        self.deadline_ms = now.saturating_add(QUIET_MS);
+        self.recovery_expires_ms = now.saturating_add(DRAIN_TIMEOUT_MS);
+    }
+
+    /// Time blocked in the STOP write cannot count as observed silence.
+    /// The next successful read starts the quiet interval for this attempt.
+    pub fn stop_completed(&mut self, now: u64, sent: bool) {
+        self.drain_window(now);
+        self.stop_send_failed = !sent;
+        self.quiet_since_ms = None;
+    }
+
     fn begin_stop(&mut self, now: u64) {
         if self.windows_suspended {
             self.windows_yield = true;
             self.audio_restore_pending = false;
         }
         self.phase = Phase::Stopping;
-        self.deadline_ms = now + QUIET_MS;
-        self.recovery_expires_ms = now + DRAIN_TIMEOUT_MS;
+        self.drain_window(now);
         self.stop_started_ms = Some(now);
+        self.quiet_since_ms = Some(now);
         self.stop_packets = 0;
         self.stop_retried = false;
+        self.stop_send_failed = false;
         self.reset_finished = false;
         self.reset_failed = false;
     }
-    fn quiet_for_ms(&self, now: u64) -> u64 {
-        now.saturating_sub(
-            self.last_audio_ms
-                .unwrap_or(0)
-                .max(self.stop_started_ms.unwrap_or(0)),
-        )
+    fn quiet_at(&self) -> Option<u64> {
+        // Failed STOP needs a retry or playback recovery before a quiet
+        // handoff. Empty reads alone cannot confirm command delivery.
+        if self.phase == Phase::Stopping && self.stop_send_failed {
+            return None;
+        }
+        self.quiet_since_ms.map(|t| t.saturating_add(QUIET_MS))
     }
     fn finish_stop(&mut self) {
         self.uplink_active = false;
@@ -401,12 +467,14 @@ impl Lifecycle {
     pub fn reset_completed(&mut self, now: u64, success: bool) {
         self.reset_finished = true;
         self.reset_failed = !success;
-        self.deadline_ms = now + QUIET_MS;
-        self.recovery_expires_ms = now + DRAIN_TIMEOUT_MS;
+        self.drain_window(now);
     }
     /// Receiver polling must not add another idle wait after a recovery deadline.
     pub fn wait_ms(&self, now: u64, maximum: u32) -> u32 {
         match self.phase {
+            Phase::Starting | Phase::Capturing => {
+                return self.deadline_ms.saturating_sub(now).min(u64::from(maximum)) as u32;
+            }
             Phase::Stopping => {}
             Phase::Recovering if self.reset_finished => {}
             _ => return maximum,
@@ -415,9 +483,8 @@ impl Lifecycle {
             self.deadline_ms
         } else {
             self.deadline_ms.max(
-                self.last_audio_ms
-                    .unwrap_or(0)
-                    .saturating_add(QUIET_MS)
+                self.quiet_at()
+                    .unwrap_or(self.recovery_expires_ms)
                     .min(self.recovery_expires_ms),
             )
         };
@@ -451,6 +518,113 @@ mod tests {
         assert_eq!(Lifecycle::default().quiet_for_windows(), None);
         mic.phase = Phase::Error;
         assert_eq!(mic.quiet_for_windows(), Some(false));
+    }
+
+    #[test]
+    fn unreadable_windows_handoff_closes_after_one_retry_without_claiming_quiet() {
+        for intermittent in [false, true] {
+            let mut mic = Lifecycle::default();
+            mic.tick(0, true, true);
+            mic.start_attempted();
+            mic.set_windows_suspended(true);
+            assert_eq!(mic.tick(1, true, true), Action::Stop);
+            for step in 0..=40 {
+                let now = 1 + step * 100;
+                mic.observe_read(now, intermittent && step % 4 != 3);
+                let expected = match now {
+                    2001 => Action::RetryStop,
+                    4001 => Action::CloseControl,
+                    _ => Action::None,
+                };
+                assert_eq!(mic.tick(now, true, true), expected);
+                assert_eq!(mic.quiet_for_windows(), Some(false));
+            }
+            assert!(mic.cleanup_pending());
+            assert_eq!(mic.stop_progress(4001), (4000, 0, None));
+        }
+    }
+
+    #[test]
+    fn queued_stop_and_retry_get_full_drain_and_observed_quiet_windows() {
+        let mut mic = Lifecycle::default();
+        mic.tick(0, true, true);
+        mic.start_attempted();
+        assert_eq!(mic.tick(1, false, true), Action::Stop);
+        mic.stop_completed(3_000, true);
+        mic.observe_read(3_000, true);
+        assert_eq!(mic.tick(3_499, false, true), Action::None);
+        assert_eq!(mic.wait_ms(3_499, 100), 1);
+        mic.audio_packet(4_999);
+        assert_eq!(mic.tick(4_999, false, true), Action::None);
+        assert_eq!(mic.tick(5_000, false, true), Action::RetryStop);
+
+        mic.stop_completed(8_000, true);
+        // The receiver was busy after the write. Count only observed silence.
+        assert_eq!(mic.tick(8_600, false, true), Action::None);
+        mic.observe_read(8_600, true);
+        assert_eq!(mic.tick(9_099, false, true), Action::None);
+        assert_eq!(mic.tick(9_100, false, true), Action::ResetAudio);
+    }
+
+    #[test]
+    fn failed_stop_writes_cannot_grant_a_quiet_windows_handoff() {
+        for retry_sent in [true, false] {
+            let mut mic = Lifecycle::default();
+            mic.tick(0, true, true);
+            mic.start_attempted();
+            mic.set_windows_suspended(true);
+            assert_eq!(mic.tick(1, true, true), Action::Stop);
+            mic.stop_completed(100, false);
+            mic.observe_read(100, true);
+            assert_eq!(mic.tick(600, true, true), Action::None);
+            assert_eq!(mic.quiet_for_windows(), Some(false));
+            assert_eq!(mic.tick(2_100, true, true), Action::RetryStop);
+            mic.stop_completed(2_200, retry_sent);
+            mic.observe_read(2_200, true);
+            assert_eq!(mic.tick(2_700, true, true), Action::None);
+            assert_eq!(mic.quiet_for_windows(), Some(retry_sent));
+            if !retry_sent {
+                assert_eq!(mic.tick(4_200, true, true), Action::CloseControl);
+                assert_eq!(mic.quiet_for_windows(), Some(false));
+            }
+        }
+    }
+
+    #[test]
+    fn two_failed_stop_writes_still_allow_one_verified_playback_recovery() {
+        let mut mic = Lifecycle::default();
+        mic.tick(0, true, true);
+        mic.start_attempted();
+        assert_eq!(mic.tick(1, false, true), Action::Stop);
+        mic.stop_completed(100, false);
+        mic.observe_read(100, true);
+        assert_eq!(mic.tick(2_100, false, true), Action::RetryStop);
+        mic.stop_completed(2_200, false);
+        mic.observe_read(2_200, true);
+        assert_eq!(mic.tick(4_200, false, true), Action::ResetAudio);
+        assert_eq!(mic.quiet_for_windows(), Some(false));
+        mic.reset_completed(4_300, true);
+        mic.observe_read(4_300, true);
+        assert_eq!(mic.tick(4_800, false, true), Action::None);
+        assert_eq!(mic.phase, Phase::Idle);
+        assert_eq!(mic.quiet_for_windows(), Some(true));
+    }
+
+    #[test]
+    fn failed_reads_after_audio_reset_cannot_confirm_cleanup_or_extend_the_deadline() {
+        let mut mic = Lifecycle::default();
+        mic.tick(0, true, true);
+        mic.start_attempted();
+        mic.request_stop(1);
+        assert_eq!(mic.tick(501, false, true), Action::ResetAudio);
+        mic.reset_completed(600, true);
+        for now in (600..2600).step_by(100) {
+            mic.observe_read(now, false);
+            assert_eq!(mic.tick(now, false, true), Action::None);
+            assert_eq!(mic.quiet_for_windows(), Some(false));
+        }
+        assert_eq!(mic.wait_ms(2599, 100), 1);
+        assert_eq!(mic.tick(2600, false, true), Action::Reconnect);
     }
 
     #[test]
@@ -613,6 +787,24 @@ mod tests {
             mic.tick(70_000, demand.wanted(70_000, true, false, true), true),
             Action::Stop
         );
+    }
+
+    #[test]
+    fn extending_the_delay_cannot_restart_a_closed_automatic_capture() {
+        for delay in [0, 5] {
+            let mut demand = Demand::default();
+            demand.configure(MicMode::Automatic, delay);
+            assert!(demand.wanted(0, true, true, true));
+            demand.observe_capture(100, false);
+            demand.observe_capture(100 + u64::from(delay) * 1000, false);
+            demand.configure(MicMode::Automatic, 30);
+            assert!(!demand.wanted(6_000, true, false, true));
+            assert!(demand.wanted(6_001, true, true, true));
+            assert!(demand.wanted(6_002, true, false, true));
+            demand.configure(MicMode::Automatic, 0);
+            demand.configure(MicMode::Automatic, 30);
+            assert!(!demand.wanted(6_003, true, false, true));
+        }
     }
 
     #[test]
@@ -1189,12 +1381,62 @@ mod tests {
         assert_eq!(m.tick(6000, true, true), Action::None);
         assert_eq!(m.phase, Phase::Error);
     }
-    #[test]
-    fn quick_permission_revocation_retries_only_a_stopped_error() {
+    fn timed_out_mic() -> Lifecycle {
         let mut m = Lifecycle::default();
         assert_eq!(m.tick(0, true, true), Action::Start);
         m.start_attempted();
         assert_eq!(m.tick(5000, true, true), Action::Stop);
+        m.stop_completed(5000, true);
+        m.observe_read(5000, true);
+        m
+    }
+
+    #[test]
+    fn retry_during_timeout_stop_waits_for_quiet_and_rearms_only_once() {
+        let mut m = timed_out_mic();
+        m.retry_after_revocation();
+        assert_eq!(m.tick(5100, true, true), Action::None);
+        assert_eq!(m.tick(5500, true, true), Action::ResetAudio);
+        m.reset_completed(5500, true);
+        m.audio_packet(5800);
+        assert_eq!(m.tick(6000, true, true), Action::None);
+        assert!(m.cleanup_pending());
+        assert_eq!(m.tick(6300, true, true), Action::None);
+        assert_eq!(m.quiet_for_windows(), Some(true));
+        assert_eq!(m.tick(6301, true, false), Action::None);
+        assert_eq!(m.tick(6302, true, true), Action::Start);
+        m.start_attempted();
+        assert_eq!(m.tick(6303, true, true), Action::None);
+
+        assert_eq!(m.tick(11_302, true, true), Action::Stop);
+        assert_eq!(m.tick(11_802, true, true), Action::ResetAudio);
+        m.reset_completed(11_802, true);
+        assert_eq!(m.tick(12_302, true, true), Action::None);
+        assert_eq!(m.phase, Phase::Error);
+        assert_eq!(m.tick(12_303, true, true), Action::None);
+    }
+
+    #[test]
+    fn retry_during_recovery_still_requires_success_and_current_demand() {
+        for (success, wanted, finish, next) in [
+            (true, true, Action::None, Action::Start),
+            (true, false, Action::None, Action::None),
+            (false, true, Action::Reconnect, Action::None),
+        ] {
+            let mut m = timed_out_mic();
+            assert_eq!(m.tick(5500, true, true), Action::ResetAudio);
+            m.reset_completed(5500, success);
+            m.retry_after_revocation();
+            assert_eq!(m.tick(5600, true, true), Action::None);
+            assert_eq!(m.tick(6000, wanted, true), finish);
+            assert_eq!(m.tick(6001, wanted, true), next);
+            assert_eq!(m.tick(6002, wanted, true), Action::None);
+        }
+    }
+
+    #[test]
+    fn quick_permission_revocation_retries_only_a_stopped_error() {
+        let mut m = timed_out_mic();
         assert_eq!(m.tick(5500, true, true), Action::ResetAudio);
         m.reset_completed(5500, true);
         assert_eq!(m.tick(6000, true, true), Action::None);
@@ -1217,6 +1459,65 @@ mod tests {
         assert_eq!(m.tick(6003, false, true), Action::None);
         assert_eq!(m.phase, Phase::Error);
     }
+    #[test]
+    fn receiver_wait_never_extends_a_start_or_last_pcm_deadline() {
+        let mut mic = Lifecycle::default();
+        assert_eq!(mic.tick(0, true, true), Action::Start);
+        mic.start_attempted();
+        mic.start_sent(250);
+        assert_eq!(mic.wait_ms(5_240, 100), 10);
+        mic.pcm_received(5_245);
+        assert_eq!(mic.wait_ms(5_250, 100), 100);
+        mic.audio_packet(10_244);
+        assert_eq!(mic.wait_ms(10_244, 100), 1);
+        assert_eq!(mic.wait_ms(10_245, 100), 0);
+        assert_eq!(mic.tick(10_245, true, true), Action::Stop);
+    }
+
+    #[test]
+    fn truncated_audio_only_interrupts_an_existing_uplink() {
+        let mut mic = Lifecycle::default();
+        let packet = [4, 0, 4, 0, 0x58, 0, 1, 0];
+        assert!(!mic.observe_audio_packet(0, &packet));
+        assert_eq!(mic.tick(0, false, true), Action::None);
+        assert_eq!(mic.tick(1, true, true), Action::Start);
+        mic.start_attempted();
+        assert!(mic.observe_audio_packet(2, &packet));
+        assert!(!crate::aap::for_each_au(&packet, |_, _| panic!()));
+        assert_eq!(mic.tick(3, false, true), Action::Stop);
+        assert!(mic.observe_audio_packet(490, &packet));
+        assert_eq!(mic.tick(503, false, true), Action::None);
+        assert_eq!(mic.tick(990, false, true), Action::ResetAudio);
+    }
+
+    #[test]
+    fn malformed_standby_traffic_does_not_interrupt_playback_or_open_capture() {
+        let mut mic = Lifecycle::default();
+        let mut packet = vec![4, 0, 4, 0, 0x58, 0, 1, 0];
+        packet.resize(22, 0);
+        assert!(!mic.observe_audio_packet(0, &packet));
+        packet.extend_from_slice(&[0, 0, 0, 0, 1, 0xff]);
+        assert!(!mic.observe_audio_packet(1, &packet));
+        packet.truncate(22);
+        packet.extend_from_slice(&[0, 0, 0, 0, 2, 1]);
+        assert!(!mic.observe_audio_packet(1, &packet));
+        packet.push(2);
+        packet.push(0); // valid first AU followed by a truncated record
+        assert!(!mic.observe_audio_packet(2, &packet));
+        assert_eq!(mic.tick(3, false, true), Action::None);
+        assert!(!mic.cleanup_pending());
+        assert_eq!(mic.quiet_for_windows(), None);
+
+        packet.pop();
+        assert!(mic.observe_audio_packet(4, &packet));
+        assert_eq!(mic.tick(4, false, true), Action::Stop);
+        assert!(!mic.accepts_pcm());
+        // A malformed trailing packet must not hide an already known uplink.
+        assert!(mic.observe_audio_packet(490, &packet[..22]));
+        assert_eq!(mic.tick(504, false, true), Action::None);
+        assert_eq!(mic.tick(990, false, true), Action::ResetAudio);
+    }
+
     #[test]
     fn unsolicited_audio_after_crash_is_stopped_without_a_capture_client() {
         let mut m = Lifecycle::default();

@@ -1,6 +1,6 @@
 namespace NTPods.WinUI.Popup;
 
-internal enum IslandMessageIcon { None, Transparency, Adaptive, NoiseCancellation, Microphone, MicrophoneOff }
+internal enum IslandMessageIcon { None, Transparency, Adaptive, NoiseCancellation, Off, Moved, Returned, Microphone, MicrophoneOff }
 internal readonly record struct IslandMessage(string Text, IslandMessageIcon Icon = IslandMessageIcon.None);
 
 internal sealed class IslandMessageMotion

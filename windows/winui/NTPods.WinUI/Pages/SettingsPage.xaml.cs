@@ -10,6 +10,7 @@ namespace NTPods.WinUI.Pages;
 public sealed partial class SettingsPage : UserControl
 {
     private DaemonClient? _client;
+    private string _displayedDeviceId = "";
     public DaemonClient? Client
     {
         get => _client;
@@ -17,6 +18,7 @@ public sealed partial class SettingsPage : UserControl
         {
             if (_client is not null) _client.ConnectionChanged -= OnBackendConnectionChanged;
             _client = value;
+            PhoneConnection.Client = value;
             if (_client is not null) _client.ConnectionChanged += OnBackendConnectionChanged;
             _nearbyHasSnapshot = false;
             ClearNearbyRequest();
@@ -29,6 +31,10 @@ public sealed partial class SettingsPage : UserControl
 
     /// Notifies the host to refresh the device page's experimental controls.
     public event Action? ExperimentalVisibilityChanged;
+
+    public void SetCompanionSession(ulong epoch, bool ready) => PhoneConnection.SetSession(epoch, ready);
+    public void UpdateCompanionStatus(CompanionStatus status) => PhoneConnection.Apply(status);
+    public void CompleteCompanion(DaemonEvent.CommandResult result, ulong epoch) => PhoneConnection.Complete(result, epoch);
 
     private bool _applyingLang;
     private bool _applyingPreferences = true;
@@ -61,6 +67,10 @@ public sealed partial class SettingsPage : UserControl
         catch { }
 
         InitLanguageCombo();
+        var island = AppSettings.Island;
+        IslandConnections.IsOn = island.Connections;
+        IslandHandoffs.IsOn = island.Handoffs;
+        IslandModes.IsOn = island.ListeningModes;
         _applyingPreferences = false;
     }
 
@@ -106,6 +116,12 @@ public sealed partial class SettingsPage : UserControl
         _applyingPreferences = true;
         try { ExperimentalSetting.IsOn = AppSettings.EnableExperimental; }
         finally { _applyingPreferences = false; }
+    }
+
+    private void Island_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_applyingPreferences) return;
+        ShowSaveResult(AppSettings.SetIsland(new(IslandConnections.IsOn, IslandHandoffs.IsOn, IslandModes.IsOn)));
     }
 
     private void ExperimentalSetting_Toggled(object sender, RoutedEventArgs e)
@@ -253,27 +269,33 @@ public sealed partial class SettingsPage : UserControl
         SettingsInfoBar.IsOpen = true;
     }
 
-    /// Refresh nearby-battery preferences and the hidden device metadata.
+    /// Keep host preferences separate from the displayed AirPods metadata.
     public void UpdateDeviceInfo(Snapshot s)
     {
+        PhoneConnection.Update(s);
         _nearbyReported = s.BleScanWhileConnected;
         _nearbyHasSnapshot = Client?.IsReady == true;
         if (!_nearbyHasSnapshot || _nearbyRequested == _nearbyReported) ClearNearbyRequest();
         RenderNearbyBatterySetting();
-        ModelText.Text = FriendlyModel(s.Model);
-        FirmwareText.Text = string.IsNullOrWhiteSpace(s.Firmware) ? "—" : s.Firmware;
-        SerialText.Text = string.IsNullOrWhiteSpace(s.Serial) ? "—" : s.Serial;
+        var device = Controls.SelectedDevicePresentation.Project(s, (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        ModelText.Text = FriendlyModel(device.Model);
+        FirmwareText.Text = string.IsNullOrWhiteSpace(device.Firmware) ? "—" : device.Firmware;
+        if (_displayedDeviceId != device.DeviceId || SerialText.Text != device.Serial) RevealInfo.IsChecked = false;
+        _displayedDeviceId = device.DeviceId;
+        SerialText.Text = device.Serial;
+        SerialRow.Visibility = SerialDivider.Visibility = string.IsNullOrWhiteSpace(device.Serial) ? Visibility.Collapsed : Visibility.Visible;
     }
 
     /// Map a known model number to a friendly name, else show the raw number.
     private static string FriendlyModel(string model) => string.IsNullOrWhiteSpace(model) ? "—" :
         DeviceModels.Find(model) is { Known: true } profile ? $"{profile.Name} ({model})" : model;
 
-    // The device info (incl. serial) is covered by a frosted blur; the eye toggles it.
+    // Covering the serial visually still leaves it available to screen readers.
     private void RevealInfo_Toggled(object sender, RoutedEventArgs e)
     {
-        if (InfoBlur is not null)
-            InfoBlur.Visibility = RevealInfo.IsChecked == true ? Visibility.Collapsed : Visibility.Visible;
+        bool show = RevealInfo.IsChecked == true;
+        SerialText.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        InfoBlur.Visibility = show ? Visibility.Collapsed : Visibility.Visible;
     }
 
 }

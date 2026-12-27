@@ -10,5 +10,7 @@
     <Compile Include="../../winui/NTPods.WinUI/Popup/IslandGaugeMotion.cs" Link="IslandGaugeMotion.cs" />
     <Compile Include="../../winui/NTPods.WinUI/Popup/IslandMotion.cs" Link="IslandMotion.cs" />
     <Compile Include="../../winui/NTPods.WinUI/Popup/IslandMessageMotion.cs" Link="IslandMessageMotion.cs" />
+    <Compile Include="../../winui/NTPods.WinUI/Popup/TrayMenuLayout.cs" Link="TrayMenuLayout.cs" />
+    <Compile Include="../../winui/NTPods.WinUI/Services/WindowSizing.cs" Link="WindowSizing.cs" />
   </ItemGroup>
 </Project>

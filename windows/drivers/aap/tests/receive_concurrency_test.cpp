@@ -11,6 +11,9 @@
 #include "../Policy.h"
 
 #define _NTPODSAAP_H_
+#ifndef NTPODS_EXPERIMENTAL_PLAYBACK
+#define NTPODS_EXPERIMENTAL_PLAYBACK 1
+#endif
 #ifndef _Use_decl_annotations_
 #define _Use_decl_annotations_
 #endif
@@ -30,11 +33,22 @@ using VOID = void;
 constexpr NTSTATUS STATUS_SUCCESS = 0, STATUS_CANCELLED = -1,
     STATUS_DEVICE_NOT_READY = -2, STATUS_INVALID_DEVICE_REQUEST = -3,
     STATUS_BUFFER_TOO_SMALL = -4, STATUS_INVALID_PARAMETER = -5,
-    STATUS_NOT_SUPPORTED = -6;
+    STATUS_NOT_SUPPORTED = -6, STATUS_DEVICE_NOT_CONNECTED = -7, STATUS_IO_TIMEOUT = -8;
+constexpr ULONG LpDisconnected = 0, LpConnecting = 1, LpConnected = 2;
+using L2CAP_CHANNEL_HANDLE = void*;
+enum L2CAP_DISCONNECT_REASON : int {
+    HciDisconnect, L2capDisconnectRequest, RadioPoweredDown, HardwareRemoval
+};
+constexpr BOOLEAN FALSE = false;
+constexpr ULONG FILE_DEVICE_NTPODS = 0x8000, FILE_READ_DATA = 1, METHOD_BUFFERED = 0;
+#define CTL_CODE(d,f,m,a) (((d)<<16)|((a)<<14)|((f)<<2)|(m))
 #define NT_SUCCESS(x) ((x) >= 0)
 constexpr ULONG IOCTL_LP_CONNECT = 1, IOCTL_LP_DISCONNECT = 2,
     IOCTL_LP_SEND = 3, IOCTL_LP_RECEIVE = 4, IOCTL_LP_GET_STATUS = 5,
-    IOCTL_LP_ATT_SEND = 6, IOCTL_LP_ATT_RECEIVE = 7;
+    IOCTL_LP_ATT_SEND = 6, IOCTL_LP_ATT_RECEIVE = 7,
+    IOCTL_LP_PLAYBACK_SEND = 8, IOCTL_LP_PLAYBACK_RECEIVE = 9,
+    IOCTL_LP_PLAYBACK_STATUS = 10, IOCTL_LP_PLAYBACK_MPM = 11,
+    IOCTL_LP_PLAYBACK_OPEN = 12, IOCTL_LP_PLAYBACK_CLOSE = 13, IOCTL_LP_PLAYBACK_LISTEN = 14;
 #pragma pack(push, 1)
 struct LP_CONNECT_INPUT { uint64_t BluetoothAddress; uint16_t Psm; };
 using PLP_CONNECT_INPUT = LP_CONNECT_INPUT*;
@@ -52,6 +66,7 @@ using PLP_STATUS_OUTPUT = LP_STATUS_OUTPUT*;
 struct Context;
 struct Queue { Context* device; };
 struct Request {
+    ULONG AapGeneration = 0;
     std::atomic<bool> cancelled{false};
     bool completed = false;
     NTSTATUS status = STATUS_SUCCESS;
@@ -65,17 +80,27 @@ using WDFDEVICE = Context*;
 using WDFFILEOBJECT = Context*;
 using WDFWAITLOCK = std::mutex*;
 struct Context {
-    std::mutex operation, aapReceive, attReceive, state;
-    WDFWAITLOCK OperationLock = &operation, AapReceiveLock = &aapReceive,
+    std::mutex operation, aapSend, aapReceive, attReceive, state;
+    WDFWAITLOCK OperationLock = &operation, AapSendLock = &aapSend, AapReceiveLock = &aapReceive,
         AttReceiveLock = &attReceive, Lock = &state;
-    Queue aap{this}, att{this}, control{this}, status{this}, router{this};
-    WDFQUEUE AapReceiveQueue = &aap, AttReceiveQueue = &att, ControlQueue = &control,
+    Queue aap{this}, send{this}, att{this}, control{this}, status{this}, router{this};
+    WDFQUEUE AapSendQueue = &send, AapReceiveQueue = &aap, AttReceiveQueue = &att, ControlQueue = &control,
         StatusQueue = &status;
     std::atomic<LONG> Ready{1}, Stopping{0};
     bool HasBthInterface = true, AttConnected = true;
+    ULONG AapGeneration = 7, AapCloseReason = 0;
+    L2CAP_CHANNEL_HANDLE ChannelHandle = this, LastAapDisconnect = nullptr;
+    USHORT Psm = 0x1001;
     ULONG State = 2; uint64_t RemoteAddress = 1; LONG AttAcceptStatus = 0;
+    struct { WDFQUEUE Queue = nullptr; } Playback;
+    unsigned disarms = 0;
+    NTSTATUS playbackClose = STATUS_SUCCESS, controlClose = STATUS_SUCCESS;
 };
 using PDEVICE_CONTEXT = Context*;
+#include "../AapClose.h"
+static_assert(IOCTL_LP_GET_AAP_CLOSE == 0x8000601Cu);
+static_assert(sizeof(LP_AAP_CLOSE_OUTPUT) == 16 && sizeof(LP_STATUS_OUTPUT) == 32);
+static Request* LpPacketContext(WDFREQUEST r) { return r; }
 static PDEVICE_CONTEXT DeviceGetContext(WDFDEVICE d) { return d; }
 static WDFDEVICE WdfIoQueueGetDevice(WDFQUEUE q) { return q->device; }
 static WDFDEVICE WdfFileObjectGetDevice(WDFFILEOBJECT f) { return f; }
@@ -144,13 +169,29 @@ static NTSTATUS LpAttReceive(PDEVICE_CONTEXT, PVOID, ULONG, ULONG* n, ULONG, WDF
     return attGate.receive(r, n);
 }
 static NTSTATUS LpConnect(PDEVICE_CONTEXT, BTH_ADDR, USHORT, WDFREQUEST) { return STATUS_SUCCESS; }
-static NTSTATUS LpDisconnect(PDEVICE_CONTEXT) { return STATUS_SUCCESS; }
+static unsigned disconnects, attCloses;
+static NTSTATUS LpDisconnect(PDEVICE_CONTEXT c) {
+    ++disconnects;
+    std::lock_guard<std::mutex> guard(c->state);
+    LpAapLocalClose(c);
+    c->AttConnected = false;
+    return c->controlClose;
+}
+#if NTPODS_EXPERIMENTAL_PLAYBACK
+static void LpPlaybackCaptureChannels(PDEVICE_CONTEXT, WDFREQUEST) { assert(false); }
+static void LpEvtPlaybackIoctl(WDFQUEUE, WDFREQUEST, size_t, size_t, ULONG) { assert(false); }
+static NTSTATUS LpPlaybackDisarm(PDEVICE_CONTEXT c) {
+    ++c->disarms;
+    return c->playbackClose;
+}
+#endif
+static NTSTATUS LpCloseAttChannel(PDEVICE_CONTEXT) { ++attCloses; return STATUS_SUCCESS; }
 static void LpStopChannels(PDEVICE_CONTEXT c) { c->Stopping = 1; }
 #include "../Ioctl.c"
 
 static void submit(Context& c, Request& r, ULONG code) {
     LpEvtIoDispatch(&c.router, &r, r.output.size(), r.input.size(), code);
-    if (r.forwarded == c.ControlQueue)
+    if (r.forwarded == c.ControlQueue || r.forwarded == c.AapSendQueue)
         LpEvtIoDeviceControl(r.forwarded, &r, r.output.size(), r.input.size(), code);
     else if (r.forwarded == c.StatusQueue)
         LpEvtIoStatus(r.forwarded, &r, r.output.size(), r.input.size(), code);
@@ -159,7 +200,104 @@ static void receive(Request& r, ULONG code) {
     assert(r.forwarded);
     LpEvtIoReceive(r.forwarded, &r, r.output.size(), r.input.size(), code);
 }
+static LP_AAP_CLOSE_OUTPUT readClose(Context& c) {
+    Request r;
+    r.output.resize(32, 0xAA);
+    submit(c, r, IOCTL_LP_GET_AAP_CLOSE);
+    assert(r.completed && r.forwarded == c.StatusQueue && r.status == STATUS_SUCCESS);
+    assert(r.information == 16 && r.output[16] == 0xAA);
+    LP_AAP_CLOSE_OUTPUT snapshot;
+    std::memcpy(&snapshot, r.output.data(), sizeof(snapshot));
+    assert(snapshot.Version == 1);
+    return snapshot;
+}
+static void aapCloseReasons() {
+    const L2CAP_DISCONNECT_REASON indications[] = {
+        HciDisconnect, L2capDisconnectRequest, RadioPoweredDown, HardwareRemoval,
+        static_cast<L2CAP_DISCONNECT_REASON>(37)
+    };
+    ULONG expected = 0;
+    for (auto reason : indications) {
+        Context c;
+        auto channel = c.ChannelHandle;
+        LpAapRemoteClose(&c, nullptr, HardwareRemoval);
+        LpAapRemoteClose(&c, &expected, HardwareRemoval);
+        assert(!c.LastAapDisconnect);
+        auto active = readClose(c);
+        assert(active.State == LpConnected && active.Reason == 0 && c.AttConnected);
+        LpAapRemoteClose(&c, channel, reason);
+        assert(!c.AttConnected && !c.ChannelHandle);
+        LpAapRemoteClose(&c, channel, RadioPoweredDown);
+        LpAapLocalClose(&c);
+        auto closed = readClose(c);
+        ++expected;
+        assert(closed.AapGeneration == 7 && closed.State == LpDisconnected && closed.Reason == expected);
+
+        LpAapBeginOpen(&c, 1, 0x1001);
+        LpAapRemoteClose(&c, channel, HardwareRemoval);
+        assert(c.LastAapDisconnect == channel && readClose(c).Reason == 0);
+        c.ChannelHandle = &expected;
+        ++c.AapGeneration;
+        c.State = LpConnected;
+        LpAapRemoteClose(&c, channel, HardwareRemoval);
+        auto replacement = readClose(c);
+        assert(replacement.AapGeneration == 8 && replacement.State == LpConnected && !replacement.Reason);
+        LpAapLocalClose(&c);
+        c.ChannelHandle = &expected; // a failed CLOSE can restore a handle for retry
+        LpAapRemoteClose(&c, c.ChannelHandle, HciDisconnect);
+        auto local = readClose(c);
+        assert(local.State == LpDisconnected && local.Reason == 6);
+    }
+
+    Context c;
+    auto reject = [&](size_t input, size_t output, bool cancelled, NTSTATUS error) {
+        Request r;
+        r.input.resize(input);
+        r.output.resize(output);
+        r.cancelled = cancelled;
+        submit(c, r, IOCTL_LP_GET_AAP_CLOSE);
+        assert(r.completed && r.status == error && r.information == 0);
+    };
+    reject(1, 16, false, STATUS_INVALID_PARAMETER);
+    reject(0, 15, false, STATUS_BUFFER_TOO_SMALL);
+    reject(0, 16, true, STATUS_CANCELLED);
+    c.Stopping = 1;
+    reject(0, 16, false, STATUS_DEVICE_NOT_READY);
+}
+#if NTPODS_EXPERIMENTAL_PLAYBACK
+static void disconnectWithRetainedHandle() {
+    for (auto playback : {STATUS_SUCCESS, STATUS_IO_TIMEOUT}) {
+        for (auto control : {STATUS_SUCCESS, STATUS_DEVICE_NOT_CONNECTED}) {
+            Context c;
+            c.playbackClose = playback;
+            c.controlClose = control;
+            const auto before = disconnects;
+            Request pending;
+            pending.input.resize(8);
+            LpEvtIoDispatch(&c.router, &pending, 0, pending.input.size(), IOCTL_LP_SEND);
+            assert(pending.forwarded == c.AapSendQueue);
+            Request close;
+            submit(c, close, IOCTL_LP_DISCONNECT);
+            assert(c.disarms == 1 && disconnects == before + 1);
+            assert(close.completed && close.information == 0);
+            assert(close.status == (NT_SUCCESS(playback) ? control : playback));
+
+            // A duplicate handle can query the same device before file cleanup.
+            Request retained;
+            LP_STATUS_OUTPUT snapshot{};
+            retained.output.resize(sizeof(snapshot));
+            submit(c, retained, IOCTL_LP_GET_STATUS);
+            assert(retained.status == STATUS_SUCCESS && retained.information == sizeof(snapshot));
+            std::memcpy(&snapshot, retained.output.data(), sizeof(snapshot));
+            assert(snapshot.State == LpDisconnected && !snapshot.AttChannelOpen);
+            LpEvtIoDeviceControl(pending.forwarded, &pending, 0, pending.input.size(), IOCTL_LP_SEND);
+            assert(pending.completed && pending.status == STATUS_DEVICE_NOT_CONNECTED);
+        }
+    }
+}
+#endif
 int main() {
+    aapCloseReasons();
     // Keep portable security/bounds helpers compiled with the same strict warnings.
     assert(LpIsAllowedUserSid(L"S-1-5-21-1-2-3-1001", 19));
     assert(LpReceiveTimeout(1000) == 100);
@@ -189,8 +327,17 @@ int main() {
     Request attSend; attSend.input.resize(8);
     auto blockedControl = std::async(std::launch::async, [&] { submit(c, attSend, IOCTL_LP_ATT_SEND); });
     attSendGate.wait();
+    Request bufferControl; bufferControl.input.resize(8);
+    auto urgent = std::async(std::launch::async, [&] { submit(c, bufferControl, IOCTL_LP_SEND); });
+    assert(urgent.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    urgent.get();
+    assert(bufferControl.forwarded == c.AapSendQueue && bufferControl.status == STATUS_SUCCESS);
+    assert(lastSendParent == &bufferControl);
     Request status; status.output.resize(sizeof(LP_STATUS_OUTPUT));
-    auto statusWork = std::async(std::launch::async, [&] { submit(c, status, IOCTL_LP_GET_STATUS); });
+    auto statusWork = std::async(std::launch::async, [&] {
+        submit(c, status, IOCTL_LP_GET_STATUS);
+        assert(readClose(c).State == LpConnected);
+    });
     assert(statusWork.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
     statusWork.get();
     assert(status.forwarded == c.StatusQueue && status.status == STATUS_SUCCESS);
@@ -212,6 +359,28 @@ int main() {
     assert(blockedControl.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout);
     attSendGate.release(); blockedControl.get();
     assert(attSend.status == STATUS_SUCCESS);
+
+    attSendGate.reset();
+    Request aborted; aborted.input.resize(8);
+    auto cancel = std::async(std::launch::async, [&] { submit(c, aborted, IOCTL_LP_ATT_SEND); });
+    attSendGate.wait();
+    aborted.cancelled = true;
+    attSendGate.release(); cancel.get();
+    assert(aborted.status == STATUS_CANCELLED && attCloses == 1 && disconnects == 0);
+
+    // A reconnect in the forwarding window must not retarget old packets.
+    for (ULONG code : {IOCTL_LP_SEND, IOCTL_LP_ATT_SEND, IOCTL_LP_RECEIVE, IOCTL_LP_ATT_RECEIVE}) {
+        Request old;
+        const bool reading = code == IOCTL_LP_RECEIVE || code == IOCTL_LP_ATT_RECEIVE;
+        if (reading) old.output.resize(16); else old.input.resize(8);
+        LpEvtIoDispatch(&c.router, &old, old.output.size(), old.input.size(), code);
+        assert(old.AapGeneration == c.AapGeneration);
+        ++c.AapGeneration;
+        if (reading) receive(old, code);
+        else LpEvtIoDeviceControl(old.forwarded, &old, 0, old.input.size(), code);
+        assert(old.status == STATUS_DEVICE_NOT_CONNECTED && old.information == 0);
+    }
+    assert(lastSendParent == &bufferControl);
 
     Request shortStatus; shortStatus.output.resize(sizeof(LP_STATUS_OUTPUT) - 1);
     submit(c, shortStatus, IOCTL_LP_GET_STATUS);
@@ -266,5 +435,8 @@ int main() {
     Request stoppedStatus; stoppedStatus.output.resize(sizeof(snapshot));
     submit(c, stoppedStatus, IOCTL_LP_GET_STATUS);
     assert(stoppedStatus.status == STATUS_DEVICE_NOT_READY && stoppedStatus.information == 0);
+#if NTPODS_EXPERIMENTAL_PLAYBACK
+    disconnectWithRetainedHandle();
+#endif
     puts("AAP concurrent receive/status, blocked ATT control, cancellation and boundary checks passed");
 }

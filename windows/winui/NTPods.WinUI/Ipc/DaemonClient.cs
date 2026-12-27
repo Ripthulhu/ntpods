@@ -21,6 +21,7 @@ public sealed class DaemonClient : IDisposable
     public event Action<CompanionStatus>? CompanionStatusReceived;
     public event Action<CompanionPreferences>? CompanionPreferencesReceived;
     public event Action<DaemonEvent.HeadTracking>? HeadTrackingReceived;
+    public event Action<DaemonEvent.SpatialPose>? SpatialPoseReceived;
     public event Action<bool>? ConnectionChanged;
 
     private sealed record Outgoing(byte[] Bytes, TaskCompletionSource<bool>? Delivered = null, CancellationToken Expires = default);
@@ -69,12 +70,16 @@ public sealed class DaemonClient : IDisposable
         if (_run is null) _run = RunAsync(_cts.Token);
     }
 
-    public bool Send(object command)
+    public bool Send(object command) => Send(command, null);
+
+    // Check the displayed snapshot and enqueue under the same lock as pipe replacement.
+    internal bool Send(object command, ulong? expectedEpoch)
     {
         Session? stalled = null;
         lock (_gate)
         {
             if (_stopping || _session is not { Ready: true } session) return false;
+            if (expectedEpoch is ulong epoch && epoch != _sessionEpoch) return false;
             if (session.Outgoing.Writer.TryWrite(new Outgoing(Encode(command)))) return true;
             stalled = session;
         }
@@ -97,11 +102,11 @@ public sealed class DaemonClient : IDisposable
     public void SetFeature(byte feature, bool on) => Send(new SetFeatureCmd { Feature = feature, On = on });
     public void SetControl(byte id, byte value) => Send(new SetControlCmd { Id = id, Value = value });
     public void SetDeviceControl(byte id, uint value, string? deviceId = null) => Send(new SetDeviceControlCmd { Id = id, Value = value, DeviceId = deviceId });
-    public void SetEq(Equalizer eq) => Send(new SetEqCmd { Mode = eq.Mode, Low = eq.Low, Mid = eq.Mid, High = eq.High });
     public void SetAutoPause(bool on) => Send(new SetAutoPauseCmd { On = on });
     public void RefreshDeviceSettings() => Send(new RefreshDeviceSettingsCmd());
-    public void StepVolume(int delta) => Send(new StepVolumeCmd { Delta = delta });
-    public void ToggleMute() => Send(new ToggleMuteCmd());
+    public bool SetVolume(byte percent, string deviceId, ulong epoch) => Send(new SetVolumeCmd { Percent = percent, DeviceId = deviceId }, epoch);
+    public void StepVolume(int delta, string deviceId) => Send(new StepVolumeCmd { Delta = delta, DeviceId = deviceId });
+    public bool ToggleMute(string deviceId, ulong epoch) => Send(new ToggleMuteCmd { DeviceId = deviceId }, epoch);
     public void SetHeartRate(bool on) => Send(new SetHeartRateCmd { On = on });
     public void Connect(string? deviceId = null) => Send(new ConnectCmd { DeviceId = deviceId });
     public bool PairingCompleted(string address) => Send(new PairingCompletedCmd { Address = address });
@@ -235,6 +240,7 @@ public sealed class DaemonClient : IDisposable
                     lock (_gate)
                     {
                         if (!ReferenceEquals(_session, session)) return;
+                        state.Snapshot.SessionEpoch = _sessionEpoch;
                         session.Ready = true;
                         _nextReady.TrySetResult(session);
                     }
@@ -260,6 +266,10 @@ public sealed class DaemonClient : IDisposable
                     break;
                 case DaemonEvent.HeadTracking movement:
                     HeadTrackingReceived?.Invoke(movement);
+                    break;
+                case DaemonEvent.SpatialPose pose:
+                    lock (_gate) { if (!ReferenceEquals(_session, session)) return; }
+                    SpatialPoseReceived?.Invoke(pose);
                     break;
                 case DaemonEvent.Preferences preferences:
                     lock (_gate) { if (!ReferenceEquals(_session, session)) return; }

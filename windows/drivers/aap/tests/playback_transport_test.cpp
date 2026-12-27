@@ -122,17 +122,21 @@ struct IO_STACK_LOCATION {
     } Parameters;
 };
 struct Request {
+    struct PacketContext { ULONG PlaybackGeneration[2]; BOOLEAN PlaybackReady[2]; } packet{};
     std::atomic<bool> cancelled{false};
     unsigned cancelOnCheck = 0, cancelChecks = 0;
     NTSTATUS status = STATUS_SUCCESS;
     ULONG count = 0;
     bool completed = false;
     std::vector<unsigned char> input, output;
+    std::function<void()> onSend;
     PBRB brb = nullptr;
     EVT_WDF_REQUEST_COMPLETION_ROUTINE* completion = nullptr;
     WDFCONTEXT completionContext = nullptr;
     alignas(std::max_align_t) unsigned char context[256]{};
 };
+using LP_PACKET_CONTEXT = Request::PacketContext;
+static LP_PACKET_CONTEXT* LpPacketContext(WDFREQUEST request) { return &request->packet; }
 struct _DEVICE_CONTEXT;
 using WDFDEVICE = _DEVICE_CONTEXT*;
 struct Queue { WDFDEVICE device; };
@@ -347,6 +351,8 @@ static std::atomic<unsigned> openCalls, closeCalls, transferCalls;
 static uintptr_t nextHandle = 1;
 static bool failClose, timeoutRead, failOpenAfterHandle, disconnectDuringOpen, cancelOpen, wrongFlush;
 static bool lateCloseSuccess;
+static NTSTATUS sendStatus = STATUS_SUCCESS;
+static ULONG sendSize = UINT32_MAX;
 static USHORT expectedMediaFlush = 200;
 static std::vector<L2CAP_CHANNEL_HANDLE> closedHandles;
 static std::mutex readMutex;
@@ -414,6 +420,11 @@ static NTSTATUS LpSubmitBrbSync(PDEVICE_CONTEXT ctx, PBRB brb, WDFREQUEST r)
         }
         if (timeoutRead) return STATUS_IO_TIMEOUT;
         brb->BrbL2caAclTransfer.BufferSize = 4;
+    } else {
+        assert(r && !r->completed && brb->BrbL2caAclTransfer.Buffer);
+        if (r->onSend) r->onSend();
+        if (sendSize != UINT32_MAX) brb->BrbL2caAclTransfer.BufferSize = sendSize;
+        return sendStatus;
     }
     return STATUS_SUCCESS;
 }
@@ -479,6 +490,8 @@ template<typename T> static void payload(Request& r, const T& value) {
     r.input.resize(sizeof(value)); std::memcpy(r.input.data(), &value, sizeof(value));
 }
 static void submit(PDEVICE_CONTEXT c, Request& r, ULONG code) {
+    if (code == IOCTL_LP_PLAYBACK_SEND || code == IOCTL_LP_PLAYBACK_RECEIVE)
+        LpPlaybackCaptureChannels(c, &r);
     LpEvtPlaybackIoctl(c->Playback.Queue, &r, r.output.size(), r.input.size(), code);
 }
 static void open(PDEVICE_CONTEXT c, ULONG channel) {
@@ -493,6 +506,61 @@ static void closeMedia(PDEVICE_CONTEXT c) {
     Request r; payload(r, LP_PLAYBACK_CLOSE_INPUT{2, 1});
     submit(c, r, IOCTL_LP_PLAYBACK_CLOSE);
     assert(r.status == STATUS_SUCCESS && r.count == 0 && !c->Playback.Channels[1].Handle);
+}
+static void signalingReplacement(PDEVICE_CONTEXT c) {
+    open(c, LP_PLAYBACK_SIGNALING);
+    auto& signal = c->Playback.Channels[LP_PLAYBACK_SIGNALING];
+    Request stale;
+    payload(stale, LP_PLAYBACK_SEND_INPUT{1, LP_PLAYBACK_SIGNALING});
+    stale.input.resize(12);
+    LpPlaybackCaptureChannels(c, &stale);
+    INDICATION_PARAMETERS event{signal.Handle, {{false}}};
+    LpPlaybackIndication(&signal, IndicationRemoteDisconnect, &event);
+    assert(event.Parameters.Disconnect.CloseNow && !signal.Handle && !c->Playback.WorkQueued);
+    open(c, LP_PLAYBACK_SIGNALING);
+    const auto transfers = transferCalls.load();
+    LpEvtPlaybackIoctl(c->Playback.Queue, &stale, 0, stale.input.size(), IOCTL_LP_PLAYBACK_SEND);
+    assert(stale.status == STATUS_DEVICE_NOT_CONNECTED && !stale.count && transferCalls == transfers);
+    Request close;
+    submit(c, close, IOCTL_LP_PLAYBACK_CLOSE);
+    assert(close.status == STATUS_SUCCESS);
+}
+static void sendCompletionContract(PDEVICE_CONTEXT c) {
+    struct Completion { NTSTATUS status; ULONG bytes; NTSTATUS expected; };
+    const Completion completions[] = {
+        {STATUS_UNSUCCESSFUL, 8, STATUS_UNSUCCESSFUL},
+        {STATUS_DEVICE_BUSY, 8, STATUS_DEVICE_BUSY},
+        {STATUS_IO_TIMEOUT, 8, STATUS_IO_TIMEOUT},
+        {STATUS_CANCELLED, 8, STATUS_CANCELLED},
+        {STATUS_SUCCESS, 0, STATUS_DATA_ERROR},
+        {STATUS_SUCCESS, 3, STATUS_DATA_ERROR},
+        {STATUS_SUCCESS, 9, STATUS_DATA_ERROR},
+        {STATUS_SUCCESS, 8, STATUS_SUCCESS},
+    };
+    for (ULONG channel : {LP_PLAYBACK_SIGNALING, LP_PLAYBACK_MEDIA}) {
+        for (const auto& completion : completions) {
+            sendStatus = completion.status;
+            sendSize = completion.bytes;
+            Request r; payload(r, LP_PLAYBACK_SEND_INPUT{1, channel});
+            r.input.insert(r.input.end(), {0x80, 0x60, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc});
+            const auto original = r.input;
+            const auto calls = transferCalls.load();
+            ULONG transferred = UINT32_MAX;
+            LpPlaybackCaptureChannels(c, &r);
+            auto status = LpPlaybackTransfer(c, channel, FALSE,
+                r.input.data() + sizeof(LP_PLAYBACK_SEND_INPUT), 8, 0, &transferred, &r, 0);
+            assert(status == completion.expected && !r.completed);
+            assert(transferred == (NT_SUCCESS(status) ? 8u : 0u));
+            assert(r.input == original && transferCalls == calls + 1);
+
+            // Send IOCTLs have no output bytes, including after a full transfer.
+            submit(c, r, IOCTL_LP_PLAYBACK_SEND);
+            assert(r.completed && r.status == completion.expected && r.count == 0);
+            assert(r.input == original && transferCalls == calls + 2);
+        }
+    }
+    sendStatus = STATUS_SUCCESS;
+    sendSize = UINT32_MAX;
 }
 static LP_PLAYBACK_MPM_OUTPUT mpmControl(PDEVICE_CONTEXT c, ULONG operation,
     ULONG flags = 0, ULONG ack = 0, NTSTATUS expected = STATUS_SUCCESS)
@@ -855,12 +923,20 @@ static void flushOptions(PDEVICE_CONTEXT c) {
     auto pending = std::async(std::launch::async, [&] { submit(c, read, IOCTL_LP_PLAYBACK_RECEIVE); });
     { std::unique_lock<std::mutex> lock(readMutex); assert(readChanged.wait_for(lock, std::chrono::seconds(2), [] {return readEntered;})); }
     auto closing = std::async(std::launch::async, [&] { closeMedia(c); });
-    assert(closing.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout);
+    // Wait for retirement, not just for the thread to have started.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    for (;;) {
+        { std::lock_guard<std::mutex> guard(c->state); if (!c->Playback.Channels[1].Connected) break; }
+        assert(std::chrono::steady_clock::now() < deadline);
+        std::this_thread::yield();
+    }
+    assert(closing.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout);
     Request send; payload(send, LP_PLAYBACK_SEND_INPUT{1, 0}); send.input.resize(12);
     submit(c, send, IOCTL_LP_PLAYBACK_SEND); assert(send.status == STATUS_SUCCESS);
     { std::lock_guard<std::mutex> lock(readMutex); releaseRead = true; readChanged.notify_all(); }
     pending.get(); closing.get(); blockRead = false;
-    assert(read.status == STATUS_SUCCESS && c->Playback.Channels[0].Handle == signaling);
+    assert(read.status == STATUS_DEVICE_NOT_CONNECTED && read.count == 0);
+    assert(c->Playback.Channels[0].Handle == signaling);
     Request close; submit(c, close, IOCTL_LP_PLAYBACK_CLOSE);
     assert(close.status == STATUS_SUCCESS && !c->Playback.Channels[0].Handle);
 }
@@ -903,6 +979,52 @@ static LP_PLAYBACK_STATUS_OUTPUT_V3 ownedStatus(PDEVICE_CONTEXT c)
     LP_PLAYBACK_STATUS_OUTPUT_V3 result; std::memcpy(&result, r.output.data(), sizeof(result));
     assert(result.Base.Version == LP_PLAYBACK_OWNED_VERSION);
     return result;
+}
+static void blockedMediaSend(PDEVICE_CONTEXT c)
+{
+    constexpr ULONGLONG token = 800;
+    listen(c, token);
+    openOwned(c, LP_PLAYBACK_SIGNALING, token);
+    openOwned(c, LP_PLAYBACK_MEDIA, token);
+    const auto handle = c->Playback.Channels[LP_PLAYBACK_MEDIA].Handle;
+    const auto transfers = transferCalls.load(), closes = closeCalls.load();
+    std::promise<void> entered, release;
+    auto started = entered.get_future(), released = release.get_future();
+    Request media;
+    payload(media, LP_PLAYBACK_OWNED_INPUT{3, LP_PLAYBACK_MEDIA, token});
+    media.input.resize(sizeof(LP_PLAYBACK_OWNED_INPUT) + 8);
+    media.onSend = [&] {
+        entered.set_value();
+        assert(released.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    };
+    auto pending = std::async(std::launch::async, [&] { submit(c, media, IOCTL_LP_PLAYBACK_SEND); });
+    assert(started.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    assert(ownedStatus(c).Base.MediaOpen);
+    auto closing = std::async(std::launch::async, [&] {
+        closeOwned(c, token, STATUS_SUCCESS, LP_PLAYBACK_MEDIA);
+    });
+
+    // CLOSE must retire the channel before draining its outstanding send.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < deadline && ownedStatus(c).Base.MediaOpen)
+        std::this_thread::yield();
+    const auto status = ownedStatus(c);
+    assert(!status.Base.MediaOpen && status.Base.SignalingOpen && status.Generation == token);
+    Request signal;
+    payload(signal, LP_PLAYBACK_OWNED_INPUT{3, LP_PLAYBACK_SIGNALING, token});
+    signal.input.resize(sizeof(LP_PLAYBACK_OWNED_INPUT) + 4);
+    submit(c, signal, IOCTL_LP_PLAYBACK_SEND);
+    assert(signal.completed && signal.status == STATUS_SUCCESS && !signal.count);
+    assert(closing.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout);
+    assert(closeCalls == closes && transferCalls == transfers + 2);
+
+    release.set_value();
+    assert(pending.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    assert(closing.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    pending.get(); closing.get();
+    assert(media.completed && media.status == STATUS_DEVICE_NOT_CONNECTED && !media.count);
+    assert(transferCalls == transfers + 2 && closeCalls == closes + 1 && closedHandles.back() == handle);
+    closeOwned(c, token);
 }
 static L2CAP_CHANNEL_HANDLE indicateIncoming(PDEVICE_CONTEXT c, BTH_ADDR address = 0,
     USHORT psm = 0x19)
@@ -988,6 +1110,23 @@ static void incomingAdoption(PDEVICE_CONTEXT c)
     assert(send.status == STATUS_SUCCESS && transferCalls == transfers + 1);
     closeOwned(c, token + 1, STATUS_CANCELLED);
     assert(closeCalls == closes && c->Playback.Channels[0].Handle == incoming && c->Playback.Channels[1].Connected);
+
+    // A flush change can replace the media channel without replacing its listener.
+    Request pending;
+    payload(pending, LP_PLAYBACK_OWNED_INPUT{3, LP_PLAYBACK_MEDIA, token});
+    pending.input.resize(sizeof(LP_PLAYBACK_OWNED_INPUT) + 4);
+    LpPlaybackCaptureChannels(c, &pending);
+    closeOwned(c, token, STATUS_SUCCESS, LP_PLAYBACK_MEDIA);
+    openOwned(c, LP_PLAYBACK_MEDIA, token);
+    LpEvtPlaybackIoctl(c->Playback.Queue, &pending, 0, pending.input.size(), IOCTL_LP_PLAYBACK_SEND);
+    assert(pending.status == STATUS_DEVICE_NOT_CONNECTED && !pending.count && transferCalls == transfers + 1);
+    Request fresh;
+    fresh.input = pending.input;
+    c->operation.lock();
+    auto packet = std::async(std::launch::async, [&] { submit(c, fresh, IOCTL_LP_PLAYBACK_SEND); });
+    assert(packet.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    c->operation.unlock(); packet.get();
+    assert(fresh.status == STATUS_SUCCESS && !fresh.count && transferCalls == transfers + 2);
     closeOwned(c, token);
     assert(!c->Playback.Channels[0].Handle && !c->Playback.Channels[1].Handle && !c->Playback.Server.Enabled);
 }
@@ -1139,6 +1278,7 @@ int main()
     submit(&c,oversize,IOCTL_LP_PLAYBACK_SEND); assert(oversize.status == STATUS_INVALID_BUFFER_SIZE && transferCalls == 0);
     Request send; payload(send,LP_PLAYBACK_SEND_INPUT{1,1}); send.input.resize(8+672);
     submit(&c,send,IOCTL_LP_PLAYBACK_SEND); assert(send.status == 0 && send.count == 0);
+    sendCompletionContract(&c);
     Request read; payload(read,LP_PLAYBACK_RECEIVE_INPUT{1,0,10000}); read.output.resize(8192);
     blockRead = true;
     auto pending = std::async(std::launch::async,[&] { submit(&c,read,IOCTL_LP_PLAYBACK_RECEIVE); });
@@ -1187,10 +1327,12 @@ int main()
     assert(p.Parameters.Disconnect.CloseNow && c.Playback.DisconnectWork->queued && !c.Playback.Channels[1].Connected);
     WdfWorkItemFlush(c.Playback.DisconnectWork);
     assert(!c.Playback.Channels[1].Handle && c.Playback.WorkQueued == 0);
+    signalingReplacement(&c);
     flushOptions(&c);
     mpmContract(&c);
     mpmCloseEnableRace(&c);
     incomingAdoption(&c);
+    blockedMediaSend(&c);
     incomingFailureAndTeardown(&c);
     incomingReservationAndGenerationRaces(&c);
     c.Stopping = 1; Request stopped; stopped.output.resize(28); submit(&c,stopped,IOCTL_LP_PLAYBACK_STATUS);

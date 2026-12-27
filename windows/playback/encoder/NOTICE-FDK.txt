@@ -1,5 +1,7 @@
 Third-Party Modified Version of the Fraunhofer FDK AAC Codec Library for Android
 NTPods, 2026-10-20: enabled existing 32-bit PCM paths and added a PCM-width ABI check.
+NTPods, 2026-12-26: adapted the LibrePods and AirPods Dongle quiet stereo
+thresholds, 8 kHz masking limits and single-line gain correction for fixed 256 kbps AAC-ELD.
 The complete modified source is included in FDK-AAC-source.zip.
 
 Original license:

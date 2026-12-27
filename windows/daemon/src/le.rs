@@ -14,21 +14,19 @@ use windows::Devices::Bluetooth::Advertisement::{
 use windows::Devices::Bluetooth::BluetoothAddressType;
 use windows::Foundation::TypedEventHandler;
 use windows::Storage::Streams::DataReader;
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 
 const APPLE_COMPANY_ID: u16 = 0x004C;
 /// Watch for Apple advertisements, calling `on_nearby` on each — but
 /// only scan while `should_scan()` is true. Blocks (keeps COM + the watcher
 /// alive), so run it on its own thread.
 pub fn watch_nearby(
-    on_nearby: impl Fn(u64, &[u8], Option<i16>, u64) + Send + Sync + 'static,
+    on_nearby: impl Fn(u64, &[u8], Option<i16>, u64, Option<u64>) + Send + Sync + 'static,
+    on_case: impl Fn(u64, i16, Option<u64>, bool) + Send + Sync + 'static,
     should_scan: impl Fn() -> bool + Send + 'static,
     clock: Instant,
 ) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
-    let watcher = match setup(on_nearby, clock) {
+    crate::volume::init();
+    let watcher = match setup(on_nearby, on_case, clock) {
         Ok(w) => w,
         Err(_) => return,
     };
@@ -60,7 +58,8 @@ fn scan_action(
 }
 
 fn setup(
-    on_nearby: impl Fn(u64, &[u8], Option<i16>, u64) + Send + Sync + 'static,
+    on_nearby: impl Fn(u64, &[u8], Option<i16>, u64, Option<u64>) + Send + Sync + 'static,
+    on_case: impl Fn(u64, i16, Option<u64>, bool) + Send + Sync + 'static,
     clock: Instant,
 ) -> windows::core::Result<BluetoothLEAdvertisementWatcher> {
     let watcher = BluetoothLEAdvertisementWatcher::new()?;
@@ -69,7 +68,17 @@ fn setup(
         move |_s: &Option<BluetoothLEAdvertisementWatcher>,
               args: &Option<BluetoothLEAdvertisementReceivedEventArgs>| {
             if let Some(args) = args.as_ref() {
-                read_apple_data(args, &on_nearby, &clock);
+                match args.BluetoothAddressType().ok() {
+                    Some(BluetoothAddressType::Random) => read_apple_data(args, &on_nearby, &clock),
+                    Some(BluetoothAddressType::Public) => {
+                        if let Some((address, rssi)) = read_case_beacon(args) {
+                            let connectable = args.IsConnectable().unwrap_or(false)
+                                && !args.IsScanResponse().unwrap_or(true);
+                            on_case(address, rssi, received_at(args), connectable);
+                        }
+                    }
+                    _ => {}
+                }
             }
             Ok(())
         },
@@ -78,14 +87,37 @@ fn setup(
     Ok(watcher)
 }
 
+// WinRT timestamps count 100 ns units since 1601. A delayed callback must
+// never make a queued advertisement eligible for a new connection.
+fn received_at(args: &BluetoothLEAdvertisementReceivedEventArgs) -> Option<u64> {
+    let ticks = u64::try_from(args.Timestamp().ok()?.UniversalTime).ok()?;
+    (ticks / 10_000).checked_sub(11_644_473_600_000)
+}
+
+// Setup service data has no pairing, lid or battery authority.
+fn read_case_beacon(args: &BluetoothLEAdvertisementReceivedEventArgs) -> Option<(u64, i16)> {
+    let adv = args.Advertisement().ok()?;
+    let sections = adv.GetSectionsByType(0x16).ok()?;
+    if sections.Size().ok()? != 1 {
+        return None;
+    }
+    let data = sections.GetAt(0).ok()?.Data().ok()?;
+    let mut bytes = [0; 23];
+    if data.Length().ok()? != bytes.len() as u32 {
+        return None;
+    }
+    DataReader::FromBuffer(&data).ok()?.ReadBytes(&mut bytes).ok()?;
+    if !crate::case_group::setup_beacon(&bytes) {
+        return None;
+    }
+    Some((args.BluetoothAddress().ok()?, args.RawSignalStrengthInDBm().ok()?))
+}
+
 fn read_apple_data(
     args: &BluetoothLEAdvertisementReceivedEventArgs,
-    on_nearby: &impl Fn(u64, &[u8], Option<i16>, u64),
+    on_nearby: &impl Fn(u64, &[u8], Option<i16>, u64, Option<u64>),
     clock: &Instant,
 ) {
-    if args.BluetoothAddressType().ok() != Some(BluetoothAddressType::Random) {
-        return;
-    }
     let Ok(address) = args.BluetoothAddress() else {
         return;
     };
@@ -114,6 +146,7 @@ fn read_apple_data(
                         &bytes,
                         args.RawSignalStrengthInDBm().ok(),
                         clock.elapsed().as_millis() as u64,
+                        received_at(args),
                     );
                 }
             }

@@ -2,8 +2,7 @@
 <UserControl x:Class="NTPods.WinUI.Controls.NearbyCaseCard"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-    <Expander x:Name="Panel" Style="{StaticResource GroupExpander}"
-              Header="{Binding [NearbyCase_Title], Source={StaticResource Loc}}" Collapsed="Panel_Collapsed">
+    <Border Style="{StaticResource Card}">
         <StackPanel Spacing="16">
             <TextBlock Text="{Binding [NearbyCase_Description], Source={StaticResource Loc}}"
                        FontSize="13" TextWrapping="Wrap" Foreground="{ThemeResource AppleSecondaryBrush}" />
@@ -14,19 +13,19 @@
                 <StackPanel Spacing="4">
                     <TextBlock Text="{Binding [NearbyCase_Protocol], Source={StaticResource Loc}}"
                                FontSize="13" TextWrapping="Wrap" Foreground="{ThemeResource AppleSecondaryBrush}" />
-                    <TextBlock x:Name="ProtocolValue" FontSize="16" TextWrapping="Wrap" />
+                    <TextBlock x:Name="ProtocolValue" FontSize="14" TextWrapping="Wrap" />
                 </StackPanel>
                 <Border Style="{StaticResource InsetDivider}" Margin="0" />
                 <StackPanel Spacing="4">
                     <TextBlock Text="{Binding [NearbyCase_Firmware], Source={StaticResource Loc}}"
                                FontSize="13" TextWrapping="Wrap" Foreground="{ThemeResource AppleSecondaryBrush}" />
-                    <TextBlock x:Name="FirmwareValue" FontSize="16" TextWrapping="Wrap" />
+                    <TextBlock x:Name="FirmwareValue" FontSize="14" TextWrapping="Wrap" />
                 </StackPanel>
                 <Border Style="{StaticResource InsetDivider}" Margin="0" />
                 <StackPanel Spacing="4">
                     <TextBlock Text="{Binding [NearbyCase_Capabilities], Source={StaticResource Loc}}"
                                FontSize="13" TextWrapping="Wrap" Foreground="{ThemeResource AppleSecondaryBrush}" />
-                    <TextBlock x:Name="CapabilitiesValue" FontSize="16" TextWrapping="Wrap" />
+                    <TextBlock x:Name="CapabilitiesValue" FontSize="14" TextWrapping="Wrap" />
                 </StackPanel>
                 <TextBlock Text="{Binding [NearbyCase_NearbyOnly], Source={StaticResource Loc}}"
                            FontSize="13" TextWrapping="Wrap" Foreground="{ThemeResource AppleSecondaryBrush}" />
@@ -34,5 +33,5 @@
             <TextBlock x:Name="ErrorText" FontSize="13" TextWrapping="Wrap" Visibility="Collapsed"
                        Foreground="{ThemeResource SystemFillColorCriticalBrush}" AutomationProperties.LiveSetting="Polite" />
         </StackPanel>
-    </Expander>
+    </Border>
 </UserControl>

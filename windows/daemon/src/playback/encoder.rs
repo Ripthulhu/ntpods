@@ -1,5 +1,5 @@
 use super::{codec::Mode, pcm::SampleFormat, protocol::invalid, scheduling::AudioScheduling};
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -10,6 +10,7 @@ use std::time::Duration;
 pub struct Encoder {
     child: Child,
     input: Option<SyncSender<Vec<u8>>>,
+    write_error: Receiver<io::Error>,
     output: Receiver<io::Result<Vec<u8>>>,
     threads: Vec<JoinHandle<()>>,
     pcm_bytes: usize,
@@ -61,7 +62,15 @@ fn maximum_au(mode: Mode, bitrate: u32) -> io::Result<usize> {
         return Err(invalid("Unsupported playback bitrate"));
     }
     Ok(match mode {
-        Mode::Aac => bitrate as usize * 1024 / (48000 * 8) - 8,
+        Mode::Aac => {
+            // LATM uses 45 fixed bits, one final length byte and one byte per full 255 AU bytes.
+            let budget = bitrate as usize * mode.frame_samples() / (48_000 * 8);
+            let mut limit = budget - 7;
+            while limit + 7 + limit / 255 > budget {
+                limit -= 1;
+            }
+            limit
+        }
         Mode::Eld => (bitrate as usize).div_ceil(800) + 1,
     })
 }
@@ -106,6 +115,38 @@ fn worker_pcm(format: SampleFormat, pcm: Vec<u8>) -> io::Result<Vec<u8>> {
         }
     }
     Ok(pcm)
+}
+
+fn write_frames(
+    mut stdin: impl Write,
+    pending: Receiver<Vec<u8>>,
+    failed: SyncSender<io::Error>,
+    consumer: thread::Thread,
+) {
+    while let Ok(pcm) = pending.recv() {
+        if let Err(error) = stdin.write_all(&pcm).and_then(|_| stdin.flush()) {
+            // The child can close its input while keeping stdout open.
+            let _ = failed.try_send(error);
+            consumer.unpark();
+            break;
+        }
+    }
+}
+
+fn read_frame(stdout: &mut impl Read, maximum: usize) -> io::Result<Vec<u8>> {
+    let mut length = [0; 2];
+    stdout.read_exact(&mut length)?;
+    let size = u16::from_le_bytes(length) as usize;
+    if size == 0 || size > maximum {
+        return Err(invalid("Invalid encoder frame length"));
+    }
+    let mut frame = vec![0; size];
+    stdout.read_exact(&mut frame)?;
+    Ok(frame)
+}
+
+fn encoder_exited() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "Playback encoder exited")
 }
 
 impl Encoder {
@@ -185,46 +226,51 @@ impl Encoder {
             .stderr(Stdio::null())
             .spawn()?;
         let mut stdin = child.stdin.take().unwrap();
-        let mut stdout = child.stdout.take().unwrap();
-        let (input, pending) = mpsc::sync_channel::<Vec<u8>>(2);
+        // Both workers flush the length and payload together. A single pipe
+        // read can cover the whole unit without waiting for the next one.
+        let mut stdout = BufReader::with_capacity(maximum + 2, child.stdout.take().unwrap());
+        let (input, pending) = mpsc::sync_channel::<Vec<u8>>(super::timing::ENCODER_INPUT_CAPACITY);
+        let (failed, write_error) = mpsc::sync_channel(1);
         let (result, output) = mpsc::sync_channel(12);
         let (ready_tx, ready) = mpsc::sync_channel(1);
-        let writer = thread::spawn(move || {
+        // Own the child before either thread starts so a failed spawn runs Drop.
+        let mut encoder = Self {
+            child,
+            input: Some(input),
+            write_error,
+            output,
+            threads: Vec::with_capacity(2),
+            pcm_bytes: mode.frame_samples() * format.frame_bytes(),
+            format,
+            config: Vec::new(),
+        };
+        let consumer = thread::current();
+        let writer_consumer = consumer.clone();
+        let preamble_error = ready_tx.clone();
+        let writer = thread::Builder::new().spawn(move || {
             let _scheduling = AudioScheduling::acquire();
-            if float_worker
-                && stdin
+            if float_worker {
+                if let Err(error) = stdin
                     .write_all(&float_preamble(mode))
                     .and_then(|_| stdin.flush())
-                    .is_err()
-            {
-                return;
-            }
-            while let Ok(pcm) = pending.recv() {
-                if stdin.write_all(&pcm).and_then(|_| stdin.flush()).is_err() {
-                    break;
+                {
+                    let _ = preamble_error.try_send(Err(error));
+                    return;
                 }
             }
-        });
-        let consumer = thread::current();
-        let reader = thread::spawn(move || {
+            drop(preamble_error);
+            write_frames(stdin, pending, failed, writer_consumer);
+        })?;
+        encoder.threads.push(writer);
+        let reader = thread::Builder::new().spawn(move || {
             let _scheduling = AudioScheduling::acquire();
             let header = read_header(&mut stdout, mode);
             let success = header.is_ok();
-            if ready_tx.send(header).is_err() || !success {
+            if ready_tx.try_send(header).is_err() || !success {
                 return;
             }
             loop {
-                let frame = (|| {
-                    let mut length = [0; 2];
-                    stdout.read_exact(&mut length)?;
-                    let size = u16::from_le_bytes(length) as usize;
-                    if size == 0 || size > maximum {
-                        return Err(invalid("Oversized encoder frame"));
-                    }
-                    let mut frame = vec![0; size];
-                    stdout.read_exact(&mut frame)?;
-                    Ok(frame)
-                })();
+                let frame = read_frame(&mut stdout, maximum);
                 let success = frame.is_ok();
                 let published = result.try_send(frame).is_ok();
                 // Retain a wake token if output arrives before playback parks.
@@ -233,19 +279,18 @@ impl Encoder {
                     break;
                 }
             }
-        });
-        let mut encoder = Self {
-            child,
-            input: Some(input),
-            output,
-            threads: vec![writer, reader],
-            pcm_bytes: mode.frame_samples() * format.frame_bytes(),
-            format,
-            config: Vec::new(),
+        })?;
+        encoder.threads.push(reader);
+        encoder.config = match ready.recv_timeout(Duration::from_secs(3)) {
+            Ok(config) => config?,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Playback encoder did not start",
+                ));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(encoder_exited()),
         };
-        encoder.config = ready.recv_timeout(Duration::from_secs(3)).map_err(|_| {
-            io::Error::new(io::ErrorKind::TimedOut, "Playback encoder did not start")
-        })??;
         Ok(encoder)
     }
 
@@ -264,11 +309,12 @@ impl Encoder {
     pub fn read(&self) -> io::Result<Option<Vec<u8>>> {
         match self.output.try_recv() {
             Ok(frame) => frame.map(Some),
-            Err(TryRecvError::Empty) => Ok(None),
-            Err(TryRecvError::Disconnected) => Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "Playback encoder exited",
-            )),
+            Err(TryRecvError::Empty) => match self.write_error.try_recv() {
+                Ok(error) => Err(error),
+                Err(TryRecvError::Empty) => Ok(None),
+                Err(TryRecvError::Disconnected) => Err(encoder_exited()),
+            },
+            Err(TryRecvError::Disconnected) => Err(encoder_exited()),
         }
     }
 }
@@ -296,6 +342,60 @@ mod tests {
             .iter()
             .flat_map(|sample| sample.to_le_bytes())
             .collect()
+    }
+
+    #[test]
+    fn input_failure_wakes_playback_without_an_output_event() {
+        let (input, pending) = mpsc::sync_channel(2);
+        let (failed, write_error) = mpsc::sync_channel(1);
+        let consumer = thread::current();
+        thread::park_timeout(Duration::ZERO);
+        let writer = thread::spawn(move || {
+            let mut pipe = [0; 4];
+            write_frames(&mut pipe[..], pending, failed, consumer);
+            pipe
+        });
+        input.send(vec![1, 2, 3, 4]).unwrap();
+        input.send(vec![5, 6, 7, 8]).unwrap();
+        let start = Instant::now();
+        let error = loop {
+            thread::park_timeout(Duration::from_secs(3));
+            assert!(start.elapsed() < Duration::from_secs(2));
+            if let Ok(error) = write_error.try_recv() {
+                break error;
+            }
+        };
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        assert_eq!(writer.join().unwrap(), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn buffered_units_keep_boundaries_across_split_and_combined_reads() {
+        let bytes = [3, 0, 1, 2, 3, 1, 0, 4];
+        for split in 0..=bytes.len() {
+            let (first, rest) = bytes.split_at(split);
+            let mut pipe = BufReader::with_capacity(8, first.chain(rest));
+            assert_eq!(read_frame(&mut pipe, 6).unwrap(), [1, 2, 3]);
+            assert_eq!(read_frame(&mut pipe, 6).unwrap(), [4]);
+            assert_eq!(
+                read_frame(&mut pipe, 6).unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        }
+        for end in 0..5 {
+            assert_eq!(
+                read_frame(&mut &bytes[..end], 3).unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        }
+        for size in [0u16, 4, u16::MAX] {
+            assert_eq!(
+                read_frame(&mut &size.to_le_bytes()[..], 3)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
     }
 
     #[test]
@@ -363,13 +463,31 @@ mod tests {
         for size in 0..header.len() {
             assert!(read_header(&mut &header[..size], Mode::Aac).is_err());
         }
-        assert_eq!(maximum_au(Mode::Aac, 96000).unwrap(), 248);
-        assert_eq!(maximum_au(Mode::Aac, 512000).unwrap(), 1357);
+        assert_eq!(maximum_au(Mode::Aac, 96000).unwrap(), 249);
+        assert_eq!(maximum_au(Mode::Aac, 256000).unwrap(), 673);
+        assert_eq!(maximum_au(Mode::Aac, 512000).unwrap(), 1353);
         assert_eq!(maximum_au(Mode::Eld, 128000).unwrap(), 161);
         assert_eq!(maximum_au(Mode::Eld, 129000).unwrap(), 163);
         assert_eq!(maximum_au(Mode::Eld, 256000).unwrap(), 321);
         assert!(maximum_au(Mode::Aac, 95999).is_err());
         assert!(maximum_au(Mode::Eld, 257000).is_err());
+    }
+
+    #[test]
+    fn aac_limit_fills_the_latm_budget_at_every_rate() {
+        let mut packetizer = super::super::aac_protocol::Packetizer::new(&[0x11, 0x90]).unwrap();
+        for kbps in 96..=512 {
+            let bitrate = kbps * 1000;
+            let limit = maximum_au(Mode::Aac, bitrate).unwrap();
+            let budget = bitrate as usize * 1024 / (48_000 * 8);
+            for mtu in [48, 2048] {
+                for size in [limit, limit + 1] {
+                    let packets = packetizer.packets(&vec![0; size], 0, mtu).unwrap();
+                    let latm: usize = packets.iter().map(|packet| packet.len() - 12).sum();
+                    assert_eq!(latm <= budget, size == limit, "{kbps} kbps, {size} bytes");
+                }
+            }
+        }
     }
 
     #[test]
@@ -462,9 +580,10 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the local FDK worker via NTPODS_ELD_ENCODER_TEST_PATH"]
+    #[ignore = "requires NTPODS_AAC_ENCODER_TEST_PATH and NTPODS_ELD_ENCODER_TEST_PATH"]
     fn streams_real_worker_and_drops_it() {
         for mode in [Mode::Aac, Mode::Eld] {
+            tail_carries_the_last_burst_and_resume_starts_clean(mode);
             stream_and_drop(mode, false, SampleFormat::S16, None);
             stream_and_drop(mode, false, SampleFormat::Float32, None);
             drop_with_blocked_pipes(mode);
@@ -472,6 +591,83 @@ mod tests {
         }
         stream_and_drop(Mode::Eld, true, SampleFormat::S16, None);
         stream_and_drop(Mode::Eld, true, SampleFormat::Float32, None);
+    }
+
+    fn tail_carries_the_last_burst_and_resume_starts_clean(mode: Mode) {
+        use super::super::{LinkBudget, PcmTail};
+        let (variable, lookahead) = match mode {
+            Mode::Aac => ("NTPODS_AAC_ENCODER_TEST_PATH", 1),
+            Mode::Eld => ("NTPODS_ELD_ENCODER_TEST_PATH", 0),
+        };
+        let path = std::path::PathBuf::from(std::env::var_os(variable).expect(variable));
+        // ELD's fixed-rate output has the same length for silence and a burst.
+        let open = || Encoder::start_at(&path, mode, 256_000, mode == Mode::Eld);
+        let mut encoder = open().unwrap();
+        let mut link = LinkBudget::new(false, None);
+        let mut fresh = true;
+        let mut runs = Vec::new();
+        for burst in [true, false] {
+            link.prepare_encoder(
+                mode,
+                256_000,
+                mode == Mode::Eld,
+                std::mem::take(&mut fresh),
+                || panic!("disabled link policy queried Wi-Fi"),
+                |_| {
+                    encoder = open()?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            let receive = || {
+                encoder
+                    .output
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("Encoder did not release a pending unit")
+                    .unwrap()
+            };
+            let mut units = Vec::new();
+            let mut outstanding = 0;
+            // Six frames including the startup primer. Only the last 3 ms
+            // contain a signal. Resume with identical timing and pure silence.
+            for block in 0..6 {
+                let mut pcm = vec![0; encoder.pcm_bytes];
+                if burst && block == 5 {
+                    let start = (mode.frame_samples() - 144) * 4;
+                    for (n, pair) in pcm[start..].chunks_exact_mut(4).enumerate() {
+                        let phase = std::f64::consts::TAU * n as f64 / 48.0;
+                        let value = ((12_000.0 * phase.sin()) as i16).to_le_bytes();
+                        pair[..2].copy_from_slice(&value);
+                        pair[2..].copy_from_slice(&value);
+                    }
+                }
+                encoder.write(pcm).unwrap();
+                outstanding += 1;
+                // Stop with an output still queued on the first run.
+                if outstanding == lookahead + 1 && !(burst && block == 5) {
+                    units.push(receive());
+                    outstanding -= 1;
+                }
+            }
+            let mut tail = PcmTail::new(mode, 1, Instant::now());
+            while !tail.complete(false, outstanding, 0) {
+                if tail.pad(outstanding, 0) {
+                    encoder.write(vec![0; encoder.pcm_bytes]).unwrap();
+                    outstanding += 1;
+                }
+                assert_eq!(outstanding, lookahead + 1);
+                assert!(!tail.complete(false, outstanding, 0));
+                units.push(receive());
+                outstanding -= 1;
+                assert!(units.len() <= 7);
+            }
+            assert_eq!(units.len(), 7);
+            assert!(encoder.read().unwrap().is_none());
+            runs.push(units);
+        }
+        assert_eq!(&runs[0][..5], &runs[1][..5]);
+        // Comparing the delayed AU with silence avoids pinning exact bytes.
+        assert!(runs[0][6].len() > 10 * runs[1][6].len());
     }
 
     #[test]

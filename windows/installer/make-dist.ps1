@@ -1,13 +1,13 @@
 <#
     Assemble installer scripts, current binaries and catalog-matched drivers.
     Build all components first from the repository root:
-        .\windows\build.ps1
+        .\windows\build.ps1 -Version 0.3.0
 
     WinUI requires Visual Studio MSBuild for its PRI resource index. If Publish
     omits the index, this script copies it from the adjacent Build output.
     Missing installer inputs fail the build.
 
-    Usage: .\make-dist.ps1 -DriverPackages <dir> [-Out <path>]
+    Usage: .\make-dist.ps1 -DriverPackages <dir> -SpatialDir <dir> [-Out <path>]
                [-DaemonExe <exe>] [-WinUIDir <dir>]
 #>
 [CmdletBinding()]
@@ -20,11 +20,13 @@ param(
     # CI passes its plain Build output instead.
     [string]$WinUIDir,
     # Generated from current source, with fresh catalogs. Never use committed prebuilts.
-    [Parameter(Mandatory)][string]$DriverPackages
+    [Parameter(Mandatory)][string]$DriverPackages,
+    [Parameter(Mandatory)][string]$SpatialDir
 )
 
 $ErrorActionPreference = 'Stop'
 $installer = $PSScriptRoot
+. (Join-Path $installer 'app-transaction.ps1')
 $win       = Split-Path -Parent $installer
 $repo      = Split-Path -Parent $win
 $winuiOut  = Join-Path $win 'winui\NTPods.WinUI\bin\x64\Release\net10.0-windows10.0.19041.0\win-x64'
@@ -34,6 +36,11 @@ if (-not $WinUIDir)  { $WinUIDir  = Join-Path $winuiOut 'publish' }
 $resolve = { param($p) $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($p) }
 $Out = & $resolve $Out; $DaemonExe = & $resolve $DaemonExe; $WinUIDir = & $resolve $WinUIDir
 $DriverPackages = (Resolve-Path -LiteralPath $DriverPackages).Path
+$SpatialDir = (Resolve-Path -LiteralPath $SpatialDir).ProviderPath.TrimEnd('\')
+if ($SpatialDir -ieq $Out.TrimEnd('\') -or $SpatialDir.StartsWith($Out.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Build the spatial runtime outside the distribution folder.'
+}
+Assert-NTPodsSpatialDirectory $SpatialDir
 
 foreach ($p in @($DaemonExe, (Join-Path $WinUIDir 'ntpods-winui.exe'))) {
     if (-not (Test-Path $p)) { throw "Not built yet: $p`nSee the header of this script for the build commands." }
@@ -47,10 +54,13 @@ if ((Test-Path -LiteralPath $Out) -and (Get-ChildItem -LiteralPath $Out -Force |
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 if ((Get-Item -LiteralPath $Out -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'The distribution directory cannot be a reparse point.' }
 Set-Content -LiteralPath (Join-Path $Out '.ntpods-dist') -Value 'NTPods generated distribution' -Encoding ASCII
-foreach ($sub in 'driver', 'driver-mic-acx', 'driver-audio', 'tools', 'winui', 'licenses') {
+foreach ($sub in 'driver', 'driver-mic-acx', 'driver-audio', 'tools', 'winui', 'licenses', 'spatial') {
     $d = Join-Path $Out $sub
     if (-not [IO.Path]::GetFullPath($d).StartsWith($Out.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'Output path escapes the distribution directory.' }
-    if (Test-Path $d) { Remove-Item -LiteralPath $d -Recurse -Force }
+    if (Test-Path -LiteralPath $d) {
+        if ((Get-Item -LiteralPath $d -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Distribution subdirectory is a reparse point: $d" }
+        Remove-Item -LiteralPath $d -Recurse -Force
+    }
     New-Item -ItemType Directory -Force -Path $d | Out-Null
 }
 # Remove obsolete files from reused distribution folders.
@@ -100,6 +110,15 @@ Copy-Item (Join-Path $win 'daemon\vendor\ffmpeg\bin\*.dll') $Out -Force
 foreach ($file in 'ntpods-eld-encoder.exe', 'ntpods-fdk-q31.dll') {
     Copy-Item -LiteralPath (Join-Path $win "playback\encoder\build\Release\$file") -Destination $Out -Force
 }
+foreach ($name in Get-NTPodsSpatialFiles) {
+    $source = Join-Path $SpatialDir $name
+    $dest = Join-Path $Out "spatial\$name"
+    Copy-NTPodsAppEntry $source $dest
+    if ((Get-FileHash -LiteralPath $source).Hash -ne (Get-FileHash -LiteralPath $dest).Hash) {
+        throw "The packaged spatial file differs from its source: $name"
+    }
+}
+Assert-NTPodsSpatialDirectory (Join-Path $Out 'spatial')
 
 # WinUI requires its complete self-contained output folder.
 Copy-Item (Join-Path $WinUIDir '*') (Join-Path $Out 'winui') -Recurse -Force
@@ -140,7 +159,7 @@ foreach ($pkg in @(@('driver\NTPodsAAP.inf', 'driver\ntpodsaap.cat'),
 }
 
 # These binaries must run without the Visual C++ redistributable.
-foreach ($binary in 'ntpodsd.exe', 'ntpods-aac-encoder.exe', 'ntpods-eld-encoder.exe', 'ntpods-fdk-q31.dll', 'tools\audio-binding.exe') {
+foreach ($binary in 'ntpodsd.exe', 'ntpods-aac-encoder.exe', 'ntpods-eld-encoder.exe', 'ntpods-fdk-q31.dll', 'tools\audio-binding.exe', 'spatial\ntpods_spatial.dll', 'spatial\phonon.dll') {
     $bytes = [IO.File]::ReadAllBytes((Join-Path $Out $binary))
     $text = [Text.Encoding]::ASCII.GetString($bytes)
     foreach ($dll in 'VCRUNTIME140.dll', 'VCRUNTIME140_1.dll', 'MSVCP140.dll') {

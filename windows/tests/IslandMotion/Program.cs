@@ -1,4 +1,5 @@
 using NTPods.WinUI.Popup;
+using NTPods.WinUI.Services;
 
 static void Check(bool condition, string message)
 {
@@ -8,6 +9,9 @@ static void Check(bool condition, string message)
 var motion = new IslandMotion();
 Check(motion.PayloadOffset == 34, "The closed capsule must keep its payload below the 34-DIP clip.");
 motion.Show(0, true);
+motion.Advance(64);
+Check(motion.WidthExpansion == 1 && motion.Expansion is > 0 and < 1,
+    "The island establishes the full header width as the battery panel unfolds.");
 motion.Advance(80);
 double interrupted = motion.Expansion;
 motion.Show(80, true);
@@ -31,7 +35,7 @@ Check(motion.Expansion == 1, "Interrupted dismissal must reopen fully.");
 motion.Advance(11500);
 motion.Advance(11720);
 Check(!motion.Visible && motion.Expansion == 0, "Dismissal must finish and release the timer.");
-Check(motion.PayloadOffset == 34, "Completed dismissal must move the payload below the closed clip again.");
+Check(motion.PayloadOffset == 34 && motion.WidthExpansion == 0, "Dismissal resets both axes.");
 
 motion.Show(12000, false);
 Check(motion.Visible && motion.Expansion == 1 && !motion.Animating, "Reduced motion must show all content immediately.");
@@ -41,6 +45,16 @@ Check(!motion.Visible, "Reduced motion must dismiss without a spatial animation.
 motion.Show(17000, true);
 motion.Hide();
 Check(!motion.Visible && motion.Expansion == 0, "Explicit hide must clear the transition.");
+var interruptedOpen = new IslandMotion();
+interruptedOpen.Show(0, true);
+interruptedOpen.Advance(32);
+interruptedOpen.Dismiss(32, true);
+interruptedOpen.Advance(36);
+double halfway = interruptedOpen.WidthExpansion;
+interruptedOpen.Show(36, true);
+Check(halfway is > 0 and < 1 && interruptedOpen.WidthExpansion == halfway, "Early reversal preserves width.");
+interruptedOpen.SetAnimationsEnabled(37, false);
+Check(interruptedOpen.WidthExpansion == 1 && !interruptedOpen.Animating, "Reduced motion also settles width.");
 
 motion.Show(18000, true);
 motion.SetAnimationsEnabled(18080, false);
@@ -103,25 +117,47 @@ for (int t = 0; t <= 320; t += 10)
     previous = motion.Expansion;
 }
 var gauge = new IslandGaugeMotion();
-gauge.Set(80, 0, true);
-gauge.Advance(100);
-double midway = gauge.Value;
-gauge.Set(80, 100, true);
-gauge.Advance(280);
+gauge.Set(60, 0, true, "first");
+Check(gauge.Value == 60 && !gauge.Animating, "The first reading must appear without a sweep from zero.");
+gauge.Set(80, 10, true, "first");
+gauge.Set(80, 100, true, "FIRST");
+Check(gauge.Value is > 60 and < 80, "A change in device ID casing must not reset the ring.");
+gauge.Advance(290);
 Check(gauge.Value == 80 && !gauge.Animating, "Repeated reports must not restart the battery animation.");
-gauge.Set(40, 300, true);
+gauge.Set(40, 300, true, "first");
 gauge.Advance(400);
-midway = gauge.Value;
-gauge.Set(100, 400, true);
+double midway = gauge.Value;
+gauge.Set(100, 400, true, "first");
 Check(gauge.Value == midway, "A changed battery target must continue from the displayed position.");
 gauge.Advance(680);
 Check(gauge.Value == 100 && !gauge.Animating, "The ring must settle on the latest battery target.");
-gauge.Set(0, 700, false);
+gauge.Set(0, 700, false, "first");
 Check(gauge.Value == 0 && !gauge.Animating, "An empty battery remains valid with reduced motion.");
-gauge.Set(50, 800, true);
+gauge.Set(50, 800, true, "first");
 gauge.Advance(900);
-gauge.Set(null, 900, true);
+Check(gauge.Value is > 0 and < 50, "A real zero percent reading is a valid animation start.");
+gauge.Set(null, 900, true, "first");
 Check(gauge.Value == 0 && !gauge.Animating, "An absent reading must clear the old ring immediately.");
+gauge.Set(75, 920, true, "first");
+Check(gauge.Value == 75 && !gauge.Animating, "A restored reading must start at its reported level.");
+gauge.Set(20, 930, true, "first");
+gauge.Advance(990);
+gauge.Set(95, 990, true, "second");
+Check(gauge.Value == 95 && !gauge.Animating, "The next pair must never inherit an in-flight reading.");
+gauge.Set(50, 1000, true, "second", headphone: true);
+Check(gauge.Value == 50 && !gauge.Animating, "A headphone must not inherit the left bud's ring.");
+gauge.Set(20, 1010, true, "second", headphone: true);
+gauge.Advance(1090);
+double outgoing = gauge.Value;
+gauge.Freeze();
+gauge.Advance(1210);
+Check(outgoing is > 20 and < 50 && gauge.Value == outgoing && !gauge.Animating,
+    "The outgoing ring must stay fixed during dismissal.");
+gauge.Set(20, 1210, true, "second", headphone: true);
+Check(gauge.Value == outgoing && gauge.Animating,
+    "Reversing dismissal must resume even an unchanged target from the frozen frame.");
+gauge.Advance(1490);
+Check(gauge.Value == 20 && !gauge.Animating, "The reopened ring must settle after 280 ms.");
 Console.WriteLine("Battery ring motion checks passed.");
 
 foreach (int refreshRate in new[] { 60, 120, 144, 240 })
@@ -282,3 +318,50 @@ Check(pinned.Visible, "Completing the request must start a fresh reading interva
 pinned.Advance(14000);
 Check(!pinned.Visible, "Reduced motion must dismiss after the fresh interval.");
 Console.WriteLine("Connect action and hold checks passed.");
+
+foreach (double scale in new[] { 1, 1.25, 1.5, 1.75, 2, 2.25, 2.5, 3, 4, 137 / 96d })
+{
+    var island = WindowSizing.Popup(scale, 420, -2560, 2560);
+    Check(island.WidthDip == 420 && island.Width == Math.Ceiling(420 * scale),
+        "The island must fit the full logical width without cropping a fractional pixel.");
+    Check(Math.Abs(island.X + island.Width / 2d + 1280) <= 0.5 && island.Inset == Math.Round(16 * scale),
+        "The island must center within a monitor's work area at the scaled top inset.");
+    var card = WindowSizing.Popup(scale, 400, 40, 800);
+    Check(card.WidthDip <= 400 && card.Width >= card.WidthDip * scale - 1e-6 &&
+        card.X >= 40 + card.Inset && card.X + card.Width <= 840 - card.Inset,
+        "Pairing must shrink to leave room for both side margins on a narrow display.");
+}
+Check(WindowSizing.Fit(200, 80, 820, 880, 0, 0, 1366, 728) == (200, 0, 820, 728),
+    "A shorter screen must keep the entire initial window above the taskbar.");
+Check(WindowSizing.Fit(200, 80, 820, 880, 0, 0, 1920, 1040) == (200, 80, 820, 880),
+    "The physical launch size must stay unchanged when it already fits.");
+Check(WindowSizing.Fit(-70, -980, 856, 1119, -1920, -1040, 1920, 1040) == (-856, -1040, 856, 1040),
+    "A scaled minimum near the edge must fit the selected display on both axes.");
+Check(TrayMenuLayout.Fit(-2, 800, 520, 840, -1920, -160, 1920, 1000) == (-520, -40, 520, 840),
+    "The menu must stay on the pointer's display even at the last pixel before a monitor boundary.");
+
+var dpiMotion = new IslandMotion();
+dpiMotion.SetHeight(176, 0, false);
+dpiMotion.Show(0, true);
+dpiMotion.Advance(320);
+dpiMotion.SetHeight(224, 800, true);
+dpiMotion.SetHeight(448, 840, false);
+Check(dpiMotion.Height == 448 && !dpiMotion.Resizing && dpiMotion.DismissDelay(840) == 3480,
+    "Changing DPI mid-resize must replace the old pixel height without extending the hold.");
+dpiMotion.Pin(true, 880);
+dpiMotion.SetHeight(224, 5600, false);
+dpiMotion.Advance(6200);
+Check(dpiMotion.Visible && dpiMotion.Pinned && dpiMotion.Height == 224 && !dpiMotion.Animating,
+    "A pinned island must remain open and stop resizing after a display change.");
+Console.WriteLine("Window scaling and popup placement checks passed.");
+
+
+var expiring = new IslandMotion();
+expiring.Show(0, false);
+Check(expiring.AcceptsUpdate(3999) && !expiring.AcceptsUpdate(4000),
+    "A late dismissal timer cannot let ordinary updates or clicks reopen an expired island.");
+expiring.Show(4500, false, pinned: true);
+Check(expiring.AcceptsUpdate(8501), "An explicit connect request must outlive the normal hold.");
+expiring.Pin(false, 9000);
+Check(expiring.AcceptsUpdate(12999) && !expiring.AcceptsUpdate(13000),
+    "The result of an explicit connection gets a fresh reading interval.");

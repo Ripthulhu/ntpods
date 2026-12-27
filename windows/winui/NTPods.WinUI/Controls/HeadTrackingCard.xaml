@@ -1,57 +1,132 @@
 <UserControl x:Class="NTPods.WinUI.Controls.HeadTrackingCard"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-    <Expander x:Name="Panel" Style="{StaticResource GroupExpander}"
-              Expanding="Panel_Expanding" Collapsed="Panel_Collapsed">
-        <Expander.Header>
-            <TextBlock Text="{Binding [HeadTracking_Title], Source={StaticResource Loc}}" FontSize="16" />
-        </Expander.Header>
-        <StackPanel Spacing="16">
-            <Grid ColumnSpacing="16">
-                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                <TextBlock Text="{Binding [HeadTracking_LiveMovement], Source={StaticResource Loc}}"
-                           FontSize="16" VerticalAlignment="Center" />
-                <Button x:Name="StartButton" Grid.Column="1" Style="{StaticResource QuietButton}"
-                        MinWidth="40" MinHeight="40" Click="Start_Click">
-                    <FontIcon x:Name="StartIcon" FontSize="16" Glyph="&#xE768;" />
-                </Button>
-            </Grid>
-            <Border CornerRadius="20" Background="{ThemeResource ApplePageBrush}" Padding="16">
-                <StackPanel Spacing="16">
-                    <Grid ColumnSpacing="20">
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:NTPods.WinUI.Controls">
+    <StackPanel Spacing="16">
+        <StackPanel x:Name="SpatialControls" Spacing="16" Visibility="Collapsed">
+            <StackPanel Spacing="8">
+                <Border Style="{StaticResource Card}" Padding="0">
+                    <StackPanel>
+                        <RadioButton x:Name="SpatialOff" Tag="off" GroupName="SpatialMode" Style="{StaticResource AppleChoiceRow}"
+                                     Checked="SpatialMode_Changed" BorderThickness="0" AutomationProperties.Name="{Binding [Spatial_Off], Source={StaticResource Loc}}">
+                            <TextBlock Text="{Binding [Spatial_Off], Source={StaticResource Loc}}" FontSize="14" TextWrapping="Wrap" />
+                        </RadioButton>
+                        <Border Style="{StaticResource InsetDivider}" />
+                        <RadioButton x:Name="SpatialFixed" Tag="fixed" GroupName="SpatialMode" Style="{StaticResource AppleChoiceRow}"
+                                     Checked="SpatialMode_Changed" BorderThickness="0" AutomationProperties.Name="{Binding [Spatial_Fixed], Source={StaticResource Loc}}">
+                            <TextBlock Text="{Binding [Spatial_Fixed], Source={StaticResource Loc}}" FontSize="14" TextWrapping="Wrap" />
+                        </RadioButton>
+                        <Border x:Name="TrackedDivider" Style="{StaticResource InsetDivider}" />
+                        <RadioButton x:Name="SpatialTracked" Tag="tracked" GroupName="SpatialMode" Style="{StaticResource AppleChoiceRow}"
+                                     Checked="SpatialMode_Changed" BorderThickness="0" AutomationProperties.Name="{Binding [Spatial_Tracked], Source={StaticResource Loc}}">
+                            <TextBlock Text="{Binding [Spatial_Tracked], Source={StaticResource Loc}}" FontSize="14" TextWrapping="Wrap" />
+                        </RadioButton>
+                    </StackPanel>
+                </Border>
+                <TextBlock x:Name="ModeHelp" Margin="16,0" FontSize="12" TextWrapping="Wrap"
+                           Foreground="{ThemeResource AppleSecondaryBrush}" />
+            </StackPanel>
+            <Border Style="{StaticResource Card}">
+                <StackPanel Spacing="12">
+                    <Grid ColumnSpacing="12">
                         <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-                        <StackPanel Orientation="Horizontal" Spacing="8">
-                            <Ellipse Width="8" Height="8" Fill="{ThemeResource NTPodsAccentBrush}" />
-                            <TextBlock Text="{Binding [HeadTracking_Horizontal], Source={StaticResource Loc}}"
-                                       FontSize="12" Foreground="{ThemeResource AppleSecondaryBrush}" />
-                        </StackPanel>
-                        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
-                            <Rectangle Width="8" Height="8" RadiusX="2" RadiusY="2" Fill="{ThemeResource AppleGreenBrush}" />
-                            <TextBlock Text="{Binding [HeadTracking_Vertical], Source={StaticResource Loc}}"
-                                       FontSize="12" Foreground="{ThemeResource AppleSecondaryBrush}" />
-                        </StackPanel>
+                        <TextBlock Text="{Binding [Spatial_Profile], Source={StaticResource Loc}}" TextWrapping="Wrap"
+                                   VerticalAlignment="Center" FontSize="14" />
+                        <ComboBox x:Name="SpatialProfile" Grid.Column="1" SelectionChanged="SpatialProfile_Changed"
+                                  HorizontalAlignment="Stretch" AutomationProperties.Name="{Binding [Spatial_Profile], Source={StaticResource Loc}}"
+                                  AutomationProperties.HelpText="{Binding [Spatial_ProfileHelp], Source={StaticResource Loc}}"
+                                  ToolTipService.ToolTip="{Binding [Spatial_ProfileHelp], Source={StaticResource Loc}}">
+                            <ComboBoxItem Tag="default"><TextBlock TextWrapping="Wrap" Text="{Binding [Spatial_Default], Source={StaticResource Loc}}" /></ComboBoxItem>
+                            <ComboBoxItem Tag="h3" Content="H3" />
+                            <ComboBoxItem Tag="h20" Content="H20" />
+                        </ComboBox>
                     </Grid>
-                    <Grid x:Name="GraphHost" Height="220" SizeChanged="Graph_SizeChanged"
-                          AutomationProperties.Name="{Binding [HeadTracking_LiveMovement], Source={StaticResource Loc}}">
-                        <Canvas x:Name="Graph" IsHitTestVisible="False">
-                            <Path x:Name="Guides" Stroke="{ThemeResource AppleSecondaryBrush}" StrokeThickness="1" Opacity="0.14" />
-                            <Line x:Name="ZeroLine" Stroke="{ThemeResource AppleSecondaryBrush}" StrokeThickness="1" Opacity="0.28" />
-                            <Polyline x:Name="HorizontalTrace" Stroke="{ThemeResource NTPodsAccentBrush}" StrokeThickness="2"
-                                      StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
-                            <Polyline x:Name="VerticalTrace" Stroke="{ThemeResource AppleGreenBrush}" StrokeThickness="2"
-                                      StrokeDashArray="4,2" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
-                        </Canvas>
-                        <TextBlock x:Name="EmptyText" HorizontalAlignment="Center" VerticalAlignment="Center"
-                                   TextWrapping="Wrap" TextAlignment="Center" Margin="16"
-                                   Foreground="{ThemeResource AppleSecondaryBrush}" FontSize="13" />
-                    </Grid>
-                    <TextBlock x:Name="MovementValues" Text="—" MinHeight="32" FontSize="12" TextWrapping="Wrap"
-                               Foreground="{ThemeResource AppleSecondaryBrush}"
-                               AutomationProperties.HelpText="{Binding [HeadTracking.ValuesHelp], Source={StaticResource Loc}}" />
+                    <StackPanel x:Name="TrackingActions" Spacing="8" Visibility="Collapsed">
+                        <Border Style="{StaticResource InsetDivider}" Margin="0" />
+                        <Button x:Name="RecenterButton" Click="Recenter_Click" Style="{StaticResource QuietButton}"
+                                HorizontalAlignment="Stretch" MinHeight="44"
+                                AutomationProperties.HelpText="{Binding [Spatial_RecenterHelp], Source={StaticResource Loc}}"
+                                ToolTipService.ToolTip="{Binding [Spatial_RecenterHelp], Source={StaticResource Loc}}">
+                            <TextBlock Text="{Binding [Spatial_Recenter], Source={StaticResource Loc}}" TextWrapping="Wrap" />
+                        </Button>
+                        <StackPanel x:Name="CalibrationPanel" Visibility="Collapsed" Spacing="8">
+                            <TextBlock x:Name="CalibrationPrompt" FontSize="14" TextWrapping="Wrap" TextAlignment="Center"
+                                       AutomationProperties.LiveSetting="Polite" />
+                            <Grid ColumnSpacing="8">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                <Button x:Name="CalibrateButton" Click="Calibrate_Click" Style="{StaticResource QuietButton}"
+                                        HorizontalAlignment="Stretch" MinHeight="44">
+                                    <TextBlock x:Name="CalibrateLabel" TextWrapping="Wrap" />
+                                </Button>
+                                <Button x:Name="CancelCalibration" Grid.Column="1" Click="CancelCalibration_Click"
+                                        Visibility="Collapsed" Style="{StaticResource QuietButton}" MinHeight="44"
+                                        Content="{Binding [Spatial_Cancel], Source={StaticResource Loc}}" />
+                            </Grid>
+                        </StackPanel>
+                    </StackPanel>
                 </StackPanel>
             </Border>
-            <TextBlock x:Name="ErrorText" Visibility="Collapsed" TextWrapping="Wrap" FontSize="13"
-                       Foreground="{ThemeResource SystemFillColorCriticalBrush}" />
+            <TextBlock x:Name="SpatialError" FontSize="13" TextWrapping="Wrap" Margin="16,0" Visibility="Collapsed"
+                       Foreground="{ThemeResource SystemFillColorCriticalBrush}" AutomationProperties.LiveSetting="Polite" />
+            <controls:SpeakerRoomCard x:Name="Room" />
+            <HyperlinkButton x:Name="SoundSettings" NavigateUri="ms-settings:sound" Margin="4,0"
+                             AutomationProperties.HelpText="{Binding [Spatial_FormatHelp], Source={StaticResource Loc}}"
+                             ToolTipService.ToolTip="{Binding [Spatial_FormatHelp], Source={StaticResource Loc}}">
+                <TextBlock Text="{Binding [Spatial_SoundSettings], Source={StaticResource Loc}}" TextWrapping="Wrap" />
+            </HyperlinkButton>
         </StackPanel>
-    </Expander>
+        <Expander x:Name="Panel" Visibility="Collapsed" Style="{StaticResource GroupExpander}"
+                  Expanding="Panel_Expanding" Collapsed="Panel_Collapsed">
+            <Expander.Header>
+                <TextBlock Text="{Binding [HeadTracking_Title], Source={StaticResource Loc}}" FontSize="14" TextWrapping="Wrap" />
+            </Expander.Header>
+            <StackPanel Spacing="16">
+                <Grid ColumnSpacing="16">
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                    <TextBlock Text="{Binding [HeadTracking_LiveMovement], Source={StaticResource Loc}}"
+                               FontSize="14" TextWrapping="Wrap" VerticalAlignment="Center" />
+                    <Button x:Name="StartButton" Grid.Column="1" Style="{StaticResource QuietButton}"
+                            MinWidth="40" MinHeight="40" Click="Start_Click">
+                        <FontIcon x:Name="StartIcon" FontSize="14" Glyph="&#xE768;" />
+                    </Button>
+                </Grid>
+                <Border CornerRadius="20" Background="{ThemeResource ApplePageBrush}" Padding="16">
+                    <StackPanel Spacing="16">
+                        <Grid ColumnSpacing="20">
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Ellipse Width="8" Height="8" Fill="{ThemeResource NTPodsAccentBrush}" />
+                                <TextBlock Text="{Binding [HeadTracking_Horizontal], Source={StaticResource Loc}}"
+                                           FontSize="12" Foreground="{ThemeResource AppleSecondaryBrush}" />
+                            </StackPanel>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8">
+                                <Rectangle Width="8" Height="8" RadiusX="2" RadiusY="2" Fill="{ThemeResource AppleGreenBrush}" />
+                                <TextBlock Text="{Binding [HeadTracking_Vertical], Source={StaticResource Loc}}"
+                                           FontSize="12" Foreground="{ThemeResource AppleSecondaryBrush}" />
+                            </StackPanel>
+                        </Grid>
+                        <Grid x:Name="GraphHost" Height="220" SizeChanged="Graph_SizeChanged"
+                              AutomationProperties.Name="{Binding [HeadTracking_LiveMovement], Source={StaticResource Loc}}">
+                            <Canvas x:Name="Graph" IsHitTestVisible="False">
+                                <Path x:Name="Guides" Stroke="{ThemeResource AppleSecondaryBrush}" StrokeThickness="1" Opacity="0.14" />
+                                <Line x:Name="ZeroLine" Stroke="{ThemeResource AppleSecondaryBrush}" StrokeThickness="1" Opacity="0.28" />
+                                <Polyline x:Name="HorizontalTrace" Stroke="{ThemeResource NTPodsAccentBrush}" StrokeThickness="2"
+                                          StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                                <Polyline x:Name="VerticalTrace" Stroke="{ThemeResource AppleGreenBrush}" StrokeThickness="2"
+                                          StrokeDashArray="4,2" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                            </Canvas>
+                            <TextBlock x:Name="EmptyText" HorizontalAlignment="Center" VerticalAlignment="Center"
+                                       TextWrapping="Wrap" TextAlignment="Center" Margin="16"
+                                       Foreground="{ThemeResource AppleSecondaryBrush}" FontSize="13" />
+                        </Grid>
+                        <TextBlock x:Name="MovementValues" Text="—" MinHeight="32" FontSize="12" TextWrapping="Wrap"
+                                   Foreground="{ThemeResource AppleSecondaryBrush}"
+                                   AutomationProperties.HelpText="{Binding [HeadTracking_ValuesHelp], Source={StaticResource Loc}}" />
+                    </StackPanel>
+                </Border>
+                <TextBlock x:Name="ErrorText" Visibility="Collapsed" TextWrapping="Wrap" FontSize="13"
+                           Foreground="{ThemeResource SystemFillColorCriticalBrush}" />
+            </StackPanel>
+        </Expander>
+    </StackPanel>
 </UserControl>

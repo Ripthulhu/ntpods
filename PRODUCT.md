@@ -8,13 +8,23 @@ Native Windows desktop (WinUI 3).
 
 ## Users and purpose
 
-NTPods provides AirPods controls, battery levels, AAC/AAC-ELD playback and a high-quality microphone for Windows 11 22H2 or newer, x64. Playback stays in stereo while the microphone is active. Supported features vary by model; see [model support](docs/WINDOWS-MODEL-SUPPORT.md).
+NTPods lets people control AirPods on Windows 11 22H2 or newer, x64.
+They can pair through a [Pico 2 W](docs/PICO-DONGLE.md) or use
+[Direct Bluetooth](docs/WINDOWS-FEATURES.md) on a test PC. Keep playback,
+hearing settings and sensors specific to the [model](docs/WINDOWS-MODEL-SUPPORT.md),
+firmware and active connection.
 
 ## Capabilities and constraints
 
 Keep the Rust daemon, driver interfaces and WinUI behavior. Track confirmed settings, pending changes, unsupported features and errors separately. Use control availability and accessible help for routine status. Keep active microphone use, recovery and actionable errors visible.
 
-NTPods replaces the supported AirPods playback driver and offers AAC and AAC-ELD through the same output device. It does not require Alternative A2DP. Installation backs up the previous driver for restoration on uninstall. Visual changes must not alter Bluetooth connections, audio streaming, startup registration or device settings.
+App-only setup uses Windows USB drivers. The Pico handles Bluetooth and
+can play audio without NTPods running. The optional Direct Bluetooth drivers
+require Test Mode and replace the supported AirPods playback driver.
+Installation backs up the previous driver for restoration on uninstall.
+AAC and AAC-ELD share one output and stereo continues during high-quality
+microphone use. Visual changes must leave connections, audio, startup
+registration and device settings untouched.
 
 ## Appearance
 

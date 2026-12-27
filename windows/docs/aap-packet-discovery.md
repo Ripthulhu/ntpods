@@ -21,7 +21,7 @@ own start/stop captures; an acknowledgement alone does not establish a live stre
 On macOS, use PacketLogger from Apple's
 [Additional Tools for Xcode](https://developer.apple.com/download/all/).
 Start a live capture, perform the action and save the `.pklg` file. The
-[macOS capture guide](../../docs/MACOS-PROTOCOL-CAPTURE.md) covers this project's
+[macOS capture guide](../../docs/research/MACOS-PROTOCOL-CAPTURE.md) covers this project's
 capture setup and analysis tools.
 
 For iOS, use the Bluetooth profile and instructions from Apple's
@@ -61,9 +61,9 @@ the command produces no payloads.
 
 ## Document a finding
 
-Add confirmed packet layouts to [AAP definitions](../../docs/AAP%20Definitions.md)
-and implementation details to the [protocol reference](../../docs/AIRPODS-PROTOCOL.md).
-Keep unknown fields and firmware-specific observations identified as such.
+Record model-specific observations with the [capture notes](../../docs/research/README.md).
+Update the [protocol reference](../../docs/AIRPODS-PROTOCOL.md) when a parser
+or writer changes. Mark unknown fields explicitly.
 For case reports, compare the
 [charging definitions](../../docs/AAP%20Definitions.md#case-and-charging-transitions)
 before assigning a new meaning to a status byte.

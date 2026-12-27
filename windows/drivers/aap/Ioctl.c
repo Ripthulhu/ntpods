@@ -56,17 +56,37 @@ VOID LpEvtIoDispatch(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputBufferLeng
     NTSTATUS status;
     UNREFERENCED_PARAMETER(OutputBufferLength);
     UNREFERENCED_PARAMETER(InputBufferLength);
-    if (IoControlCode == IOCTL_LP_RECEIVE) destination = ctx->AapReceiveQueue;
+    if (IoControlCode == IOCTL_LP_SEND || IoControlCode == IOCTL_LP_RECEIVE ||
+        IoControlCode == IOCTL_LP_ATT_SEND || IoControlCode == IOCTL_LP_ATT_RECEIVE) {
+        WdfSpinLockAcquire(ctx->Lock);
+        LpPacketContext(Request)->AapGeneration = ctx->AapGeneration;
+        WdfSpinLockRelease(ctx->Lock);
+    }
+    if (IoControlCode == IOCTL_LP_SEND) destination = ctx->AapSendQueue;
+    else if (IoControlCode == IOCTL_LP_RECEIVE) destination = ctx->AapReceiveQueue;
     else if (IoControlCode == IOCTL_LP_ATT_RECEIVE) destination = ctx->AttReceiveQueue;
-    else if (IoControlCode == IOCTL_LP_GET_STATUS) destination = ctx->StatusQueue;
+    else if (IoControlCode == IOCTL_LP_GET_STATUS || IoControlCode == IOCTL_LP_GET_AAP_CLOSE)
+        destination = ctx->StatusQueue;
 #if NTPODS_EXPERIMENTAL_PLAYBACK
-    else if (IoControlCode == IOCTL_LP_PLAYBACK_SEND ||
-             IoControlCode == IOCTL_LP_PLAYBACK_RECEIVE ||
-             IoControlCode == IOCTL_LP_PLAYBACK_STATUS ||
+    else if (IoControlCode == IOCTL_LP_PLAYBACK_SEND || IoControlCode == IOCTL_LP_PLAYBACK_RECEIVE) {
+        LpPlaybackCaptureChannels(ctx, Request);
+        destination = ctx->Playback.Queue;
+    } else if (IoControlCode == IOCTL_LP_PLAYBACK_STATUS ||
              IoControlCode == IOCTL_LP_PLAYBACK_MPM) destination = ctx->Playback.Queue;
 #endif
     status = WdfRequestForwardToIoQueue(Request, destination);
     if (!NT_SUCCESS(status)) WdfRequestComplete(Request, status);
+}
+
+// The caller holds the channel's direction lock or OperationLock through the BRB.
+static BOOLEAN LpAapSessionCurrent(PDEVICE_CONTEXT ctx, WDFREQUEST request)
+{
+    BOOLEAN current;
+    WdfSpinLockAcquire(ctx->Lock);
+    current = ctx->State == LpConnected &&
+        LpPacketContext(request)->AapGeneration == ctx->AapGeneration;
+    WdfSpinLockRelease(ctx->Lock);
+    return current;
 }
 
 VOID
@@ -79,9 +99,11 @@ LpEvtIoDeviceControl(
 )
 {
     NTSTATUS        status      = STATUS_INVALID_DEVICE_REQUEST;
+    NTSTATUS        disarm      = STATUS_SUCCESS;
     ULONG_PTR       information = 0;
     WDFDEVICE       device      = WdfIoQueueGetDevice(Queue);
     PDEVICE_CONTEXT ctx         = DeviceGetContext(device);
+    WDFWAITLOCK     lock        = IoControlCode == IOCTL_LP_SEND ? ctx->AapSendLock : ctx->OperationLock;
     PVOID           inBuf, outBuf;
     size_t          sz;
 
@@ -92,14 +114,11 @@ LpEvtIoDeviceControl(
         return;
     }
     if (IoControlCode == IOCTL_LP_DISCONNECT) {
-        status = LpPlaybackDisarm(ctx);
-        if (!NT_SUCCESS(status)) {
-            WdfRequestCompleteWithInformation(Request, status, 0);
-            return;
-        }
+        /* Disarm drains callbacks that may need OperationLock. */
+        disarm = LpPlaybackDisarm(ctx);
     }
 #endif
-    WdfWaitLockAcquire(ctx->OperationLock, NULL);
+    WdfWaitLockAcquire(lock, NULL);
     if (InterlockedCompareExchange(&ctx->Stopping, 0, 0) || !ctx->HasBthInterface) {
         status = STATUS_DEVICE_NOT_READY;
         goto complete;
@@ -137,20 +156,12 @@ LpEvtIoDeviceControl(
     }
 
     case IOCTL_LP_DISCONNECT:
+        /* Retire AAP and ATT even if playback failed. Report the first failure. */
         status = LpDisconnect(ctx);
+        if (!NT_SUCCESS(disarm)) status = disarm;
         break;
 
-    case IOCTL_LP_SEND: {
-        if (!LpValidPacketLength(InputBufferLength)) {
-            status = STATUS_INVALID_PARAMETER;
-            break;
-        }
-        status = WdfRequestRetrieveInputBuffer(Request, 1, &inBuf, &sz);
-        if (!NT_SUCCESS(status)) break;
-        status = LpSend(ctx, inBuf, (ULONG)sz, Request);
-        break;
-    }
-
+    case IOCTL_LP_SEND:
     case IOCTL_LP_ATT_SEND: {
         if (!LpValidPacketLength(InputBufferLength)) {
             status = STATUS_INVALID_PARAMETER;
@@ -158,7 +169,13 @@ LpEvtIoDeviceControl(
         }
         status = WdfRequestRetrieveInputBuffer(Request, 1, &inBuf, &sz);
         if (!NT_SUCCESS(status)) break;
-        status = LpAttSend(ctx, inBuf, (ULONG)sz, Request);
+        if (!LpAapSessionCurrent(ctx, Request)) {
+            status = STATUS_DEVICE_NOT_CONNECTED;
+            goto complete;
+        }
+        status = IoControlCode == IOCTL_LP_SEND
+            ? LpSend(ctx, inBuf, (ULONG)sz, Request)
+            : LpAttSend(ctx, inBuf, (ULONG)sz, Request);
         break;
     }
 
@@ -167,14 +184,13 @@ LpEvtIoDeviceControl(
     }
 
     if (WdfRequestIsCanceled(Request)) {
-        if (IoControlCode == IOCTL_LP_CONNECT || IoControlCode == IOCTL_LP_ATT_SEND) {
-            LpDisconnect(ctx);
-        }
+        if (IoControlCode == IOCTL_LP_CONNECT) LpDisconnect(ctx);
+        else if (IoControlCode == IOCTL_LP_ATT_SEND) LpCloseAttChannel(ctx);
         status = STATUS_CANCELLED;
         information = 0;
     }
 complete:
-    WdfWaitLockRelease(ctx->OperationLock);
+    WdfWaitLockRelease(lock);
     WdfRequestCompleteWithInformation(Request, status, NT_SUCCESS(status) ? information : 0);
 }
 
@@ -186,9 +202,10 @@ VOID LpEvtIoStatus(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputBufferLength
     NTSTATUS status;
     PVOID buffer;
     size_t size;
-    PLP_STATUS_OUTPUT out;
+    BOOLEAN closeInfo = IoControlCode == IOCTL_LP_GET_AAP_CLOSE;
+    size_t required = closeInfo ? sizeof(LP_AAP_CLOSE_OUTPUT) : sizeof(LP_STATUS_OUTPUT);
 
-    if (IoControlCode != IOCTL_LP_GET_STATUS) {
+    if (!closeInfo && IoControlCode != IOCTL_LP_GET_STATUS) {
         status = STATUS_INVALID_DEVICE_REQUEST;
         goto complete;
     }
@@ -196,7 +213,7 @@ VOID LpEvtIoStatus(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputBufferLength
         status = STATUS_INVALID_PARAMETER;
         goto complete;
     }
-    if (OutputBufferLength < sizeof(LP_STATUS_OUTPUT)) {
+    if (OutputBufferLength < required) {
         status = STATUS_BUFFER_TOO_SMALL;
         goto complete;
     }
@@ -209,24 +226,31 @@ VOID LpEvtIoStatus(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputBufferLength
         status = STATUS_DEVICE_NOT_READY;
         goto complete;
     }
-    status = WdfRequestRetrieveOutputBuffer(Request, sizeof(LP_STATUS_OUTPUT), &buffer, &size);
+    status = WdfRequestRetrieveOutputBuffer(Request, required, &buffer, &size);
     if (!NT_SUCCESS(status)) goto complete;
 
     // Only cached fields are read; no Bluetooth interface or channel is borrowed.
-    out = (PLP_STATUS_OUTPUT)buffer;
     WdfSpinLockAcquire(ctx->Lock);
-    out->State               = (ULONG)ctx->State;
-    out->ConnectedAddress    = ctx->RemoteAddress;
-    out->AttServerRegistered = 0;
-    out->AttIndicationCount  = 0;
-    out->AttAcceptStatus     = ctx->AttAcceptStatus;
-    out->AttChannelOpen      = ctx->AttConnected ? 1u : 0u;
-    out->AttRegisterStatus   = STATUS_NOT_SUPPORTED;
+    if (closeInfo) {
+        LP_AAP_CLOSE_OUTPUT* out = (LP_AAP_CLOSE_OUTPUT*)buffer;
+        out->Version       = LP_AAP_CLOSE_VERSION;
+        out->AapGeneration = ctx->AapGeneration;
+        out->State         = (ULONG)ctx->State;
+        out->Reason        = ctx->AapCloseReason;
+    } else {
+        PLP_STATUS_OUTPUT out = (PLP_STATUS_OUTPUT)buffer;
+        out->State               = (ULONG)ctx->State;
+        out->ConnectedAddress    = ctx->RemoteAddress;
+        out->AttServerRegistered = 0;
+        out->AttIndicationCount  = 0;
+        out->AttAcceptStatus     = ctx->AttAcceptStatus;
+        out->AttChannelOpen      = ctx->AttConnected ? 1u : 0u;
+        out->AttRegisterStatus   = STATUS_NOT_SUPPORTED;
+    }
     WdfSpinLockRelease(ctx->Lock);
     if (WdfRequestIsCanceled(Request)) status = STATUS_CANCELLED;
 complete:
-    WdfRequestCompleteWithInformation(Request, status,
-        NT_SUCCESS(status) ? sizeof(LP_STATUS_OUTPUT) : 0);
+    WdfRequestCompleteWithInformation(Request, status, NT_SUCCESS(status) ? required : 0);
 }
 
 _Use_decl_annotations_
@@ -269,6 +293,10 @@ VOID LpEvtIoReceive(WDFQUEUE Queue, WDFREQUEST Request, size_t OutputBufferLengt
     }
     status = WdfRequestRetrieveOutputBuffer(Request, 1, &output, &size);
     if (!NT_SUCCESS(status)) goto complete;
+    if (!LpAapSessionCurrent(ctx, Request)) {
+        status = STATUS_DEVICE_NOT_CONNECTED;
+        goto complete;
+    }
     status = att
         ? LpAttReceive(ctx, output, (ULONG)size, &bytesRead, timeoutMs, Request)
         : LpReceive(ctx, output, (ULONG)size, &bytesRead, timeoutMs, Request);

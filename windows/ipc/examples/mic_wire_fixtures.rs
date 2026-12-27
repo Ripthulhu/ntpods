@@ -3,7 +3,7 @@ use ntpods_ipc::{
     from_line, to_line, BatteryFreshness, BatteryObservation, Command, CompanionStatus,
     CompanionTarget, Equalizer, Event, HearingAidSettings, MicMode, NearbyFinderState,
     PlaybackBitrate, PlaybackLinkMode, PlaybackLinkSettings, PlaybackMode, Snapshot,
-    TransparencySettings,
+    SpatialState, TransparencySettings,
 };
 
 const COMPANION_SECRET: &str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
@@ -18,6 +18,7 @@ fn companion_statuses() -> [CompanionStatus; 2] {
             held_away: true,
             phase: "released".into(),
             error: Some("Transfer \"stopped\".\nTry again.".into()),
+            pairing: None,
         },
         CompanionStatus {
             phase: "idle".into(),
@@ -29,8 +30,8 @@ fn companion_statuses() -> [CompanionStatus; 2] {
 fn check_companion_fixtures(lines: &[&str]) {
     assert_eq!(
         lines.len(),
-        7,
-        "two companion events and five commands expected"
+        9,
+        "two companion events and seven commands expected"
     );
     for (line, expected) in lines[..2].iter().zip(companion_statuses()) {
         let Some(Event::CompanionStatus { status }) = from_line::<Event>(line) else {
@@ -63,7 +64,7 @@ fn check_companion_fixtures(lines: &[&str]) {
         );
     }
     assert!(matches!(from_line::<Command>(lines[2]),
-        Some(Command::CompanionLink { peer_address, secret_hex, device_id })
+        Some(Command::CompanionLink { peer_address, secret_hex, device_id, request_id: 0 })
         if peer_address == "AA:BB:CC:DD:EE:FF" && secret_hex == COMPANION_SECRET && device_id == "001122334455"));
     assert!(matches!(
         from_line::<Command>(lines[3]),
@@ -79,7 +80,20 @@ fn check_companion_fixtures(lines: &[&str]) {
     }
     assert!(matches!(
         from_line::<Command>(lines[6]),
-        Some(Command::CompanionForget)
+        Some(Command::CompanionForget { request_id: 0 })
+    ));
+    assert!(matches!(from_line::<Command>(lines[7]),
+        Some(Command::CompanionLink { peer_address, secret_hex, device_id, request_id: u64::MAX })
+        if peer_address == "AA:BB:CC:DD:EE:FF" && secret_hex == COMPANION_SECRET && device_id == "001122334455"));
+    assert!(matches!(
+        from_line::<Command>(lines[8]),
+        Some(Command::CompanionForget {
+            request_id: u64::MAX
+        })
+    ));
+    assert!(matches!(
+        from_line::<Command>(r#"{"cmd":"companion_forget"}"#),
+        Some(Command::CompanionForget { request_id: 0 })
     ));
     for malformed in [
         r#"{"cmd":"companion_link","peer_address":"AA:BB:CC:DD:EE:FF","device_id":"001122334455"}"#,
@@ -87,6 +101,8 @@ fn check_companion_fixtures(lines: &[&str]) {
         r#"{"cmd":"companion_switch","target":"windows","device_id":"001122334455","request_id":1}"#,
         r#"{"cmd":"companion_switch","target":"pc","device_id":"001122334455","request_id":-1}"#,
         r#"{"cmd":"companion_switch","target":"pc","device_id":"001122334455","request_id":"18446744073709551615"}"#,
+        r#"{"cmd":"companion_forget","request_id":-1}"#,
+        r#"{"cmd":"companion_forget","request_id":"1"}"#,
     ] {
         assert!(from_line::<Command>(malformed).is_none(), "{malformed}");
     }
@@ -95,8 +111,11 @@ fn check_companion_fixtures(lines: &[&str]) {
 fn transparency(enabled: bool) -> TransparencySettings {
     TransparencySettings {
         enabled,
+        left_eq: [0., 1., 2., 3., 4., 5., 6., 7.],
+        right_eq: [7., 6., 5., 4., 3., 2., 1., 0.],
+        own_voice: 0.5,
         left_amplification: -1.0,
-        right_amplification: 1.0,
+        right_amplification: 2.0,
         left_tone: -0.25,
         right_tone: 0.5,
         left_conversation_boost: true,
@@ -156,6 +175,8 @@ fn snapshots() -> Vec<Snapshot> {
         }
         .into(),
         audio_output_ready: matches!(phase, "idle" | "capturing"),
+        audio_owned: (phase != "unavailable").then_some(phase != "error"),
+        conversation_ducking: phase == "capturing",
         playback_error: (phase == "error")
             .then(|| "The AirPods cannot use this AAC bitrate.".into()),
         playback_available: phase != "unavailable",
@@ -180,6 +201,24 @@ fn snapshots() -> Vec<Snapshot> {
             kbps: if phase == "capturing" { 256 } else { 174 },
         }),
         playback_game_mode: Some(phase != "error"),
+        playback_game_target_ms: Some(15),
+        playback_game_adaptive: Some(phase == "capturing"),
+        spatial: (phase != "unavailable").then(|| SpatialState {
+            mode: if phase == "capturing" { "tracked" } else { "fixed" }.into(),
+            profile: "h20".into(),
+            channel_mask: if phase == "capturing" { 0x60f } else { 0 },
+            active: phase == "capturing",
+            tracking: phase == "capturing",
+            room: "ROOM 120 0,-45,15,-3 1,45,15,-3".into(),
+            calibration: match phase {
+                "capturing" => Some("calibrated".into()),
+                "error" => Some("failed".into()),
+                _ => None,
+            },
+            error: (phase == "error").then(|| "Renderer stopped.".into()),
+            edit_error: (phase == "error").then(|| "Could not save spatial audio settings.".into()),
+            calibration_error: (phase == "error").then(|| "Repeat calibration.".into()),
+        }),
         playback_delay_reporting: matches!(
             phase,
             "starting" | "capturing" | "stopping" | "recovering"
@@ -194,22 +233,30 @@ fn snapshots() -> Vec<Snapshot> {
         playback_buffer_error: (phase == "error")
             .then(|| "A restoration baseline is required.".into()),
         battery_live: phase != "error",
+        battery_health: (phase == "idle").then_some(ntpods_ipc::BatteryHealth {
+            session: 42,
+            reconnect_required: true,
+            ..Default::default()
+        }),
         battery_timestamp_ms: Some(1_792_000_000_100),
         battery_freshness: Some(BatteryFreshness {
             left: BatteryObservation {
                 timestamp_ms: Some(1_792_000_000_100),
                 live: phase != "error",
                 present: Some(true),
+                connected_bud: phase == "error",
             },
             right: BatteryObservation {
                 timestamp_ms: Some(1_792_000_000_090),
                 live: phase != "error",
                 present: Some(true),
+                connected_bud: false,
             },
             case: BatteryObservation {
                 timestamp_ms: Some(1_791_999_900_000),
                 live: false,
                 present: Some(false),
+                connected_bud: false,
             },
             ..Default::default()
         }),
@@ -240,6 +287,9 @@ fn snapshots() -> Vec<Snapshot> {
         mic_error: (phase == "error")
             .then(|| "Output failed: \"device gone\"\nTry again — later.".into()),
         device_controls: [(1, 0), (31, 0x504B), (36, 0x0300), (40, 2)].into(),
+        charge_limit_fresh: phase == "idle",
+        charge_to_full_requested_until: (phase == "idle").then_some(u32::MAX),
+        charge_to_full_failed: phase == "error",
         device_controls_requested: if phase == "starting" {
             [(0x23, 2)].into()
         } else {
@@ -281,8 +331,14 @@ fn snapshots() -> Vec<Snapshot> {
             "capturing" => Some(true),
             _ => None,
         },
+        hearing_aid_requested: match phase {
+            "idle" => Some(true),
+            "capturing" => Some(false),
+            _ => None,
+        },
         hearing_aid_revision: 12,
         hearing_aid_enrolled: (phase != "unavailable").then_some(true),
+        hearing_aid_boost_requested: (phase != "unavailable").then_some(phase == "idle"),
         media_assist_enabled: match phase {
             "idle" => Some(false),
             "capturing" => Some(true),
@@ -353,6 +409,7 @@ fn snapshots() -> Vec<Snapshot> {
             "starting" | "error" => Some(false),
             _ => None,
         },
+        loud_sound_reduction_writable: matches!(phase, "idle" | "starting"),
         loud_sound_reduction_pending: phase == "starting",
         loud_sound_reduction_error: (phase == "error")
             .then(|| "AirPods did not apply Loud Sound Reduction. Try again.".into()),
@@ -392,6 +449,27 @@ fn snapshots() -> Vec<Snapshot> {
             .into(),
             last_heard_age_ms: (phase == "starting").then_some(1_200),
         },
+        case_finder: NearbyFinderState {
+            revision: 5,
+            active: phase == "starting",
+            available_identity: phase == "starting",
+            rssi: (phase == "starting").then_some(-83),
+            last_heard_age_ms: (phase == "starting").then_some(80),
+            ..Default::default()
+        },
+        case_keep_awake: if phase == "starting" {
+            ntpods_ipc::CaseKeepAwakeState {
+                revision: 3,
+                supported: true,
+                enabled: true,
+                active: true,
+                remaining_ms: Some(123_456),
+                request_id: u64::MAX,
+                save_failed: false,
+            }
+        } else {
+            Default::default()
+        },
         anc_unconfirmed: matches!(phase, "starting" | "error"),
         ..Snapshot::default()
     })
@@ -423,6 +501,7 @@ fn main() {
     let valid = serde_json::to_value(Command::SetTransparency {
         expected: Some(transparency(false)),
         settings: transparency(true),
+        device_id: None,
     })
     .unwrap();
     assert!(transparency(true).is_valid());
@@ -433,7 +512,7 @@ fn main() {
     }
     for (key, bad) in [
         ("left_amplification", -1.01),
-        ("right_amplification", 1.01),
+        ("right_amplification", 2.01),
         ("left_tone", -1.01),
         ("right_tone", 1.01),
         ("left_ambient_noise_reduction", -0.01),
@@ -484,8 +563,13 @@ fn main() {
                 "mic_stop_delay_secs",
                 "mic_manual_active",
                 "conversational_awareness_pending",
+                "audio_owned",
+                "conversation_ducking",
                 "device_controls",
                 "device_controls_requested",
+                "charge_limit_fresh",
+                "charge_to_full_requested_until",
+                "charge_to_full_failed",
                 "device_controls_pending",
                 "aacp_capabilities",
                 "adaptive_strength_requested",
@@ -494,12 +578,15 @@ fn main() {
                 "eq",
                 "eq_pending",
                 "hearing_aid_enabled",
+                "hearing_aid_requested",
+                "hearing_aid_boost_requested",
                 "hearing_aid_revision",
                 "hearing_aid_settings",
                 "hearing_aid_editable",
                 "hearing_aid_pending",
                 "hearing_aid_error",
                 "loud_sound_reduction",
+                "loud_sound_reduction_writable",
                 "loud_sound_reduction_pending",
                 "loud_sound_reduction_error",
                 "transparency",
@@ -521,6 +608,8 @@ fn main() {
                 "head_tracking_state",
                 "head_tracking_error",
                 "nearby_finder",
+                "case_finder",
+                "case_keep_awake",
                 "playback_mode",
                 "playback_preferred_mode",
                 "playback_state",
@@ -532,6 +621,9 @@ fn main() {
                 "playback_aac_eld_bitrate",
                 "playback_link",
                 "playback_game_mode",
+                "playback_game_target_ms",
+                "playback_game_adaptive",
+                "spatial",
                 "playback_bitrate_kbps",
                 "playback_delay_reporting",
                 "playback_delay_tenths_ms",
@@ -547,6 +639,13 @@ fn main() {
             assert!(!old.mic_capture_active && !old.mic_uplink_active);
             assert!(old.mic_state.is_empty() && old.mic_error.is_none());
             assert!(old.conversational_awareness_pending.is_none());
+            assert!(old.audio_owned.is_none() && !old.conversation_ducking);
+            assert!(old.hearing_aid_boost_requested.is_none());
+            assert!(old.hearing_aid_requested.is_none());
+            assert!(old.playback_game_adaptive.is_none());
+            assert!(old.spatial.is_none());
+            assert_eq!(old.case_finder, NearbyFinderState::default());
+            assert_eq!(old.case_keep_awake, ntpods_ipc::CaseKeepAwakeState::default());
             assert!(old.adaptive_strength_requested.is_none());
             assert!(old.allow_off_requested.is_none());
             assert!(old.hearing_aid_enabled.is_none() && old.hearing_aid_revision == 0);
@@ -569,6 +668,7 @@ fn main() {
             );
             assert!(
                 old.loud_sound_reduction.is_none()
+                    && !old.loud_sound_reduction_writable
                     && !old.loud_sound_reduction_pending
                     && old.loud_sound_reduction_error.is_none()
             );
@@ -582,6 +682,7 @@ fn main() {
                 old.eq.is_none() && old.eq_pending.is_none() && old.device_settings_error.is_none()
             );
             assert!(old.auto_pause);
+            assert!(!old.charge_to_full_failed);
             assert_eq!(old.conversation_volume, 25);
             assert!(!old.anc_unconfirmed);
             assert!(!old.heart_rate_enabled && old.heart_rate_timestamp_ms.is_none());
@@ -599,6 +700,9 @@ fn main() {
                     && old.battery_source.is_empty()
             );
             lines.push_str(&legacy_line);
+            lines.push_str(&to_line(&Event::SpatialPose {
+                pose: "ROOM_POSE -60 10 5 3 3 -8,-20".into(),
+            }));
             lines.push_str(&to_line(&Event::PairingNearby {
                 model: 0x2720,
                 lid_open: true,
@@ -619,18 +723,22 @@ fn main() {
                 lines.push_str(&line);
             }
             std::fs::write(&args[2], lines).unwrap();
-            println!("Rust: emitted eight lifecycle states, one legacy state, two lid events and two companion events");
+            println!("Rust: emitted eight lifecycle states, one legacy state, a spatial pose, two lid events and two companion events");
         }
         "check" => {
             let text = std::fs::read_to_string(&args[2]).unwrap();
             let all_lines: Vec<_> = text.lines().collect();
+            let (&charge, all_lines) = all_lines.split_last().unwrap();
+            assert!(matches!(from_line::<Command>(charge),
+                Some(Command::ChargeToFull { device_id, session: u64::MAX })
+                    if device_id == "001122334455"));
             assert!(all_lines.len() >= 7);
-            let (lines, companion) = all_lines.split_at(all_lines.len() - 7);
+            let (lines, companion) = all_lines.split_at(all_lines.len() - 9);
             check_companion_fixtures(companion);
             assert_eq!(
                 lines.len(),
-                states.len() + 86,
-                "C# states, legacy state, eighty-one commands and two lid events expected"
+                states.len() + 107,
+                "C# states, legacy state, commands and trailing events expected"
             );
             for (line, expected) in lines.iter().zip(&states) {
                 let Event::State(actual) = from_line::<Event>(line).expect("C# event must parse")
@@ -638,6 +746,9 @@ fn main() {
                     panic!("wrong event");
                 };
                 assert_eq!(actual.hearing_aid_enrolled, expected.hearing_aid_enrolled);
+                assert_eq!(actual.charge_limit_fresh, expected.charge_limit_fresh);
+                assert_eq!(actual.charge_to_full_requested_until, expected.charge_to_full_requested_until);
+                assert_eq!(actual.charge_to_full_failed, expected.charge_to_full_failed);
                 assert_eq!(actual.media_assist_enabled, expected.media_assist_enabled);
                 assert_eq!(actual.media_assist_revision, expected.media_assist_revision);
                 assert_eq!(
@@ -658,6 +769,9 @@ fn main() {
             assert!(!legacy.playback_delay_reporting);
             assert!(!legacy.audio_output_ready);
             assert!(legacy.playback_delay_tenths_ms.is_none());
+            assert!(legacy.playback_game_target_ms.is_none());
+            assert!(legacy.playback_game_adaptive.is_none());
+            assert!(legacy.spatial.is_none());
             assert!(legacy.playback_buffer_target_ms.is_none());
             assert!(legacy.playback_buffer_error.is_none());
             assert!(
@@ -690,6 +804,7 @@ fn main() {
             );
             assert!(
                 legacy.loud_sound_reduction.is_none()
+                    && !legacy.loud_sound_reduction_writable
                     && !legacy.loud_sound_reduction_pending
                     && legacy.loud_sound_reduction_error.is_none()
             );
@@ -699,6 +814,10 @@ fn main() {
             assert!(!legacy.mic_manual_active);
             assert!(!legacy.ble_scan_while_connected);
             assert_eq!(legacy.nearby_finder, NearbyFinderState::default());
+            assert_eq!(legacy.case_finder, NearbyFinderState::default());
+            assert!(legacy.hearing_aid_boost_requested.is_none());
+            assert!(legacy.hearing_aid_requested.is_none());
+            assert!(legacy.audio_owned.is_none() && !legacy.conversation_ducking);
             assert!(
                 !legacy.head_tracking_enabled
                     && legacy.head_tracking_state == "idle"
@@ -749,7 +868,8 @@ fn main() {
                     mode: 2,
                     low: 40,
                     mid: 50,
-                    high: 60
+                    high: 60,
+                    device_id: None,
                 })
             ));
             assert!(matches!(
@@ -798,7 +918,7 @@ fn main() {
             ));
             for (line, expected) in commands[21..23].iter().zip([false, true]) {
                 assert!(matches!(from_line::<Command>(line),
-                    Some(Command::SetLoudSoundReduction { on }) if on == expected));
+                    Some(Command::SetLoudSoundReduction { on, device_id: None }) if on == expected));
             }
             assert!(matches!(
                 from_line::<Command>(commands[23]),
@@ -844,7 +964,7 @@ fn main() {
             ));
             for (line, enabled) in commands[34..36].iter().zip([false, true]) {
                 assert!(
-                    matches!(from_line::<Command>(line), Some(Command::SetTransparency { settings, expected })
+                    matches!(from_line::<Command>(line), Some(Command::SetTransparency { settings, expected, device_id: None })
                     if settings == transparency(enabled) && settings.is_valid() && expected == Some(transparency(false)))
                 );
             }
@@ -852,27 +972,36 @@ fn main() {
                 from_line::<Command>(commands[36]),
                 Some(Command::GetHearingAid)
             ));
-            for (line, expected) in commands[37..39].iter().zip([0, 73]) {
+            for (line, (expected, target)) in commands[37..39]
+                .iter()
+                .zip([(0, "001122334455"), (73, "112233445566")])
+            {
                 assert!(
                     matches!(from_line::<Command>(line), Some(Command::SetHearingAid {
-                    request_id, on: true, expected: Some(baseline), settings: Some(settings),
-                }) if request_id == expected && baseline == hearing_settings() && settings == hearing_settings())
+                    request_id, device_id, on: true, expected: Some(baseline), settings: Some(settings),
+                    expected_boost_request,
+                }) if request_id == expected && device_id == target
+                    && expected_boost_request == (expected == 73).then_some(false)
+                    && baseline == hearing_settings() && settings == hearing_settings())
                 );
                 let mut legacy: serde_json::Value = serde_json::from_str(line).unwrap();
                 legacy.as_object_mut().unwrap().remove("request_id");
+                legacy.as_object_mut().unwrap().remove("device_id");
                 assert!(matches!(
                     serde_json::from_value::<Command>(legacy),
-                    Ok(Command::SetHearingAid { request_id: 0, .. })
+                    Ok(Command::SetHearingAid { request_id: 0, device_id, .. }) if device_id.is_empty()
                 ));
             }
             assert!(matches!(
                 from_line::<Command>(commands[39]),
                 Some(Command::SetHearingAid {
                     request_id: 74,
+                    device_id,
                     on: false,
                     expected: None,
+                    expected_boost_request: None,
                     settings: None,
-                })
+                }) if device_id == "112233445566"
             ));
             for (line, expected) in commands[40..46].iter().zip([
                 None,
@@ -897,10 +1026,20 @@ fn main() {
             let modes: Vec<_> = commands
                 .iter()
                 .filter_map(|line| match from_line::<Command>(line) {
-                    Some(Command::SetHearingAidMode { request_id, on }) => {
+                    Some(Command::SetHearingAidMode {
+                        request_id,
+                        device_id,
+                        on,
+                    }) => {
+                        assert_eq!(device_id, "001122334455");
                         Some((false, request_id, on))
                     }
-                    Some(Command::SetMediaAssist { request_id, on }) => {
+                    Some(Command::SetMediaAssist {
+                        request_id,
+                        device_id,
+                        on,
+                    }) => {
+                        assert_eq!(device_id, "001122334455");
                         Some((true, request_id, on))
                     }
                     _ => None,
@@ -934,12 +1073,59 @@ fn main() {
                     matches!(from_line::<Command>(line), Some(Command::SetPlaybackLink { settings }) if settings == PlaybackLinkSettings { mode, kbps: 174 })
                 );
             }
-            for (line, expected) in commands[62..64].iter().zip([false, true]) {
-                assert!(
-                    matches!(from_line::<Command>(line), Some(Command::SetPlaybackGameMode { enabled }) if enabled == expected)
-                );
+            for (line, expected) in commands[62..67].iter().zip([
+                (false, None, None),
+                (true, None, None),
+                (true, Some(15), None),
+                (true, None, Some(true)),
+                (true, None, Some(false)),
+            ]) {
+                assert!(matches!(from_line::<Command>(line),
+                    Some(Command::SetPlaybackGameMode { enabled, target_ms, adaptive })
+                        if (enabled, target_ms, adaptive) == expected));
             }
-            for invalid_target in &commands[64..] {
+            assert!(matches!(from_line::<Command>(commands[67]),
+                Some(Command::SetCaseKeepAwake { device_id, enabled: true, request_id: u64::MAX })
+                    if device_id == "001122334455"));
+            assert!(matches!(from_line::<Command>(commands[68]),
+                Some(Command::SetSpatial { device_id, mode, profile })
+                    if device_id == "001122334455" && mode == "tracked" && profile == "h3"));
+            assert!(matches!(from_line::<Command>(commands[69]),
+                Some(Command::SetSpatialRoom { device_id, channel_mask: 0x60f, room })
+                    if device_id == "001122334455" && room == "ROOM 120 9,-90,0,-12"));
+            assert!(matches!(from_line::<Command>(commands[70]),
+                Some(Command::SetSpatialRoom { device_id, channel_mask: 3, room })
+                    if device_id == "001122334455" && room.is_empty()));
+            assert!(matches!(
+                from_line::<Command>(commands[71]),
+                Some(Command::RecenterSpatial { device_id }) if device_id == "001122334455"
+            ));
+            assert!(matches!(from_line::<Command>(commands[72]),
+                Some(Command::CalibrateSpatial { device_id, stage })
+                    if device_id == "001122334455" && stage == "up"));
+            for (lines, target) in commands[73..85].chunks_exact(6).zip([None, Some("001122334455")]) {
+                for (i, line) in lines.iter().enumerate() {
+                    let parsed = from_line::<Command>(line).unwrap();
+                    let id = match (i, &parsed) {
+                        (0, Command::SetVolume { percent: 41, device_id })
+                        | (1, Command::StepVolume { delta: -2, device_id })
+                        | (2, Command::ToggleMute { device_id })
+                        | (3, Command::SetEq { mode: 2, low: 30, mid: 40, high: 50, device_id })
+                        | (4, Command::SetLoudSoundReduction { on: true, device_id }) => device_id,
+                        (5, Command::SetTransparency { settings, expected, device_id })
+                            if *settings == transparency(true) && *expected == Some(transparency(false)) => device_id,
+                        _ => panic!("unexpected command: {line}"),
+                    };
+                    assert_eq!(id.as_deref(), target);
+                    let mut wire = serde_json::to_value(&parsed).unwrap();
+                    assert_eq!(wire.get("device_id").map(|v| v.as_str().unwrap()), target);
+                    for invalid in [serde_json::Value::Null, "invalid".into()] {
+                        wire["device_id"] = invalid;
+                        assert!(from_line::<Command>(&wire.to_string()).is_none());
+                    }
+                }
+            }
+            for invalid_target in &commands[85..] {
                 assert!(
                     from_line::<Command>(invalid_target).is_none(),
                     "{invalid_target}"

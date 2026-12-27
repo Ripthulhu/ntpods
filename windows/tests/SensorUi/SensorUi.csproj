@@ -7,6 +7,11 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.12" />
+    <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="2.1.13" />
+    <Compile Include="../../winui/NTPods.WinUI/Ipc/Messages.cs" Link="Messages.cs" />
+    <Compile Include="../../winui/NTPods.WinUI/Controls/HeartRateLiveState.cs" Link="HeartRateLiveState.cs" />
+    <Compile Include="../../winui/NTPods.WinUI/Services/HeartRateHistory.cs" Link="HeartRateHistory.cs" />
     <Compile Include="../../winui/NTPods.WinUI/Controls/HeartRateGraphData.cs" Link="HeartRateGraphData.cs" />
   </ItemGroup>
 </Project>

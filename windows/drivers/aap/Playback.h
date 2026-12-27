@@ -65,3 +65,4 @@ NTSTATUS LpPlaybackWaitIncoming(_In_ struct _DEVICE_CONTEXT* Ctx, _In_ WDFREQUES
 VOID LpPlaybackIncomingChannelIndication(PVOID Context, INDICATION_CODE Indication,
                                         PINDICATION_PARAMETERS Parameters);
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL LpEvtPlaybackIoctl;
+VOID LpPlaybackCaptureChannels(_In_ struct _DEVICE_CONTEXT* ctx, _In_ WDFREQUEST request);

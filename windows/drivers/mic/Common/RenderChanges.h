@@ -25,6 +25,19 @@ inline WDFREQUEST RenderChangesAdvance(RenderChanges* changes)
     return request;
 }
 
+struct RenderNotification {
+    WDFREQUEST Request;
+    ULONG Sequence;
+};
+
+// Capture both fields under the render lock. Completion must wait for the
+// stream's packet lock to be released as well.
+inline RenderNotification RenderChangesPacket(RenderChanges* changes)
+{
+    const auto request = RenderChangesAdvance(changes);
+    return {request, changes->Sequence};
+}
+
 inline VOID RenderChangesComplete(WDFREQUEST request, ULONG sequence, NTSTATUS status = STATUS_SUCCESS)
 {
     if (!request) return;

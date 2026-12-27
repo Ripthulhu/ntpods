@@ -1,5 +1,5 @@
 use ntpods_ipc::{
-    from_line, to_line, Battery, Command, DongleAudioState, DongleHealthState,
+    from_line, to_line, Battery, Command, DongleAudioState, DongleDevice, DongleHealthState, Equalizer,
     DonglePerformanceState, DongleState, Event, HardwareCheckState, HardwareDiagnosticEar,
     HardwareDiagnostics, HearingAidSettings, HearingMetadata, NearbyFinderState, Snapshot,
 };
@@ -7,9 +7,14 @@ use ntpods_ipc::{
 fn state() -> DongleState {
     DongleState {
         present: true,
+        serial: Some("BOARD-A".into()),
+        available_devices: vec![DongleDevice { serial: "BOARD-A".into(), usb_audio_available: true },
+            DongleDevice { serial: "BOARD-B".into(), usb_audio_available: false }],
+        usb_audio_available: true,
         session: u64::MAX,
         generation: u32::MAX,
         pair_token: u64::MAX - 2,
+        paired_device_id: Some("001122334455".into()),
         selected: true,
         connected: true,
         controls_ready: true,
@@ -27,6 +32,7 @@ fn state() -> DongleState {
             ..Default::default()
         },
         battery_age_ms: [Some(1234), Some(u32::MAX - 1), None],
+        battery_age_as_of_ms: Some(1_750_000_000_200),
         battery_present: 1,
         battery_case_source: 2,
         codec: 3,
@@ -81,6 +87,11 @@ fn state() -> DongleState {
             }),
             hardware_diagnostics_pending: true,
             hardware_diagnostics_error: Some("diagnostics".into()),
+            loud_sound_reduction_available: true,
+            loud_sound_reduction: Some(false),
+            loud_sound_reduction_writable: true,
+            loud_sound_reduction_pending: true,
+            loud_sound_reduction_error: Some("readback".into()),
             hearing_metadata: Some(HearingMetadata {
                 read_at_unix_seconds: 1_700_000_002,
                 test_mode_raw: Some(0),
@@ -98,6 +109,8 @@ fn state() -> DongleState {
             }),
             device_controls: [(0x16, 0x0501), (0x28, 2)].into(),
             device_controls_requested: [(0x23, 1)].into(),
+            eq: Some(Equalizer { mode: 2, low: 40, mid: 50, high: 60 }),
+            eq_pending: Some(Equalizer { mode: 1, low: 50, mid: 50, high: 50 }),
             device_controls_pending: [(0x0d, 3)].into(),
             device_settings_pending: true,
             device_settings_error: Some("setting".into()),
@@ -173,7 +186,7 @@ fn main() {
         "check" => {
             let text = std::fs::read_to_string(&args[2]).unwrap();
             let lines: Vec<_> = text.lines().collect();
-            assert_eq!(lines.len(), 8);
+            assert_eq!(lines.len(), 12);
             for (line, expected) in lines[..2].iter().zip([state(), DongleState::default()]) {
                 let Some(Event::State(snapshot)) = from_line::<Event>(line) else {
                     panic!("wrong event")
@@ -190,7 +203,7 @@ fn main() {
                 })
             ));
             let target = format!("dongle:{}:{}", u64::MAX, u32::MAX);
-            for (line, kind) in lines[3..].iter().zip([0, 1, 2, 3, 4]) {
+            for (kind, line) in lines[3..11].iter().enumerate() {
                 let Some(Command::DongleHealth {
                     session: u64::MAX,
                     generation: u32::MAX,
@@ -204,9 +217,10 @@ fn main() {
                         0,
                         Command::SetHearingAidMode {
                             request_id: u64::MAX,
+                            device_id,
                             on: false,
                         },
-                    ) => {}
+                    ) if device_id.is_empty() => {}
                     (1, Command::GetHearingMetadata { device_id }) if device_id == target => {}
                     (
                         2,
@@ -225,9 +239,19 @@ fn main() {
                         },
                     ) => {}
                     (4, Command::GetDonglePerformance) => {}
+                    (5, Command::SetDeviceControl { id: 0x2E, value: 50, device_id: Some(id) })
+                        if id == target => {}
+                    (6, Command::SetAnc { mode: 4, device_id: Some(id) }) if id == target => {}
+                    (7, Command::SetDongleEq {
+                        expected: Equalizer { mode: 2, low: 40, mid: 50, high: 60 },
+                        requested: Equalizer { mode: 1, low: 50, mid: 50, high: 50 },
+                        device_id, pair_token,
+                    }) if device_id == target && pair_token == u64::MAX - 2 => {}
                     _ => panic!("health command changed"),
                 }
             }
+            assert!(matches!(from_line::<Command>(lines[11]),
+                Some(Command::SelectDongle { serial }) if serial == "BOARD-B"));
             println!(
                 "Rust/C#: USB dongle state and commands roundtrip without narrowing identifiers"
             );

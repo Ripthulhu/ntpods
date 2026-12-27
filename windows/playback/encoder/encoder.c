@@ -9,7 +9,7 @@
 #include <windows.h>
 #include <avrt.h>
 
-enum { CHANNELS = 2, FRAME_SAMPLES = 480, PCM_SAMPLES = 960 };
+enum { CHANNELS = 2, FRAME_SAMPLES = 480, PCM_SAMPLES = FRAME_SAMPLES * CHANNELS, OUTPUT_BYTES = 2048 };
 __declspec(dllimport) int ntpods_fdk_pcm_bits(void);
 
 static int parse_options(int argc, char **argv, unsigned *bitrate, int *variable, int *pcm_f32,
@@ -24,11 +24,13 @@ static int parse_options(int argc, char **argv, unsigned *bitrate, int *variable
         } else if (!strcmp(argv[index], "--vbr") && !seen_rate) {
             seen_rate = *variable = 1;
             *bitrate = 192000;
-        } else if (!strcmp(argv[index], "--bitrate") && !seen_rate && ++index < argc) {
+        } else if (!strcmp(argv[index], "--bitrate") && !seen_rate) {
+            if (++index >= argc) return 0;
             if (strlen(argv[index]) != 6 || strspn(argv[index], "0123456789") != 6 ||
                 sscanf_s(argv[index], "%u", bitrate) != 1) return 0;
             seen_rate = 1;
-        } else if (!strcmp(argv[index], "--link-budget") && !*link_budget && ++index < argc) {
+        } else if (!strcmp(argv[index], "--link-budget") && !*link_budget) {
+            if (++index >= argc) return 0;
             if (strlen(argv[index]) != 3 || strspn(argv[index], "0123456789") != 3 ||
                 sscanf_s(argv[index], "%u", link_budget) != 1 ||
                 *link_budget < 128 || *link_budget > 256) return 0;
@@ -49,9 +51,9 @@ static int read_pcm(INT_PCM *pcm, int pcm_f32) {
             float sample;
             memcpy(&sample, bytes + index * sizeof(float), sizeof(sample));
             if (!isfinite(sample)) return -1;
-            const double scaled = round((double)sample * 2147483648.0);
-            pcm[index] = scaled >= 2147483647.0 ? INT32_MAX :
-                scaled <= -2147483648.0 ? INT32_MIN : (INT_PCM)scaled;
+            // Scaling binary32 by 2^31 is exact in range. Saturate before scaling large inputs.
+            pcm[index] = sample >= 1.0f ? INT32_MAX : sample <= -1.0f ? INT32_MIN :
+                (INT_PCM)roundf(sample * 2147483648.0f);
         } else {
             int16_t sample;
             memcpy(&sample, bytes + index * sizeof(sample), sizeof(sample));
@@ -74,11 +76,12 @@ static int valid_configuration(const AACENC_InfoStruct *info) {
     // AOT 39, 48 kHz stereo, 480 samples, no SBR or error-protection extensions.
     const unsigned char expected[] = {0xf8, 0xe6, 0x50, 0x00};
     return info->frameLength == FRAME_SAMPLES && info->inputChannels == CHANNELS &&
+        info->inBufFillLevel == 0 && info->maxOutBufBytes > 0 && info->maxOutBufBytes <= OUTPUT_BYTES &&
         info->confSize == sizeof(expected) && !memcmp(info->confBuf, expected, sizeof(expected));
 }
 
 static int encode(HANDLE_AACENCODER encoder, INT_PCM *pcm, int flushing, unsigned max_au) {
-    unsigned char output[2048];
+    unsigned char output[OUTPUT_BYTES];
     void *input_ptr = pcm;
     void *output_ptr = output;
     int input_id = IN_AUDIO_DATA, output_id = OUT_BITSTREAM_DATA;
@@ -91,16 +94,16 @@ static int encode(HANDLE_AACENCODER encoder, INT_PCM *pcm, int flushing, unsigne
     AACENC_OutArgs out_args = {0};
     in_args.numInSamples = flushing ? -1 : PCM_SAMPLES;
     AACENC_ERROR result = aacEncEncode(encoder, &input, &destination, &in_args, &out_args);
-    if (result == AACENC_ENCODE_EOF) return 0;
-    if (result != AACENC_OK || (!flushing && out_args.numInSamples != PCM_SAMPLES) ||
-        out_args.numOutBytes < 0 || (unsigned)out_args.numOutBytes > max_au) {
+    if (flushing && result == AACENC_ENCODE_EOF) return 0;
+    // The playback clock advances one 10 ms access unit per complete PCM block.
+    if (result != AACENC_OK || out_args.numInSamples != (flushing ? 0 : PCM_SAMPLES) ||
+        out_args.numAncBytes || out_args.numOutBytes <= 0 || (unsigned)out_args.numOutBytes > max_au) {
         fprintf(stderr, "AAC-ELD encoding failed (%x, input %d, output %d).\n",
                 result, out_args.numInSamples, out_args.numOutBytes);
         return -1;
     }
-    if (out_args.numOutBytes &&
-        (!write_u16((unsigned)out_args.numOutBytes) ||
-         !write_bytes(output, (size_t)out_args.numOutBytes) || fflush(stdout))) {
+    if (!write_u16((unsigned)out_args.numOutBytes) ||
+        !write_bytes(output, (size_t)out_args.numOutBytes) || fflush(stdout)) {
         fprintf(stderr, "Cannot write encoded audio.\n");
         return -1;
     }
@@ -123,9 +126,11 @@ int main(int argc, char **argv) {
     // FDK rounds its frame ceiling up; pass a byte-aligned rate to preserve the budget.
     const unsigned peak_bitrate = link_budget ? (link_budget * 10 / 8) * 800 :
         variable ? 256000 : bitrate;
-    const unsigned bandwidth = !link_budget ? 0 : link_budget <= 128 ? 15500 :
-        link_budget <= 160 ? 17500 : 20000;
-    const unsigned variable_mode = link_budget && peak_bitrate < 192000 ? 4 : 5;
+    // FDK's automatic low-delay table stops at 16 kHz even at fixed 256 kbps.
+    const unsigned bandwidth = !variable ? (bitrate == 256000 ? 20000 : 0) :
+        peak_bitrate <= 128000 ? 15500 :
+        peak_bitrate <= 160000 ? 17500 : 20000;
+    const unsigned variable_mode = peak_bitrate < 192000 ? 4 : 5;
     if (sizeof(INT_PCM) != 4 || ntpods_fdk_pcm_bits() != 32 || _setmode(_fileno(stdin), _O_BINARY) == -1 ||
         _setmode(_fileno(stdout), _O_BINARY) == -1) {
         fprintf(stderr, "Cannot initialize PCM input and binary output.\n");
@@ -146,8 +151,8 @@ int main(int argc, char **argv) {
         {AACENC_CHANNELMODE, MODE_2}, {AACENC_GRANULE_LENGTH, FRAME_SAMPLES},
         {AACENC_SBR_MODE, 0},
         {AACENC_BITRATE, bitrate}, {AACENC_BITRATEMODE, variable ? 5 : 0},
-        {AACENC_PEAK_BITRATE, peak_bitrate}, {AACENC_AFTERBURNER, 0},
-        {AACENC_TRANSMUX, TT_MP4_RAW}
+        {AACENC_PEAK_BITRATE, peak_bitrate}, {AACENC_AFTERBURNER, 1},
+        {AACENC_TRANSMUX, TT_MP4_RAW}, {AACENC_BANDWIDTH, bandwidth}
     };
     for (size_t i = 0; i < sizeof(parameters) / sizeof(parameters[0]); ++i) {
         if (aacEncoder_SetParam(encoder, parameters[i].parameter, parameters[i].value) != AACENC_OK) {
@@ -155,18 +160,20 @@ int main(int argc, char **argv) {
             goto cleanup;
         }
     }
-    if (link_budget && aacEncoder_SetParam(encoder, AACENC_BANDWIDTH, bandwidth) != AACENC_OK) {
-        fprintf(stderr, "Unsupported AAC-ELD bandwidth limit.\n");
-        goto cleanup;
-    }
     if (aacEncEncode(encoder, NULL, NULL, NULL, NULL) != AACENC_OK ||
-        aacEncInfo(encoder, &info) != AACENC_OK || !valid_configuration(&info) ||
-        aacEncoder_GetParam(encoder, AACENC_BITRATEMODE) != (variable ? variable_mode : 0u) ||
-        aacEncoder_GetParam(encoder, AACENC_PEAK_BITRATE) != peak_bitrate ||
-        (link_budget && aacEncoder_GetParam(encoder, AACENC_BANDWIDTH) != bandwidth) ||
-        (!variable && aacEncoder_GetParam(encoder, AACENC_BITRATE) != bitrate)) {
+        aacEncInfo(encoder, &info) != AACENC_OK || !valid_configuration(&info)) {
         fprintf(stderr, "Cannot initialize the 480-sample AAC-ELD configuration.\n");
         goto cleanup;
+    }
+    for (size_t i = 0; i < sizeof(parameters) / sizeof(parameters[0]); ++i) {
+        const AACENC_PARAM key = parameters[i].parameter;
+        // FDK reports its chosen automatic bandwidth and has no fixed bitrate in VBR.
+        if ((key == AACENC_BANDWIDTH && !bandwidth) || (key == AACENC_BITRATE && variable)) continue;
+        const unsigned expected = key == AACENC_BITRATEMODE && variable ? variable_mode : parameters[i].value;
+        if (aacEncoder_GetParam(encoder, key) != expected) {
+            fprintf(stderr, "Unexpected AAC-ELD parameter %x.\n", key);
+            goto cleanup;
+        }
     }
     if (!write_bytes("NPELD001", 8) || !write_u16(info.frameLength) ||
         !write_u16(info.confSize) || !write_bytes(info.confBuf, info.confSize) || fflush(stdout)) {

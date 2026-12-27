@@ -15,6 +15,9 @@ internal sealed class SectionTransitions
     private readonly (bool Visible, double Y)[] _before;
     private readonly UISettings _settings = new();
 
+    // Pages switch in place. They need the fades, but no layout-slot reads on each device report.
+    public FrameworkElement[] FadeOnly { get; init; } = [];
+
     public SectionTransitions(FrameworkElement owner, params Panel[] panels)
     {
         _owner = owner;
@@ -69,7 +72,7 @@ internal sealed class SectionTransitions
     private void Configure()
     {
         bool animate = _owner.IsLoaded && _settings.AnimationsEnabled;
-        foreach (var element in _elements)
+        foreach (var element in _elements.Concat(FadeOnly))
         {
             ElementCompositionPreview.SetIsTranslationEnabled(element, true);
             var visual = ElementCompositionPreview.GetElementVisual(element);

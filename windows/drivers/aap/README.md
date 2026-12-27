@@ -29,20 +29,29 @@ Handle cleanup and PnP suspend close all channels, using the address saved for
 each channel. ATT is an outbound client; legacy server-status fields
 remain zero/unsupported. The driver only opens an outbound ATT client on demand.
 
-A parallel dispatch queue forwards requests into four sequential queues: control,
-AAP receive, ATT receive, and cached status. A waiting ATT read/open or AAP write
-does not block kernel AAP receives or `GET_STATUS`. Status takes only the brief
-state spin lock and never borrows a Bluetooth interface or channel. Each BRB checks cancellation of
-its own parent request. Close waits for the corresponding receive lock before
-releasing a channel; control operations remain serialized by `OperationLock`.
-Lock order is control, then one receive lock, then the brief state spin lock.
-Receive handlers never acquire the control lock, and callbacks only take the
-state spin lock. A remote AAP disconnect also marks ATT unavailable until reopen.
+A parallel dispatch queue feeds five sequential queues for lifecycle and ATT
+writes, AAP writes, AAP reads, ATT reads and cached status. A slow ATT open
+leaves the AAP queues available for microphone and playback control. Canceling
+an ATT write closes only ATT. A remote AAP disconnect marks ATT unavailable
+until reopen. Queued packets carry the AAP connection generation so an old
+request cannot use a replacement connection.
+
+Each BRB checks cancellation of its own parent request. Disconnect holds
+`OperationLock`, drains AAP sends and takes one receive lock at a time before
+closing each channel. Data handlers take their direction lock before the
+brief state spin lock. Status and disconnect callbacks only take the spin lock.
+
+With playback enabled, AVDTP transfers use a separate parallel queue and
+per-channel direction locks. Each transfer checks the channel generation
+captured before forwarding. Closing media invalidates outstanding transfers
+even when the replacement channel uses the same listener token.
 
 The Rust transport opens the device with `FILE_FLAG_OVERLAPPED`, using a separate
-manual-reset event and `OVERLAPPED` per call. Calls request cancellation after
-20 seconds, including queueing time, and wait for completion before releasing any
-buffers. This requires a completing lower stack, just like the kernel BRB wait.
+manual-reset event and `OVERLAPPED` per call. The default 20-second deadline
+includes queueing time. Settings and some playback operations use shorter deadlines.
+Cancellation drains the request before releasing its buffers. A successful
+completion that races cancellation still delivers the packet and byte count.
+This requires a completing lower stack, just like the kernel BRB wait.
 Synchronous handles would serialize calls before the separate driver queues
 could help.
 
@@ -60,8 +69,9 @@ cc -std=c11 -Wall -Wextra -Werror tests/policy_test.c -o policy_test
 ```
 
 The host-side concurrency harness compiles the production IOCTL callbacks against
-small framework substitutes. It checks independent AAP/ATT reads, writes while
-reads are pending, per-request cancellation, and receive input validation:
+small framework substitutes. It checks independent AAP/ATT reads, AAP writes
+during ATT open, cancellation and rejection of packets queued before reconnect.
+It also checks AAP close reasons across cleanup, stale indications and reopen.
 
 ```
 cl /nologo /W4 /WX /EHsc /std:c++17 tests/receive_concurrency_test.cpp
@@ -158,6 +168,21 @@ The base IOCTLs use device type `0x8000`, buffered I/O and function numbers
 `0x800`–`0x806` for CONNECT, DISCONNECT, SEND, RECEIVE, GET_STATUS, ATT_SEND and
 ATT_RECEIVE. Packed inputs and outputs are defined in
 [`NTPodsAAP.h`](NTPodsAAP.h); the function numbers are not complete IOCTL values.
+
+[`GET_AAP_CLOSE`](AapClose.h) (`0x8000601C`) requires read access and takes no
+input. It returns four little-endian `u32` values in 16 bytes. Older drivers
+can reject this optional query. The 32-byte `GET_STATUS` layout is unchanged.
+
+| Offset | Value |
+|---|---|
+| 0 | Version 1 |
+| 4 | AAP generation, incremented on each successful channel open |
+| 8 | State (0 disconnected, 1 connecting, 2 connected) |
+| 12 | Close reason (0 none recorded, 1 HCI disconnect, 2 L2CAP disconnect request, 3 radio powered down, 4 hardware removal, 5 other disconnect indication, 6 local close requested) |
+
+The driver records the first close of an established AAP channel and clears
+the reason when a fresh open begins. A local close request can still fail.
+The Bluetooth stack's HCI indication alone cannot identify who ended the link.
 
 ## Build
 

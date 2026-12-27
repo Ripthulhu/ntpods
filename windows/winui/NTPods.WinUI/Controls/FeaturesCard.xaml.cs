@@ -11,6 +11,14 @@ namespace NTPods.WinUI.Controls;
 /// Device toggles and the saved Windows volume limit during conversations.
 public sealed partial class FeaturesCard : UserControl
 {
+    private bool _offDetached;
+    public FrameworkElement TakeOffListeningMode()
+    {
+        FeatureRows.Children.Remove(AllowOffRow);
+        FeatureRows.Children.Remove(AllowOffDivider);
+        _offDetached = true;
+        return AllowOffRow;
+    }
     public DaemonClient? Client { get; set; }
     public Func<object, bool>? SendCommand { get; set; }
 
@@ -18,14 +26,11 @@ public sealed partial class FeaturesCard : UserControl
     private readonly SectionTransitions _sections;
     private readonly DispatcherQueueTimer _volumeDebounce;
     private readonly DispatcherQueueTimer _volumeTimeout;
-    private byte? _desiredVolume;
-    private byte? _sentVolume;
-    private byte _reportedVolume = 25;
+    private readonly LiveSettingEdit<ConversationPolicy> _policy = new();
     private string _deviceId = "";
     private CompanionPreferences _preferences = new();
-    private ConversationPolicy? _desiredPolicy;
+    private ulong _preferencesEpoch;
     private ulong _policyRequest;
-    private static string Percent(double value) => System.Math.Clamp(value, 0, 100).ToString("0.#########", System.Globalization.CultureInfo.InvariantCulture);
 
     public FeaturesCard()
     {
@@ -38,29 +43,14 @@ public sealed partial class FeaturesCard : UserControl
         _volumeTimeout = DispatcherQueue.CreateTimer();
         _volumeTimeout.Interval = System.TimeSpan.FromSeconds(3);
         _volumeTimeout.IsRepeating = false;
-        _volumeTimeout.Tick += (_, _) =>
-        {
-            if (!IsLoaded) return;
-            if (_volumeDebounce.IsRunning) return;
-            _desiredVolume = null;
-            _desiredPolicy = null;
-            _applying = true;
-            ConversationVolumeSlider.Value = _reportedVolume;
-            ConversationVolumeText.Text = $"{_reportedVolume}%";
-            _applying = false;
-            RenderPolicy();
-            ConversationVolumeError.Visibility = Visibility.Visible;
-            Client?.RequestState();
-            Client?.RequestCompanionStatus();
-        };
+        _volumeTimeout.Tick += (_, _) => PolicyFailed();
         Unloaded += (_, _) =>
         {
             if (_volumeDebounce.IsRunning) SendConversationVolume();
             _volumeDebounce.Stop();
             _volumeTimeout.Stop();
-            _desiredVolume = null;
-            _desiredPolicy = null;
-            _sentVolume = null;
+            _policy.Cancel();
+            _policyRequest = 0;
             ConversationVolumeError.Visibility = Visibility.Collapsed;
         };
     }
@@ -68,15 +58,10 @@ public sealed partial class FeaturesCard : UserControl
     public bool Update(Snapshot s)
     {
         _sections.Capture();
-        if (_deviceId != s.DeviceId)
+        if (_deviceId != s.DeviceId || _preferencesEpoch != Client?.SessionEpoch)
         {
             _deviceId = s.DeviceId;
-            _volumeDebounce.Stop();
-            _volumeTimeout.Stop();
-            _desiredVolume = _sentVolume = null;
-            _desiredPolicy = null;
-            _policyRequest = 0;
-            ConversationVolumeError.Visibility = Visibility.Collapsed;
+            RefreshPolicy();
         }
         _applying = true;
         try
@@ -89,29 +74,18 @@ public sealed partial class FeaturesCard : UserControl
             AllowOffDivider.Visibility = AllowOffRow.Visibility == Visibility.Visible &&
                 (ConvAwarenessRow.Visibility == Visibility.Visible || AdaptiveVolumeRow.Visibility == Visibility.Visible)
                 ? Visibility.Visible : Visibility.Collapsed;
-            Visibility = new[] { ConvAwarenessRow, AdaptiveVolumeRow, AllowOffRow }.Any(row => row.Visibility == Visibility.Visible)
+            Visibility = (_offDetached ? new[] { ConvAwarenessRow, AdaptiveVolumeRow } : new[] { ConvAwarenessRow, AdaptiveVolumeRow, AllowOffRow }).Any(row => row.Visibility == Visibility.Visible)
                 ? Visibility.Visible : Visibility.Collapsed;
-            ConversationVolumeExpander.Visibility = SendCommand is null && ConvAwarenessRow.Visibility == Visibility.Visible && ConvAwarenessSwitch.IsOn ? Visibility.Visible : Visibility.Collapsed;
-            _reportedVolume = s.ConversationVolume;
-            if (_sentVolume == s.ConversationVolume && !_volumeDebounce.IsRunning)
-            {
-                if (_desiredVolume == s.ConversationVolume) _desiredVolume = null;
-                _sentVolume = null;
-                _volumeTimeout.Stop();
-                ConversationVolumeError.Visibility = Visibility.Collapsed;
-            }
-            if (CurrentPolicy is null)
-            {
-                ConversationVolumeSlider.Value = _desiredVolume ?? s.ConversationVolume;
-                ConversationVolumeText.Text = $"{ConversationVolumeSlider.Value:0}%";
-            }
+            ConversationVolumeDivider.Visibility = ConversationVolumeExpander.Visibility =
+                SendCommand is null && ConvAwarenessRow.Visibility == Visibility.Visible && ConvAwarenessSwitch.IsOn
+                    ? Visibility.Visible : Visibility.Collapsed;
             RenderPolicy();
 
             void Set(ToggleSwitch toggle, Grid row, byte id)
             {
                 row.Visibility = DeviceModels.SupportsControl(s, id) ? Visibility.Visible : Visibility.Collapsed;
                 toggle.IsOn = DeviceSettingStatus.DisplayValue(s, id) == 1;
-                toggle.IsEnabled = DeviceSettingStatus.CanChange(s, id);
+                toggle.IsEnabled = ListeningModePolicy.CanChangeFeature(s, id);
                 bool retainedChoice = id == Feature.ConversationalAwareness && s.DeviceControlsRequested.ContainsKey(id);
                 string status = toggle.IsEnabled && DeviceSettingStatus.DisplayValue(s, id).HasValue && !retainedChoice ? "" : DeviceSettingStatus.Text(s, id);
                 AutomationProperties.SetHelpText(toggle, status);
@@ -147,65 +121,47 @@ public sealed partial class FeaturesCard : UserControl
 
     private void ConversationVolume_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
     {
-        if (_applying || !IsLoaded) return;
-        if ((_desiredPolicy ?? CurrentPolicy) is { } policy)
-        {
-            string first = Percent(e.NewValue);
-            string second = decimal.Parse(policy.Second, System.Globalization.CultureInfo.InvariantCulture) > decimal.Parse(first, System.Globalization.CultureInfo.InvariantCulture)
-                ? first : policy.Second;
-            EditPolicy(policy with { First = first, Second = second });
-            return;
-        }
-        _desiredVolume = (byte)System.Math.Clamp(System.Math.Round(e.NewValue), 0, 100);
-        ConversationVolumeError.Visibility = Visibility.Collapsed;
-        ConversationVolumeText.Text = $"{_desiredVolume}%";
-        _volumeDebounce.Stop();
-        _volumeDebounce.Start();
+        if (!_applying && IsLoaded && _policy.Displayed is { } policy)
+            EditPolicy(LiveDeviceChoices.WithSpeakingLevel(policy, e.NewValue, first: true));
     }
 
     private void SendConversationVolume()
     {
-        if (_desiredPolicy is { IsValid: true } policy)
-        {
-            _policyRequest = (ulong)Random.Shared.NextInt64(1, long.MaxValue);
-            if (Client?.SetCompanionPreference("conversation_policy", policy, _deviceId, _policyRequest) == true)
-            { _volumeTimeout.Stop(); _volumeTimeout.Start(); }
-            else PolicyFailed();
-            return;
-        }
-        if (_desiredVolume is byte percent && Client is { } client)
-        {
-            _sentVolume = percent;
-            client.Send(new SetConversationVolumeCmd { Percent = percent });
-            _volumeTimeout.Stop();
+        if (_policy.Take() is not { } policy) return;
+        _policyRequest = (ulong)Random.Shared.NextInt64(1, long.MaxValue);
+        if (Client is { IsReady: true } client && client.SessionEpoch == _preferencesEpoch &&
+            client.SetCompanionPreference("conversation_policy", policy, _deviceId, _policyRequest))
             _volumeTimeout.Start();
-        }
+        else PolicyFailed();
     }
-
-    private ConversationPolicy? CurrentPolicy => _preferences.Matches(_deviceId) ? _preferences.Conversation : null;
 
     public void UpdatePreferences(CompanionPreferences preferences)
     {
         _preferences = preferences;
-        if (!preferences.Matches(_deviceId))
-        {
-            _desiredPolicy = null;
-            _volumeDebounce.Stop();
-            _volumeTimeout.Stop();
-            _policyRequest = 0;
-        }
-        if (_desiredPolicy == CurrentPolicy)
-        {
-            _desiredPolicy = null;
-            _volumeTimeout.Stop();
-            ConversationVolumeError.Visibility = Visibility.Collapsed;
-        }
+        _preferencesEpoch = Client?.SessionEpoch ?? 0;
+        RefreshPolicy();
         RenderPolicy();
+    }
+
+    private void RefreshPolicy()
+    {
+        var current = LiveDeviceChoices.Conversation(_preferences, _deviceId, _preferencesEpoch, Client?.SessionEpoch);
+        bool submitted = _policy.Busy;
+        _policy.Update($"{_deviceId}/{_preferencesEpoch}", current is not null, current, null);
+        if (!_policy.Busy)
+        {
+            _policyRequest = 0;
+            _volumeTimeout.Stop();
+            if (submitted || current is null) ConversationVolumeError.Visibility = Visibility.Collapsed;
+            if (_policy.Desired is not null && !_volumeDebounce.IsRunning) _volumeDebounce.Start();
+        }
+        if (_policy.Desired is null) _volumeDebounce.Stop();
     }
 
     public void CompletePreference(DaemonEvent.CommandResult result)
     {
-        if (result.Command == "companion_set_preference" && result.RequestId == _policyRequest && !result.Ok) PolicyFailed();
+        if (_policyRequest != 0 && result.Command == "companion_set_preference" &&
+            result.RequestId == _policyRequest && !result.Ok) PolicyFailed();
     }
 
     private void RenderPolicy()
@@ -214,16 +170,21 @@ public sealed partial class FeaturesCard : UserControl
         _applying = true;
         try
         {
-            var policy = _desiredPolicy ?? CurrentPolicy;
-            ConversationPolicyControls.Visibility = ConversationSecondControls.Visibility = policy is null ? Visibility.Collapsed : Visibility.Visible;
-            if (policy is null) return;
+            ConversationVolumeExpander.IsEnabled = _policy.Displayed is not null;
+            AutomationProperties.SetHelpText(ConversationVolumeExpander, _policy.Displayed is null
+                ? Localize.Get("CompanionSettings.Unavailable") : "");
+            if (_policy.Displayed is not { } policy)
+            {
+                ConversationVolumeExpander.IsExpanded = false;
+                return;
+            }
             ConversationMode.SelectedIndex = policy.Mode == "relative" ? 1 : 0;
             double first = double.Parse(policy.First, System.Globalization.CultureInfo.InvariantCulture);
             ConversationVolumeSlider.Value = first;
-            ConversationVolumeText.Text = policy.First + "%";
-            ConversationSecondSlider.Maximum = first;
+            ConversationVolumeText.Text = (first / 100).ToString("0.#########%");
+            ConversationSecondSlider.IsEnabled = first > 0;
             ConversationSecondSlider.Value = double.Parse(policy.Second, System.Globalization.CultureInfo.InvariantCulture);
-            ConversationSecondText.Text = policy.Second + "%";
+            ConversationSecondText.Text = (ConversationSecondSlider.Value / 100).ToString("0.#########%");
             ConversationPause.IsOn = policy.PauseMedia;
         }
         finally { _applying = applying; }
@@ -231,8 +192,8 @@ public sealed partial class FeaturesCard : UserControl
 
     private void EditPolicy(ConversationPolicy policy)
     {
-        if (!policy.IsValid || Client?.IsReady != true || !_preferences.Matches(_deviceId)) return;
-        _desiredPolicy = policy;
+        if (!policy.IsValid || Client is not { IsReady: true } client || _preferencesEpoch != client.SessionEpoch || _policy.Displayed is null) return;
+        _policy.Edit(policy);
         ConversationVolumeError.Visibility = Visibility.Collapsed;
         RenderPolicy();
         _volumeDebounce.Stop();
@@ -241,22 +202,24 @@ public sealed partial class FeaturesCard : UserControl
 
     private void ConversationMode_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (!_applying && IsLoaded && (_desiredPolicy ?? CurrentPolicy) is { } policy)
+        if (!_applying && IsLoaded && _policy.Displayed is { } policy)
             EditPolicy(policy with { Mode = ConversationMode.SelectedIndex == 1 ? "relative" : "abs_cap" });
     }
     private void ConversationSecond_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
     {
-        if (!_applying && IsLoaded && (_desiredPolicy ?? CurrentPolicy) is { } policy)
-            EditPolicy(policy with { Second = Percent(e.NewValue) });
+        if (!_applying && IsLoaded && _policy.Displayed is { } policy)
+            EditPolicy(LiveDeviceChoices.WithSpeakingLevel(policy, e.NewValue, first: false));
     }
     private void ConversationPause_Toggled(object sender, RoutedEventArgs e)
     {
-        if (!_applying && IsLoaded && (_desiredPolicy ?? CurrentPolicy) is { } policy)
+        if (!_applying && IsLoaded && _policy.Displayed is { } policy)
             EditPolicy(policy with { PauseMedia = ConversationPause.IsOn });
     }
     private void PolicyFailed()
     {
-        _desiredPolicy = null;
+        _policy.Cancel();
+        _policyRequest = 0;
+        _volumeDebounce.Stop();
         _volumeTimeout.Stop();
         RenderPolicy();
         ConversationVolumeError.Visibility = Visibility.Visible;

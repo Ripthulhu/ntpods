@@ -23,7 +23,7 @@ const FIELD_SERVICE: u32 = 1;
 const FIELD_COMMAND_PAYLOAD: u32 = 3;
 // Legacy report IDs from LibrePods PR #702 and the maintainer's firmware notes:
 // 8* uses service 19; 9* enables on 84 and reports on 20. Discovery takes precedence.
-const HEART_RATE_REPORT_SERVICES: [u64; 3] = [84, 20, 19];
+const HEART_RATE_REPORT_SERVICES: [u8; 3] = [84, 20, 19];
 const HEART_RATE_PAYLOAD_LENGTH: usize = 18;
 const HEART_RATE_BPM_OFFSET: usize = 1;
 /// Confidence is about 20 during warm-up and 160..240 once locked (LibrePods PR #702
@@ -86,8 +86,7 @@ struct HeartRateCommand {
 /// Reassembles RTBuddy frames and extracts verified HEARTRATE samples.
 pub struct RtBuddyHeartRateDecoder {
     carry: Vec<u8>,
-    report_service: Option<u8>,
-    awaiting_descriptor: bool,
+    report_services: [Option<u8>; 3],
 }
 
 /// One validated reading: BPM plus the sensor's confidence byte (payload[2]).
@@ -107,30 +106,38 @@ impl RtBuddyHeartRateDecoder {
     pub fn new() -> Self {
         RtBuddyHeartRateDecoder {
             carry: Vec::new(),
-            report_service: None,
-            awaiting_descriptor: false,
+            report_services: HEART_RATE_REPORT_SERVICES.map(Some),
         }
     }
 
     /// Report discovery must not change the separate firmware-specific activation IDs.
-    pub fn set_report_service(&mut self, service: Option<u8>) {
-        self.awaiting_descriptor =
-            (self.report_service.is_some() || self.awaiting_descriptor) && service.is_none();
-        self.report_service = service;
+    pub fn set_report_services(
+        &mut self,
+        service: Option<u8>,
+        seen: bool,
+        retired: impl Fn(u8) -> bool,
+    ) {
+        self.report_services = if seen || service.is_some() {
+            [service, None, None]
+        } else {
+            HEART_RATE_REPORT_SERVICES.map(|id| (!retired(id)).then_some(id))
+        };
+        self.carry.clear();
+    }
+
+    pub fn clear_partial(&mut self) {
         self.carry.clear();
     }
 
     /// Device-supplied mappings and partial frames belong to one connection.
     pub fn reset(&mut self) {
-        self.carry.clear();
-        self.report_service = None;
-        self.awaiting_descriptor = false;
+        *self = Self::new();
     }
 
     /// Feed one received chunk; returns any newly-decoded samples.
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<HrSample> {
         let mut samples = Vec::new();
-        if chunk.is_empty() || self.awaiting_descriptor {
+        if chunk.is_empty() || self.report_services == [None; 3] {
             return samples;
         }
 
@@ -178,7 +185,7 @@ impl RtBuddyHeartRateDecoder {
             }
 
             let frame = &data[frame_offset..frame_offset + frame_length];
-            if let Some(sample) = classify_frame(frame, self.report_service) {
+            if let Some(sample) = classify_frame(frame, &self.report_services) {
                 samples.push(sample);
             }
             cursor = frame_offset + frame_length;
@@ -189,7 +196,7 @@ impl RtBuddyHeartRateDecoder {
 }
 
 /// Accept only live heart-rate frames with a valid payload, BPM and confidence.
-fn classify_frame(frame: &[u8], report_service: Option<u8>) -> Option<HrSample> {
+fn classify_frame(frame: &[u8], report_services: &[Option<u8>; 3]) -> Option<HrSample> {
     let top_level = parse_proto_message(frame, AACP_RTBUDDY_HEADER_LENGTH, frame.len())?;
 
     let log_type = top_level
@@ -208,7 +215,7 @@ fn classify_frame(frame: &[u8], report_service: Option<u8>) -> Option<HrSample> 
                 field.value_start,
                 field.value_end,
                 0,
-                report_service,
+                report_services,
                 &mut commands,
             );
         }
@@ -241,7 +248,7 @@ fn collect_heart_rate_commands(
     start: usize,
     end: usize,
     depth: u32,
-    report_service: Option<u8>,
+    report_services: &[Option<u8>; 3],
     commands: &mut Vec<HeartRateCommand>,
 ) {
     if depth > MAX_COMMAND_ENVELOPE_DEPTH || commands.len() >= MAX_COMMANDS_PER_FRAME {
@@ -253,12 +260,10 @@ fn collect_heart_rate_commands(
     };
     let service = message.first_varint(FIELD_SERVICE);
 
-    if service.is_some_and(|s| {
-        report_service.map_or_else(
-            || HEART_RATE_REPORT_SERVICES.contains(&s),
-            |id| s == u64::from(id),
-        )
-    }) {
+    if service
+        .and_then(|id| u8::try_from(id).ok())
+        .is_some_and(|id| report_services.contains(&Some(id)))
+    {
         let mut payloads: Vec<Vec<u8>> = Vec::new();
         for field in &message.fields {
             if field.number == FIELD_COMMAND_PAYLOAD && field.wire_type == WIRE_LENGTH_DELIMITED {
@@ -286,7 +291,7 @@ fn collect_heart_rate_commands(
                 field.value_start,
                 field.value_end,
                 depth + 1,
-                report_service,
+                report_services,
                 commands,
             );
         }
@@ -527,18 +532,18 @@ mod tests {
             assert_eq!(decoder.feed(&frame(id)), expected);
         }
         assert!(decoder.feed(&frame(27)).is_empty());
-        decoder.set_report_service(Some(27));
+        decoder.set_report_services(Some(27), true, |_| false);
         assert_eq!(decoder.feed(&frame(27)), expected);
         for id in [19, 20, 84] {
             assert!(decoder.feed(&frame(id)).is_empty());
         }
-        decoder.set_report_service(None);
+        decoder.set_report_services(None, true, |_| false);
         for id in [19, 20, 27, 84] {
             assert!(decoder.feed(&frame(id)).is_empty());
         }
-        decoder.set_report_service(None);
+        decoder.set_report_services(None, true, |_| false);
         assert!(decoder.feed(&frame(20)).is_empty());
-        decoder.set_report_service(Some(28));
+        decoder.set_report_services(Some(28), true, |_| false);
         assert_eq!(decoder.feed(&frame(28)), expected);
         assert!(decoder.feed(&frame(20)).is_empty());
         decoder.reset();
@@ -547,12 +552,28 @@ mod tests {
     }
 
     #[test]
+    fn retired_fallback_ids_stay_blocked_until_explicitly_mapped_or_reconnected() {
+        let mut decoder = RtBuddyHeartRateDecoder::new();
+        decoder.set_report_services(None, false, |id| matches!(id, 19 | 84));
+        assert!(decoder.feed(&frame(19)).is_empty());
+        assert!(decoder.feed(&frame(84)).is_empty());
+        assert_eq!(decoder.feed(&frame(20)).len(), 1);
+        decoder.set_report_services(Some(19), true, |_| true);
+        assert_eq!(decoder.feed(&frame(19)).len(), 1);
+        assert!(decoder.feed(&frame(20)).is_empty());
+        decoder.set_report_services(None, true, |id| id == 19);
+        assert!(decoder.feed(&frame(20)).is_empty());
+        decoder.reset();
+        assert_eq!(decoder.feed(&frame(84)).len(), 1);
+    }
+
+    #[test]
     fn descriptor_refresh_discards_partial_samples_and_keeps_payload_validation() {
         let mut decoder = RtBuddyHeartRateDecoder::new();
         let sample = frame(27);
-        decoder.set_report_service(Some(27));
+        decoder.set_report_services(Some(27), true, |_| false);
         assert!(decoder.feed(&sample[..24]).is_empty());
-        decoder.set_report_service(Some(27));
+        decoder.set_report_services(Some(27), true, |_| false);
         assert!(decoder.feed(&sample[24..]).is_empty());
         assert_eq!(decoder.feed(&sample).len(), 1);
         let mut warmup = sample.clone();

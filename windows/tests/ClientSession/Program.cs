@@ -213,8 +213,30 @@ await using (var client = new DaemonClient(name + "-events", name + "-cmds", () 
         await Until(() => Volatile.Read(ref lastLid) is not null);
         Check(Volatile.Read(ref lastLid) is DaemonEvent.PairedLid("001122334455", false, 2),
             "A paired lid edge must reach the client with its exact owner and order.");
-        Check(client.Send(new SetVolumeCmd { Percent = 30 }), "A ready connection accepts commands.");
-        Check((await first.Read())!.Contains("\"percent\":30"), "The connected writer must deliver the requested command.");
+        DaemonEvent.CommandResult? settingsResult = null;
+        client.CommandResultReceived += result => Volatile.Write(ref settingsResult, result);
+        await first.Event("""{"event":"command_result","command":"set_headphone_accommodations","request_id":17,"ok":false,"message":"Unavailable"}""");
+        await first.Event("{\"event\":\"state\",\"device_id\":\"001122334455\",\"connected\":true}");
+        await Until(() => Volatile.Read(ref last)?.DeviceId == "001122334455");
+        Check(Volatile.Read(ref settingsResult) is { Command: "set_headphone_accommodations", RequestId: 17, Ok: false } &&
+            client.IsReady && client.SessionEpoch == firstEpoch,
+            "A settings result and the following state must reach the same pipe session.");
+        string displayedPair = Volatile.Read(ref last)!.DeviceId;
+        Check(client.SetVolume(30, displayedPair, firstEpoch), "A ready connection accepts volume changes.");
+        client.StepVolume(-2, displayedPair);
+        Check(client.ToggleMute(displayedPair, firstEpoch), "A ready connection accepts mute changes.");
+        await first.Event("{\"event\":\"state\",\"device_id\":\"aabbccddeeff\",\"connected\":true}");
+        await Until(() => Volatile.Read(ref last)?.DeviceId == "aabbccddeeff");
+        foreach (string expected in new[] { "set_volume", "step_volume", "toggle_mute" })
+        {
+            using var sent = JsonDocument.Parse((await first.Read())!);
+            var command = sent.RootElement;
+            Check(command.GetProperty("cmd").GetString() == expected &&
+                command.GetProperty("device_id").GetString() == displayedPair &&
+                (expected != "set_volume" || command.GetProperty("percent").GetByte() == 30) &&
+                (expected != "step_volume" || command.GetProperty("delta").GetInt32() == -2),
+                "Queued volume changes must retain the pair displayed before the selection changed.");
+        }
         int before = Volatile.Read(ref disconnected);
         first.Commands.Dispose();
         // No user command: the idle probe must notice a closed command direction.
@@ -241,7 +263,10 @@ await using (var client = new DaemonClient(name + "-events", name + "-cmds", () 
         await Until(() => Volatile.Read(ref lastCompanion) is { DeviceId: "aabbccddeeff" });
         Check(Volatile.Read(ref lastCompanion) is { Connected: false, Phase: "waiting", Error: "unavailable" },
             "Replacement companion status is forwarded without inventing a connected phone.");
-        client.Send(new SetVolumeCmd { Percent = 55 });
+        await Until(() => Volatile.Read(ref last)?.SessionEpoch == secondEpoch);
+        Check(!client.Send(new SetVolumeCmd { Percent = 95 }, firstEpoch) &&
+            !client.Send(new ToggleMuteCmd(), firstEpoch), "Stale volume or mute actions must not reach a replacement session.");
+        Check(client.Send(new SetVolumeCmd { Percent = 55 }, secondEpoch), "Fresh volume changes must still work.");
         Check((await second.Read())!.Contains("\"percent\":55"), "Queued commands from the old session must not replay.");
         int before = Volatile.Read(ref disconnected);
         for (int i = 0; i < 64; i++) client.Send(new SetVolumeCmd { Percent = 40 });
@@ -272,16 +297,15 @@ for (int attempt = 0; attempt < 5; attempt++)
     start.ArgumentList.Add(mismatch);
     using var process = Process.Start(start)!;
     Task<string> childError = process.StandardError.ReadToEndAsync();
-    // Arm the child server's accept before the client can connect and reject it.
-    // Otherwise Windows can report ERROR_NO_DATA from WaitForConnectionAsync:
-    // the correct PID rejection already closed the pipe before accept began.
+    // Accept on both pipes before starting the client. PID rejection can close either immediately.
     Check(await process.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)) == "commands-ready",
         "The command fixture must be accepting connections before the mismatch test starts.");
     await using var client = new DaemonClient(mismatch + "-events", mismatch + "-cmds", () => null);
     int ready = 0;
     client.ConnectionChanged += connected => { if (connected) Interlocked.Increment(ref ready); };
+    Task eventsConnected = events.WaitForConnectionAsync();
     client.Start();
-    await events.WaitForConnectionAsync().WaitAsync(TimeSpan.FromSeconds(10));
+    await eventsConnected.WaitAsync(TimeSpan.FromSeconds(10));
     await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
     Check(process.ExitCode == 0 && ready == 0 && !client.IsReady,
         $"Pipes from two backend processes must never form a ready session. Exit={process.ExitCode}, ready={ready}, IsReady={client.IsReady}. {await childError}");

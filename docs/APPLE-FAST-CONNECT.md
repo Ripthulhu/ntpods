@@ -6,14 +6,14 @@ connection/configuration requests. NTPods currently uses Windows' ordinary
 L2CAP channels; the [decoder](../windows/docs/pfc_decode.py) described here is
 an offline analysis tool.
 
-Evidence includes AirPods Pro 3 connections on firmware 9A348 and Tahoe
-26.7.1 (25G241), plus that guest's `bluetoothd`. Captures cover both setup and
-audible AAC-ELD playback. The [Tahoe audio reference](MACOS-AUDIO-CAPTURE-2026-10-12.md)
-records the executable hash and audio findings.
+The three setup traces below cover AirPods Pro 3 / 9A348 with Tahoe 26.7.1
+(25G241). They end before media starts. The [Tahoe audio reference](research/MACOS-AUDIO-CAPTURE-2026-10-12.md)
+identifies the matching `bluetoothd` binary and separate playback evidence.
+See [Windows pairing](#ntpods-pairing) for the current app workflow.
 
 ## Exchange
 
-The three bud-initiated setup captures follow this sequence:
+The buds initiated setup in all three traces.
 
 | Transport | Direction | PFC message |
 | --- | --- | --- |
@@ -151,8 +151,8 @@ state. Its handler at `0x1004488E1` calls `AVDTP_Start` at `0x10012B5E9`, which
 sends ordinary signal `07` and waits for acceptance. The accepted response
 advances the endpoint to Streaming. Both setup paths also use the same dynamic
 latency eligibility checks before common audio setup at `0x100448FB2`.
-This static path establishes no PFC-specific buffer setting or bypass of the
-Start response; the captures do not verify the playback exchange on the wire.
+The code shows no PFC-specific buffer setting. The three setup traces end
+before they can verify the Start exchange.
 
 ## Windows boundary
 
@@ -217,9 +217,7 @@ Subtype `07` does not share the normal lid/battery layout and is excluded here.
 Native Swift Pair requires the peripheral's Microsoft payload; PFC supplies no
 such advertisement. Windows' [advertisement publisher](https://learn.microsoft.com/en-us/uwp/api/windows.devices.bluetooth.advertisement.bluetoothleadvertisementpublisher)
 transmits local advertisements and cannot submit a received Apple advertisement
-to Swift Pair. No route with unchanged AirPods firmware has been demonstrated.
-A relay remains untested, including device identity, pairing-mode lifetime and
-radio behavior.
+to Swift Pair. NTPods uses the Windows pairing workflow below.
 
 ### NTPods pairing
 
@@ -260,7 +258,7 @@ lets the desktop app supply that confirmation handler.
 
 Select one complete, reassembled PFC payload from TShark/Wireshark. Exclude the
 HCI, L2CAP and signaling headers; retain the inner length for Echo requests.
-Pass its hexadecimal bytes to the offline helper:
+Run the helper from the repository root with the payload in hexadecimal.
 
 ```powershell
 # Synthetic A2DP descriptor carrying a 150 ms delay.
@@ -280,5 +278,5 @@ The pinned [Apple Wireshark dissector](https://github.com/pabloaul/apple-wiresha
 helps locate traffic, but its message names differ from the verified wire
 types, it truncates two bytes from Echo responses, and its TLV parser assumes
 one-byte lengths. Verify the raw payload before interpreting its labels.
-Background: [Apple's profile setup patent](https://patents.google.com/patent/US20190373430A1/en)
+See also [Apple's profile setup patent](https://patents.google.com/patent/US20190373430A1/en)
 and [ToothPicker, appendix A.1.2](https://www.usenix.org/system/files/woot20-paper-heinze.pdf).

@@ -8,6 +8,8 @@ internal static class IslandTakeoverChecks
     {
         const string first = "001122334455";
         const string second = "aabbccddeeff";
+        CheckActivity(check, first, second);
+        CheckFilters(check, first, second);
         var snapshot = Nearby(first);
         var policy = new IslandTakeover();
         policy.ObserveSnapshot(snapshot, 0);
@@ -87,6 +89,7 @@ internal static class IslandTakeoverChecks
 
     private static void CheckAutomaticReturn(Action<bool, string> check, string first, string second)
     {
+        CheckActivity(check, first, second);
         var snapshot = Nearby(first);
         snapshot.PlaybackMode = "aac_eld";
         snapshot.PlaybackState = "starting";
@@ -130,6 +133,123 @@ internal static class IslandTakeoverChecks
         snapshot.PlaybackState = "disconnected";
         policy.ObserveSnapshot(snapshot, 21_001);
         check(!policy.InGrace(21_001), "A daemon session cannot inherit old playback-start grace.");
+    }
+
+    private static void CheckActivity(Action<bool, string> check, string first, string second)
+    {
+        var presence = new IslandPresence();
+        var snapshot = Nearby(first);
+        check(presence.Update(snapshot), "A fresh nearby report can open the battery island.");
+        snapshot.Connected = snapshot.AudioOutputReady = true;
+        check(!presence.Update(snapshot, nearbyVisible: true) && !presence.Update(snapshot),
+            "An on-screen nearby island becomes connected in place without restarting its hold.");
+        snapshot.AudioOutputReady = false;
+        presence.Update(snapshot);
+        snapshot.AudioOutputReady = true;
+        check(presence.Update(snapshot), "Connection can be announced after a nearby island has expired.");
+
+        var activity = new IslandActivity();
+        snapshot.Anc = 2;
+        snapshot.AudioOwned = true;
+        check(activity.Update(snapshot, 0) is null, "Initial mode and ownership are silent.");
+        snapshot.Anc = 1;
+        snapshot.DeviceControlsPending[0x0d] = 1;
+        check(activity.Update(snapshot, 1) is null, "A pending setting cannot supply a mode.");
+        snapshot.DeviceControlsPending.Clear();
+        snapshot.AncUnconfirmed = true;
+        check(activity.Update(snapshot, 2) is null, "An unconfirmed mode remains silent.");
+        snapshot.AncUnconfirmed = false;
+        check(activity.Update(snapshot, 3)?.Icon == IslandMessageIcon.Off && activity.Update(snapshot, 4) is null,
+            "Confirmed Off has its own icon and repeated snapshots are silent.");
+        snapshot.ConversationDucking = true;
+        snapshot.Anc = 3;
+        check(activity.Update(snapshot, 50) is null, "Speech-induced transparency is silent.");
+        snapshot.ConversationDucking = false;
+        activity.Update(snapshot, 100);
+        snapshot.Anc = 1;
+        check(activity.Update(snapshot, 1099) is null, "A delayed return from speech stays silent.");
+        snapshot.Anc = 4;
+        check(activity.Update(snapshot, 1100)?.Icon == IslandMessageIcon.Adaptive,
+            "A distinct mode change remains visible after speech.");
+        snapshot.ConversationDucking = true;
+        snapshot.DeviceControlsPending[0x0d] = 3;
+        activity.Update(snapshot, 1200);
+        snapshot.DeviceControlsPending.Clear();
+        snapshot.Anc = 3;
+        check(activity.Update(snapshot, 1201)?.Icon == IslandMessageIcon.Transparency,
+            "Manually requested transparency still requires a matching confirmation during speech.");
+
+        snapshot.AudioOutputReady = false;
+        snapshot.AudioOwned = null;
+        check(activity.Update(snapshot, 1300) is null, "Losing output readiness or ownership data is not a handoff.");
+        snapshot.AudioOwned = false;
+        check(activity.Update(snapshot, 1301)?.Icon == IslandMessageIcon.Moved && activity.Update(snapshot, 1302) is null,
+            "Only confirmed ownership loss can report movement away.");
+        snapshot.AudioOwned = true;
+        check(activity.Update(snapshot, 1400) is null, "Ownership without a usable output cannot report a return.");
+        snapshot.AudioOutputReady = true;
+        check(activity.Update(snapshot, 1401)?.Icon == IslandMessageIcon.Returned && activity.Update(snapshot, 1402) is null,
+            "Returning to the local ready output is announced once.");
+        snapshot.DeviceId = second;
+        snapshot.AudioOwned = false;
+        snapshot.Anc = 2;
+        check(activity.Update(snapshot, 1500) is null, "A different pair establishes its own baseline.");
+        snapshot.AudioOwned = true;
+        activity.Update(snapshot, 1600);
+        snapshot.LinkStale = true;
+        snapshot.AudioOwned = false;
+        check(activity.Update(snapshot, 1601) is null, "A stale link cannot announce a handoff.");
+        snapshot.LinkStale = false;
+        check(activity.Update(snapshot, 1602) is null, "Recovery starts with a new ownership baseline.");
+        snapshot.AudioOwned = true;
+        activity.Update(snapshot, 1700);
+        snapshot.AudioOwned = false;
+        snapshot.Anc = 4;
+        check(activity.Update(snapshot, 1701, sessionEpoch: 1) is null,
+            "A fast pipe reconnect starts a new baseline even if the old disconnect callback was skipped.");
+    }
+
+    private static void CheckFilters(Action<bool, string> check, string first, string second)
+    {
+        var defaults = System.Text.Json.JsonSerializer.Deserialize<IslandPreferences>("{}");
+        check(defaults is { Connections: true, Handoffs: true, ListeningModes: true },
+            "Existing installations announce all three kinds of Island events.");
+        var muted = new IslandPreferences(false, false, false);
+        check(System.Text.Json.JsonSerializer.Deserialize<IslandPreferences>(
+            System.Text.Json.JsonSerializer.Serialize(muted)) == muted,
+            "Every Island preference survives a settings round trip.");
+
+        var snapshot = Nearby(first);
+        snapshot.AudioOutputReady = true;
+        snapshot.AudioOwned = true;
+        snapshot.Anc = 2;
+        var activity = new IslandActivity();
+        activity.Update(snapshot, 0);
+        snapshot.AudioOwned = false;
+        snapshot.Anc = 4;
+        check(activity.Update(snapshot, 1, preferences: muted) is null && activity.Update(snapshot, 2) is null,
+            "Enabling notices cannot replay a muted handoff or listening change.");
+        snapshot.AudioOwned = true;
+        snapshot.Anc = 1;
+        var modes = new IslandPreferences(Handoffs: false);
+        check(activity.Update(snapshot, 3, preferences: modes)?.Icon == IslandMessageIcon.Off && activity.HandoffObserved,
+            "A filtered return allows a simultaneous mode notice without a second connection announcement.");
+        check(activity.Update(snapshot, 3, preferences: modes) is null && !activity.HandoffObserved,
+            "The handoff filter only affects the matching snapshot.");
+        snapshot.AudioOwned = false;
+        snapshot.Anc = 2;
+        check(activity.Update(snapshot, 4, preferences: muted with { Handoffs = true })?.Icon == IslandMessageIcon.Moved,
+            "Listening-mode preferences leave confirmed handoffs independent.");
+        snapshot.DeviceId = second;
+        snapshot.AudioOwned = true;
+        check(activity.Update(snapshot, 5) is null, "Another pair cannot announce the first pair's return.");
+
+        check(OverlayText.IsConnection(OverlayText.Resolve("Disconnected")) &&
+            OverlayText.IsConnection(OverlayText.Resolve("Connected  ·  Left 75%")) &&
+            OverlayText.IsConnection(OverlayText.Resolve("AirPod in case")) &&
+            !OverlayText.IsConnection(OverlayText.Resolve("Case battery low — 10%")) &&
+            !OverlayText.IsConnection(OverlayText.Resolve("Microphone ready — high quality")),
+            "Connection notices have a separate filter from low battery and microphone events.");
     }
 
     private static void CheckCloseOwnership(Action<bool, string> check, string deviceId)

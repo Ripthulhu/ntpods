@@ -2,6 +2,14 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using NTPods.WinUI.Ipc;
 
+CompanionPairingChecks.Run();
+
+if (args is ["--accommodations", var accommodationsInput, var accommodationsOutput])
+{
+    AccommodationsChecks.Run(accommodationsInput, accommodationsOutput);
+    return;
+}
+
 if (args is ["--dongle", var dongleInput, var dongleOutput])
 {
     DongleChecks.Run(dongleInput, dongleOutput);
@@ -20,14 +28,37 @@ static void Check(bool condition, string message)
 }
 
 Check(args.Length == 2, "usage: IpcContract INPUT OUTPUT");
+{
+    const string batteryReport = """
+        {"event":"state","battery_health":{"session":42,"pending":false,"unavailable":false,
+          "left":{"received_ms":123,"cycles":54,"capacity_deci_mah":583,"temperature_c":[-5,27,38]},
+          "case":{"received_ms":456,"wireless_seconds":2147483685}}}
+        """;
+    Check(Wire.ParseEvent(batteryReport) is DaemonEvent.State { Snapshot.BatteryHealth: {
+        Session: 42, CanRead: true, Left: { Cycles: 54, CapacityDeciMah: 583, TemperatureC: [-5, 27, 38] },
+        Right: null, Case.WirelessSeconds: 2147483685 } },
+        "Battery reports preserve physical side, optional counters, signed temperatures and capacity units.");
+    Check(Wire.ParseEvent(batteryReport.Replace("\"unavailable\":false", "\"unavailable\":true"))
+        is DaemonEvent.State { Snapshot.BatteryHealth.CanRead: true },
+        "A temporary failure still allows another battery read.");
+    Check(Wire.ParseEvent(batteryReport.Replace("\"pending\":false", "\"pending\":true,\"reconnect_required\":true"))
+        is null, "A session blocked by another transfer cannot have a pending battery read.");
+    foreach (var bad in new[] { batteryReport.Replace("123", "0"), batteryReport.Replace("583", "0"),
+        batteryReport.Replace("-5,27,38", "-5,38,27"), batteryReport.Replace("2147483685", "4294967295"),
+        batteryReport.Replace("false", "true"), batteryReport.Replace("\"session\":42,", "") })
+        Check(Wire.ParseEvent(bad) is null, "Reject malformed or contradictory battery health reports.");
+    var cmd = JsonSerializer.SerializeToNode(new ReadBatteryHealthCmd { DeviceId = "001122334455", Session = 42 }, Wire.Json)!;
+    Check(cmd["cmd"]!.GetValue<string>() == "read_battery_health" && cmd["device_id"]!.GetValue<string>() == "001122334455" &&
+        cmd["session"]!.GetValue<ulong>() == 42, "Battery reads must identify the live device and session.");
+}
 string[] phases = ["idle", "starting", "capturing", "stopping", "recovering", "unavailable", "error", "waiting_for_ear"];
 var allLines = File.ReadAllLines(args[0]);
 Check(allLines.Length >= 2, "Expected two companion status fixtures");
 var companionLines = allLines[^2..];
 var lines = allLines[..^2];
-Check(lines.Length == phases.Length + 3, "Expected lifecycle states, one legacy state and two lid events");
+Check(lines.Length == phases.Length + 4, "Expected lifecycle states, one legacy state, one pose and two lid events");
 var output = new List<string>();
-for (var index = 0; index < lines.Length - 2; ++index)
+for (var index = 0; index < lines.Length - 3; ++index)
 {
     var evt = Wire.ParseEvent(lines[index]) as DaemonEvent.State;
     Check(evt is not null, $"Rust fixture {index} did not parse as a flattened state");
@@ -52,6 +83,12 @@ for (var index = 0; index < lines.Length - 2; ++index)
         ? link.Deserialize<PlaybackLinkSettings>() : null), "The saved frame policy must survive IPC; older backends leave it unavailable.");
     Check(s.PlaybackGameMode == (raw.RootElement.TryGetProperty("playback_game_mode", out var gameMode) && gameMode.ValueKind != JsonValueKind.Null
         ? gameMode.GetBoolean() : (bool?)null), "Game Mode preference must survive IPC without inventing support on older backends.");
+    Check(s.PlaybackGameTargetMs == (raw.RootElement.TryGetProperty("playback_game_target_ms", out var gameTarget) && gameTarget.ValueKind != JsonValueKind.Null
+        ? gameTarget.GetUInt16() : (ushort?)null), "The saved Game Mode target must stay separate from the active buffer request.");
+    Check(s.PlaybackGameAdaptive == (raw.RootElement.TryGetProperty("playback_game_adaptive", out var adaptive) && adaptive.ValueKind != JsonValueKind.Null
+        ? adaptive.GetBoolean() : (bool?)null), "A missing adaptive buffer preference must remain distinct from an explicit opt-out.");
+    Check(s.Spatial == (raw.RootElement.TryGetProperty("spatial", out var spatial) ? spatial.Deserialize<SpatialState>() : null),
+        "Renderer status, room, calibration and errors must survive IPC. Legacy states leave spatial playback unavailable.");
     Check(s.PlaybackDelayReporting == (raw.RootElement.TryGetProperty("playback_delay_reporting", out var delayReporting) && delayReporting.GetBoolean()) &&
         s.PlaybackDelayTenthsMs == (raw.RootElement.TryGetProperty("playback_delay_tenths_ms", out var delay) && delay.ValueKind != JsonValueKind.Null
             ? delay.GetUInt16() : (ushort?)null) &&
@@ -64,6 +101,9 @@ for (var index = 0; index < lines.Length - 2; ++index)
         "Playback battery scan preference changed across IPC");
     Check(s.BatteryLive == (raw.RootElement.TryGetProperty("battery_live", out var liveBattery) && liveBattery.GetBoolean()),
         "Battery freshness changed across IPC");
+    if (index == 0)
+        Check(s.BatteryHealth is { Session: 42, ReconnectRequired: true, CanRead: false },
+            "A different transfer blocks battery reads until the AirPods reconnect.");
     Check(s.BatterySource == (raw.RootElement.TryGetProperty("battery_source", out var source) ? source.GetString() : ""),
         "Battery report source changed across IPC");
     Check(s.BatteryTimestampMs == (raw.RootElement.TryGetProperty("battery_timestamp_ms", out var timestamp) &&
@@ -75,6 +115,14 @@ for (var index = 0; index < lines.Length - 2; ++index)
     Check(s.NearbyFinder == (raw.RootElement.TryGetProperty("nearby_finder", out var nearbyFinder)
         ? nearbyFinder.Deserialize<NearbyFinderState>() : null),
         "Nearby finder state must preserve the selected-pair signal and pause state.");
+    Check(s.CaseFinder == (raw.RootElement.TryGetProperty("case_finder", out var caseFinder)
+        ? caseFinder.Deserialize<NearbyFinderState>() : null),
+        "The case signal must stay independent of the earbud signal.");
+    Check(s.CaseKeepAwake == (raw.RootElement.TryGetProperty("case_keep_awake", out var awake)
+        ? awake.Deserialize<CaseKeepAwakeState>() : null) &&
+        (index != 1 || s.CaseKeepAwake is { Revision: 3, Supported: true, Enabled: true, Active: true,
+            RemainingMs: 123456, RequestId: ulong.MaxValue, SaveFailed: false }),
+        "Case activity, the saved preference and its countdown must remain distinct across IPC.");
     Check(s.DevName == "AirPods fixture — \"test\"", "Unicode or string escaping changed");
     Check(s.HearingAidEnabled == (raw.RootElement.TryGetProperty("hearing_aid_enabled", out var hearing) &&
         hearing.ValueKind != JsonValueKind.Null ? hearing.GetBoolean() : (bool?)null) &&
@@ -97,12 +145,14 @@ for (var index = 0; index < lines.Length - 2; ++index)
         "Hearing curves, per-ear tuning, pending and error states must survive IPC without supplying defaults.");
     Check(s.LoudSoundReduction == (raw.RootElement.TryGetProperty("loud_sound_reduction", out var reduction) &&
         reduction.ValueKind != JsonValueKind.Null ? reduction.GetBoolean() : (bool?)null) &&
+        s.LoudSoundReductionWritable == (raw.RootElement.TryGetProperty("loud_sound_reduction_writable", out var writableReduction) && writableReduction.GetBoolean()) &&
         s.LoudSoundReductionPending == (raw.RootElement.TryGetProperty("loud_sound_reduction_pending", out var reductionPending) && reductionPending.GetBoolean()) &&
         s.LoudSoundReductionError == (raw.RootElement.TryGetProperty("loud_sound_reduction_error", out var reductionError) &&
         reductionError.ValueKind != JsonValueKind.Null ? reductionError.GetString() : null),
         "Confirmed, pending and failed Loud Sound Reduction states must remain separate across IPC.");
-    Check(s.Transparency == (raw.RootElement.TryGetProperty("transparency", out var transparency) && transparency.ValueKind != JsonValueKind.Null
-            ? transparency.Deserialize<TransparencySettings>() : null) &&
+    var expectedTransparency = raw.RootElement.TryGetProperty("transparency", out var transparency) && transparency.ValueKind != JsonValueKind.Null
+        ? transparency.Deserialize<TransparencySettings>() : null;
+    Check((s.Transparency is null ? expectedTransparency is null : s.Transparency.SameValues(expectedTransparency)) &&
         s.TransparencyPending == (raw.RootElement.TryGetProperty("transparency_pending", out var transparencyPending) && transparencyPending.GetBoolean()) &&
         s.TransparencyError == (raw.RootElement.TryGetProperty("transparency_error", out var transparencyError) && transparencyError.ValueKind != JsonValueKind.Null
             ? transparencyError.GetString() : null),
@@ -125,20 +175,30 @@ for (var index = 0; index < lines.Length - 2; ++index)
     if (index < phases.Length)
     {
         var phase = phases[index];
+        Check(s.Spatial?.Error == (phase == "error" ? "Renderer stopped." : null) &&
+            s.Spatial?.EditError == (phase == "error" ? "Could not save spatial audio settings." : null),
+            "Renderer status and rejected edits must remain distinct across IPC.");
         Check(!s.PlaybackAacBitrate.Variable && s.PlaybackAacEldBitrate.Variable == (phase == "capturing"),
             "Variable bitrate must stay attached to the AAC-ELD preference.");
-        Check(s.Transparency == (phase == "unavailable" ? null : Transparency(phase == "capturing")) &&
+        Check((phase == "unavailable" ? s.Transparency is null : s.Transparency?.SameValues(Transparency(phase == "capturing")) == true) &&
             s.TransparencyPending == (phase == "starting") &&
             s.TransparencyError == (phase == "error" ? "Transparency settings could not be read." : null),
             "Per-ear Transparency values changed across IPC.");
         Check(s.BatteryFreshness is { } ages && ages.Left.TimestampMs == 1_792_000_000_100 &&
             ages.Right.TimestampMs == 1_792_000_000_090 && ages.Case.TimestampMs == 1_791_999_900_000 &&
             ages.Left.Live == (phase != "error") && ages.Right.Live == (phase != "error") &&
+            ages.Left.ConnectedBud == (phase == "error") && !ages.Right.ConnectedBud && !ages.Case.ConnectedBud &&
             !ages.Case.Live && !ages.Headphone.Live && ages.Headphone.TimestampMs is null,
             "Independent battery report ages and freshness changed across IPC");
         Check(s.BatteryFreshness is { Left.Present: true, Right.Present: true, Case.Present: false, Headphone.Present: null },
             "Explicit component presence must remain separate from cached battery readings across IPC.");
         Check(s.MicState == phase, $"Lifecycle state changed: {phase}");
+        Check(s.AudioOwned == (phase == "unavailable" ? (bool?)null : phase != "error") &&
+            s.ConversationDucking == (phase == "capturing"), "Audio ownership and active ducking changed across IPC.");
+        Check(s.HearingAidBoostRequested == (phase == "unavailable" ? (bool?)null : phase == "idle"),
+            "The requested boost must preserve true, false and unknown independently of the fitting.");
+        Check(s.HearingAidRequested == (phase switch { "idle" => true, "capturing" => false, _ => (bool?)null }),
+            "The requested switch position must stay separate from the reported mode and boost request.");
         if (phase != "unavailable")
             Check(s.HardwareDiagnostics?.Left.FirstUseUnixSeconds == uint.MaxValue && s.HardwareDiagnostics.Right.FirstUseUnixSeconds is null,
                 "First-use timestamps must preserve the full unsigned width and independent unknown ears.");
@@ -155,6 +215,10 @@ for (var index = 0; index < lines.Length - 2; ++index)
         Check(s.MicError == (phase == "error" ? "Output failed: \"device gone\"\nTry again — later." : null), $"Error text changed: {phase}");
         Check(s.DeviceControls.Count == 4 && s.DeviceControls[1] == 0 && s.DeviceControls[31] == 0x504B &&
             s.DeviceControls[36] == 0x0300 && s.DeviceControls[40] == 2, $"Four-byte device controls changed: {phase}");
+        Check(s.ChargeLimitFresh == (phase == "idle") &&
+            s.ChargeToFullFailed == (phase == "error") &&
+            s.ChargeToFullRequestedUntil == (phase == "idle" ? uint.MaxValue : (uint?)null),
+            "The charging request preserves its failure, unsigned expiry and independent limit report.");
         Check(s.DeviceControlsRequested.Count == (phase == "starting" ? 1 : 0) &&
             (phase != "starting" || s.DeviceControlsRequested[0x23] == 2), $"Sent choices changed: {phase}");
         Check(s.DeviceControlsPending.Count == (phase == "starting" ? 2 : 0), $"Pending controls changed: {phase}");
@@ -181,10 +245,14 @@ for (var index = 0; index < lines.Length - 2; ++index)
     {
         Check(!s.BatteryLive && s.BatteryTimestampMs is null && s.BatterySource == "", "Legacy snapshots must not invent report metadata.");
         Check(s.BatteryFreshness is null, "Legacy snapshots must not invent per-component report metadata.");
+        Check(!s.ChargeToFullFailed, "Legacy snapshots must not invent a failed charging request.");
         Check(!s.BleScanWhileConnected, "Legacy snapshots must keep playback BLE scanning disabled.");
         Check(s.PlaybackPreferredMode is null && s.PlaybackMode == "windows" && s.PlaybackState == "windows" && !s.PlaybackAvailable && !s.PlaybackNativeDriver && s.PlaybackError is null,
             "Legacy snapshots must keep Windows playback and must not claim native playback support.");
         Check(!s.AudioOutputReady, "Legacy snapshots must not claim an active AirPods output.");
+        Check(s.HearingAidRequested is null, "Legacy snapshots must leave the hearing toggle request unknown.");
+        Check(s.AudioOwned is null && !s.ConversationDucking && s.HearingAidBoostRequested is null && s.CaseFinder is null,
+            "Older snapshots must not infer ownership, ducking, a boost request or case identity.");
         Check(s.PlaybackAacBitrate == new PlaybackBitrate() && s.PlaybackAacEldBitrate == new PlaybackBitrate() && s.PlaybackBitrateKbps is null,
             "Missing bitrate preferences default to Best effort without inventing a current bitrate.");
         Check(!s.PlaybackDelayReporting && s.PlaybackDelayTenthsMs is null && s.PlaybackBufferTargetMs is null && s.PlaybackBufferError is null,
@@ -204,7 +272,7 @@ for (var index = 0; index < lines.Length - 2; ++index)
         Check(s.ConversationalAwarenessPending is null, "Legacy fixture cannot claim a pending setting");
         Check(s.AdaptiveStrengthRequested is null, "Legacy fixture cannot claim a sent strength");
         Check(s.AllowOffRequested is null, "Legacy fixture cannot claim an Allow Off request");
-        Check(s.LoudSoundReduction is null && !s.LoudSoundReductionPending && s.LoudSoundReductionError is null,
+        Check(s.LoudSoundReduction is null && !s.LoudSoundReductionWritable && !s.LoudSoundReductionPending && s.LoudSoundReductionError is null,
             "Legacy snapshots must not invent hearing-protection readback or a pending request.");
         Check(s.ConversationVolume == 25, "Legacy conversation volume must keep the original 25% limit");
         Check(!s.HeartRateEnabled && s.HeartRateTimestampMs is null, "A legacy BPM must not imply active or fresh monitoring.");
@@ -232,6 +300,14 @@ string[] malformed = ["", " ", "{", "null", "true", "12", "\"text\"", "[]", "[{}
     "{\"event\":\"state\",\"playback_state\":\"playing\"}",
     "{\"event\":\"state\",\"audio_output_ready\":null}",
     "{\"event\":\"state\",\"audio_output_ready\":1}",
+    "{\"event\":\"state\",\"audio_owned\":1}",
+    "{\"event\":\"state\",\"conversation_ducking\":null}",
+    "{\"event\":\"state\",\"hearing_aid_boost_requested\":1}",
+    "{\"event\":\"state\",\"hearing_aid_requested\":1}",
+    "{\"event\":\"state\",\"case_finder\":false}",
+    "{\"event\":\"state\",\"case_keep_awake\":{\"active\":true,\"supported\":false}}",
+    "{\"event\":\"state\",\"case_keep_awake\":{\"enabled\":true,\"remaining_ms\":86400001}}",
+    "{\"event\":\"state\",\"case_keep_awake\":{\"enabled\":false,\"remaining_ms\":1}}",
     "{\"event\":\"state\",\"playback_available\":1}",
     "{\"event\":\"state\",\"playback_available\":null}",
     "{\"event\":\"state\",\"playback_native_driver\":null}",
@@ -258,6 +334,7 @@ string[] malformed = ["", " ", "{", "null", "true", "12", "\"text\"", "[]", "[{}
     "{\"event\":\"state\",\"loud_sound_reduction\":1}",
     "{\"event\":\"state\",\"loud_sound_reduction\":\"true\"}",
     "{\"event\":\"state\",\"loud_sound_reduction_pending\":null}",
+    "{\"event\":\"state\",\"loud_sound_reduction_writable\":1}",
     "{\"event\":\"state\",\"loud_sound_reduction_pending\":1}",
     "{\"event\":\"state\",\"loud_sound_reduction_pending\":\"false\"}",
     "{\"event\":\"state\",\"loud_sound_reduction_error\":1}",
@@ -368,12 +445,20 @@ foreach (string key in transparencyState["transparency"]!.AsObject().Select(pair
     Check(Wire.ParseEvent(missing.ToJsonString()) is null, "Incomplete Transparency settings must be rejected.");
 }
 foreach (var (key, value) in new[] {
-    ("left_amplification", -1.01f), ("right_amplification", 1.01f), ("left_tone", -1.01f), ("right_tone", 1.01f),
-    ("left_ambient_noise_reduction", -0.01f), ("right_ambient_noise_reduction", 1.01f) })
+    ("left_amplification", -1.01f), ("right_amplification", 2.01f), ("left_tone", -1.01f), ("right_tone", 1.01f),
+    ("left_ambient_noise_reduction", -0.01f), ("right_ambient_noise_reduction", 1.01f),
+    ("own_voice", -0.01f), ("own_voice", 1.01f) })
 {
     var invalid = transparencyState.DeepClone();
     invalid["transparency"]![key] = value;
     Check(Wire.ParseEvent(invalid.ToJsonString()) is null, "Out-of-range Transparency settings must be rejected.");
+}
+foreach (string key in new[] { "left_eq", "right_eq" })
+foreach (string value in new[] { "null", "[]", "[0,0,0,0,0,0,0]", "[0,0,0,0,0,0,0,-1]", "[0,0,0,0,0,0,0,101]", "[0,0,0,0,0,0,0,1e40]" })
+{
+    var invalid = transparencyState.DeepClone();
+    invalid["transparency"]![key] = JsonNode.Parse(value);
+    Check(Wire.ParseEvent(invalid.ToJsonString()) is null, "Invalid Transparency curves must never become editable defaults.");
 }
 foreach (string invalidValue in new[] { "{}", "[]", "1", "true", "\"settings\"" })
     Check(Wire.ParseEvent("{\"event\":\"state\",\"transparency\":" + invalidValue + "}") is null,
@@ -548,13 +633,42 @@ foreach (string present in malformedPresence)
     Check(Wire.ParseEvent(json) is null, "Malformed component presence must not reach the UI.");
 }
 Check(Wire.ParseEvent("{\"event\":\"state\",\"battery_freshness\":{\"left\":{\"live\":true},\"right\":{\"live\":false},\"case\":{\"live\":false},\"headphone\":{\"live\":false}}}")
-    is DaemonEvent.State { Snapshot.BatteryFreshness.Left.Present: null },
+    is DaemonEvent.State { Snapshot.BatteryFreshness.Left.Present: null, Snapshot.BatteryFreshness.Left.ConnectedBud: false },
     "Older snapshots without component presence must remain compatible.");
 
+Check(Wire.ParseEvent(lines[^3]) is DaemonEvent.SpatialPose("ROOM_POSE -60 10 5 3 3 -8,-20"),
+    "The spatial pose must retain its orientation, mask, active speakers and channel levels.");
+foreach (string pose in new[] {
+    "", "ROOM_POSE 0 0 0 0 0", "ROOM_POSE none 0 0 3 0", "ROOM_POSE 1 none 0 3 3",
+    "ROOM_POSE 181 0 0 3 0", "ROOM_POSE 0 -91 0 3 0", "ROOM_POSE 0 0 0 3 4",
+    "ROOM_POSE 0 0 0 3 3 -8", "ROOM_POSE 0 0 0 3 3 -61,0", "ROOM_POSE 0 0 0 3 3\n",
+    "ROOM_POSE 0 0 0 3 3 " + new string('0', 120) + ",0"
+})
+    Check(Wire.ParseEvent(JsonSerializer.Serialize(new { @event = "spatial_pose", pose })) is null,
+        "Malformed poses must be rejected before dispatch.");
+foreach (var invalid in new[] {
+    new SpatialState { Mode = "moving" }, new SpatialState { Profile = "other" },
+    new SpatialState { ChannelMask = 7 }, new SpatialState { Calibration = "finish" },
+    new SpatialState { ChannelMask = 3, Room = "ROOM 100 9,0,0" },
+    new SpatialState { Room = "ROOM 100 0,1,2 0,-1,-2" }, new SpatialState { Room = "ROOM 100\n" },
+    new SpatialState { Room = "ROOM 100" + new string(' ', 249) }
+})
+    Check(Wire.ParseEvent(JsonSerializer.Serialize(new { @event = "state", spatial = invalid })) is null,
+        "Invalid spatial layouts or tracking settings must not reach the editor.");
+Check(Wire.ParseEvent("{\"event\":\"state\",\"spatial\":{}}") is null, "A partial spatial object must not enable controls.");
 Check(Wire.ParseEvent("{\"event\":\"overlay\",\"title\":\"a\",\"body\":\"b\"}") is DaemonEvent.Overlay("a", "b"), "Overlay dispatch changed");
 Check(Wire.ParseEvent("{\"event\":\"connect_prompt\",\"name\":\"buds\"}") is DaemonEvent.ConnectPrompt("buds"), "Connect prompt dispatch changed");
 Check(Wire.ParseEvent("{\"event\":\"head_tracking\",\"timestamp_ms\":1792000000100,\"horizontal\":-32768,\"vertical\":32767}")
     is DaemonEvent.HeadTracking(1_792_000_000_100, short.MinValue, short.MaxValue), "Motion events must preserve signed sensor samples and their observation time.");
+const string motionFields = "\"timestamp_ns\":1234567890,\"attitude_q15\":[0,0,0],\"gyro_raw\":[-10,20,-30],\"user_acceleration_raw\":[100,-200,300],\"gravity_raw\":[0,0,1000],\"counter\":77";
+string MotionEvent(string fields) => "{\"event\":\"head_tracking\",\"timestamp_ms\":42,\"horizontal\":20,\"vertical\":-30,\"motion\":{" + fields + "}}";
+Check(Wire.ParseEvent(MotionEvent(motionFields)) is DaemonEvent.HeadTracking { Motion: { TimestampNs: 1234567890, Counter: 77 } report } &&
+    report.GyroRaw!.SequenceEqual(new short[] {-10,20,-30}) && report.GravityRaw!.SequenceEqual(new short[] {0,0,1000}),
+    "Both sensor transports retain their full uncalibrated fields.");
+foreach (string invalid in new[] { motionFields.Replace("[0,0,0]", "[0,0]"),
+    motionFields.Replace("[-10,20,-30]", "[-32769,20,-30]"), motionFields.Replace("1234567890", "9223372036854775808"),
+    motionFields + ",\"counter\":1", motionFields + ",\"unexpected\":1" })
+    Check(Wire.ParseEvent(MotionEvent(invalid)) is null, "Malformed full-motion fields must not reach consumers.");
 foreach (bool ok in new[] { false, true })
 {
     string result = JsonSerializer.Serialize(new { @event = "command_result", command = "set_name", request_id = 42, ok, message = "sent" });
@@ -602,16 +716,27 @@ output.Add(Wire.ToLine(new GetTransparencyCmd()).TrimEnd('\n'));
 foreach (bool enabled in new[] { false, true })
     output.Add(Wire.ToLine(new SetTransparencyCmd { Settings = Transparency(enabled), Expected = Transparency(false) }).TrimEnd('\n'));
 output.Add(Wire.ToLine(new GetHearingAidCmd()).TrimEnd('\n'));
-foreach (ulong id in new ulong[] { 0, 73 })
+Check(ControlId.GainSwipe == 0x2F, "Gain Swipe must use the dedicated AACP control.");
+foreach (object unbound in new object[] { new SetHearingAidCmd(), new SetHearingAidModeCmd(), new SetMediaAssistCmd() })
 {
-    string line = Wire.ToLine(new SetHearingAidCmd { RequestId = id, On = true, Expected = Hearing(), Settings = Hearing() });
+    using var command = JsonDocument.Parse(Wire.ToLine(unbound));
+    Check(!command.RootElement.TryGetProperty("device_id", out _),
+        "Hearing commands inside a USB session must still support the original payload.");
+}
+foreach (var (id, target) in new[] { (0UL, "001122334455"), (73UL, "112233445566") })
+{
+    string line = Wire.ToLine(new SetHearingAidCmd { RequestId = id, DeviceId = target, On = true,
+        Expected = Hearing(), ExpectedBoostRequest = id == 73 ? false : null, Settings = Hearing() });
     using var command = JsonDocument.Parse(line);
-    Check(command.RootElement.GetProperty("expected").Deserialize<HearingAidSettings>()!.SameValues(Hearing()) &&
+    Check(command.RootElement.GetProperty("device_id").GetString() == target &&
+        command.RootElement.GetProperty("expected").Deserialize<HearingAidSettings>()!.SameValues(Hearing()) &&
+        (id == 73 ? !command.RootElement.GetProperty("expected_boost_request").GetBoolean() :
+            !command.RootElement.TryGetProperty("expected_boost_request", out _)) &&
         command.RootElement.GetProperty("settings").Deserialize<HearingAidSettings>()!.SameValues(Hearing()),
-        "Each hearing write must carry its caller's exact baseline as well as the requested values.");
+        "Each hearing write must carry its caller's target, exact baseline and requested values.");
     output.Add(line.TrimEnd('\n'));
 }
-output.Add(Wire.ToLine(new SetHearingAidCmd { RequestId = 74, On = false }).TrimEnd('\n'));
+output.Add(Wire.ToLine(new SetHearingAidCmd { RequestId = 74, DeviceId = "112233445566", On = false }).TrimEnd('\n'));
 foreach (ushort? target in new ushort?[] { null, 60, 80, 100, 120, 140 })
     output.Add(Wire.ToLine(new SetPlaybackBufferCmd { TargetMs = target, RestoreMs = target.HasValue ? (ushort)150 : null }).TrimEnd('\n'));
 output.Add(Wire.ToLine(new PairingCompletedCmd { Address = "12:34:56:78:9a:bc" }).TrimEnd('\n'));
@@ -621,11 +746,13 @@ output.Add(Wire.ToLine(new ConnectCmd()).TrimEnd('\n'));
 output.Add(Wire.ToLine(new ConnectCmd { DeviceId = "001122334455" }).TrimEnd('\n'));
 foreach (bool on in new[] { false, true })
 {
-    string aid = Wire.ToLine(new SetHearingAidModeCmd { RequestId = 81, On = on });
-    string media = Wire.ToLine(new SetMediaAssistCmd { RequestId = 82, On = on });
+    string aid = Wire.ToLine(new SetHearingAidModeCmd { RequestId = 81, DeviceId = "001122334455", On = on });
+    string media = Wire.ToLine(new SetMediaAssistCmd { RequestId = 82, DeviceId = "001122334455", On = on });
     foreach (string line in new[] { aid, media })
     {
         using var modeCommand = JsonDocument.Parse(line);
+        Check(modeCommand.RootElement.GetProperty("device_id").GetString() == "001122334455",
+            "A hearing mode switch must retain the selected device.");
         Check(!modeCommand.RootElement.TryGetProperty("settings", out _) &&
             !modeCommand.RootElement.TryGetProperty("expected", out _), "Mode switches must never carry fitting edits.");
         output.Add(line.TrimEnd('\n'));
@@ -653,6 +780,26 @@ foreach (string mode in new[] { "off", "automatic", "manual" })
     output.Add(Wire.ToLine(new SetPlaybackLinkCmd { Settings = new() { Mode = mode, Kbps = 174 } }).TrimEnd('\n'));
 foreach (bool enabled in new[] { false, true })
     output.Add(Wire.ToLine(new SetPlaybackGameModeCmd { Enabled = enabled }).TrimEnd('\n'));
+output.Add(Wire.ToLine(new SetPlaybackGameModeCmd { Enabled = true, TargetMs = 15 }).TrimEnd('\n'));
+foreach (bool adaptive in new[] { true, false })
+    output.Add(Wire.ToLine(new SetPlaybackGameModeCmd { Enabled = true, Adaptive = adaptive }).TrimEnd('\n'));
+output.Add(Wire.ToLine(new SetCaseKeepAwakeCmd
+    { DeviceId = "001122334455", Enabled = true, RequestId = ulong.MaxValue }).TrimEnd('\n'));
+output.Add(Wire.ToLine(new SetSpatialCmd { DeviceId = "001122334455", Mode = "tracked", Profile = "h3" }).TrimEnd('\n'));
+output.Add(Wire.ToLine(new SetSpatialRoomCmd { DeviceId = "001122334455", ChannelMask = 0x60f, Room = "ROOM 120 9,-90,0,-12" }).TrimEnd('\n'));
+output.Add(Wire.ToLine(new SetSpatialRoomCmd { DeviceId = "001122334455", ChannelMask = 3, Room = "" }).TrimEnd('\n'));
+output.Add(Wire.ToLine(new RecenterSpatialCmd { DeviceId = "001122334455" }).TrimEnd('\n'));
+output.Add(Wire.ToLine(new CalibrateSpatialCmd { DeviceId = "001122334455", Stage = "up" }).TrimEnd('\n'));
+foreach (string? target in new string?[] { null, "001122334455" })
+foreach (object command in new object[] {
+    new SetVolumeCmd { Percent = 41, DeviceId = target },
+    new StepVolumeCmd { Delta = -2, DeviceId = target },
+    new ToggleMuteCmd { DeviceId = target },
+    new SetEqCmd { Mode = 2, Low = 30, Mid = 40, High = 50, DeviceId = target },
+    new SetLoudSoundReductionCmd { On = true, DeviceId = target },
+    new SetTransparencyCmd { Settings = Transparency(true), Expected = Transparency(false), DeviceId = target }
+})
+    output.Add(Wire.ToLine(command).TrimEnd('\n'));
 foreach (string target in new[] { "", "not-a-device", "00112233445g" })
 foreach (object command in new object[] {
     new SetAncCmd { Mode = 3, DeviceId = target },
@@ -762,7 +909,8 @@ string linkLine = Wire.ToLine(new CompanionLinkCmd {
 });
 var linkedCommand = JsonSerializer.Deserialize<CompanionLinkCmd>(linkLine)!;
 Check(linkedCommand.PeerAddress == "AA:BB:CC:DD:EE:FF" && linkedCommand.SecretHex == companionSecret &&
-    linkedCommand.DeviceId == "001122334455", "Explicit link approval must carry the intended peer, accessory and full secret");
+    linkedCommand.DeviceId == "001122334455" && linkedCommand.RequestId == 0,
+    "Explicit link approval must carry the intended peer, accessory and full secret");
 output.Add(linkLine.TrimEnd('\n'));
 Check(Wire.ToLine(new CompanionStatusCmd()) == "{\"cmd\":\"companion_status\"}\n", "Status requests must have no audio action or secret payload");
 output.Add(Wire.ToLine(new CompanionStatusCmd()).TrimEnd('\n'));
@@ -774,13 +922,27 @@ foreach (string target in new[] { "pc", "android" })
         "Either transfer direction must preserve the exact accessory and full-width request correlation");
     output.Add(line.TrimEnd('\n'));
 }
-Check(Wire.ToLine(new CompanionForgetCmd()) == "{\"cmd\":\"companion_forget\"}\n", "Forgetting approval must remain a separate command");
+Check(Wire.ToLine(new CompanionForgetCmd()) == "{\"cmd\":\"companion_forget\",\"request_id\":0}\n", "Forgetting approval must remain a separate command");
 output.Add(Wire.ToLine(new CompanionForgetCmd()).TrimEnd('\n'));
+string correlatedLink = Wire.ToLine(new CompanionLinkCmd {
+    PeerAddress = "AA:BB:CC:DD:EE:FF", SecretHex = companionSecret, DeviceId = "001122334455", RequestId = ulong.MaxValue
+});
+Check(JsonSerializer.Deserialize<CompanionLinkCmd>(correlatedLink)!.RequestId == ulong.MaxValue &&
+    JsonSerializer.Deserialize<CompanionLinkCmd>("{\"peer_address\":\"AA:BB:CC:DD:EE:FF\",\"secret_hex\":\"" + companionSecret + "\",\"device_id\":\"001122334455\"}")!.RequestId == 0,
+    "Setup approval preserves full-width request IDs while legacy callers default to zero");
+output.Add(correlatedLink.TrimEnd('\n'));
+string correlatedForget = Wire.ToLine(new CompanionForgetCmd { RequestId = ulong.MaxValue });
+Check(JsonSerializer.Deserialize<CompanionForgetCmd>(correlatedForget)!.RequestId == ulong.MaxValue &&
+    JsonSerializer.Deserialize<CompanionForgetCmd>("{\"cmd\":\"companion_forget\"}")!.RequestId == 0,
+    "Forget approval preserves request correlation without requiring it from legacy callers");
+output.Add(correlatedForget.TrimEnd('\n'));
+output.Add(Wire.ToLine(new ChargeToFullCmd { DeviceId = "001122334455", Session = ulong.MaxValue }).TrimEnd('\n'));
 File.WriteAllLines(args[1], output);
-Console.WriteLine($"C#: {lines.Length} production/legacy events, two companion events, five companion commands and malformed-input checks passed");
+Console.WriteLine($"C#: {lines.Length} production/legacy events, two companion events, seven companion commands and malformed-input checks passed");
 
 static TransparencySettings Transparency(bool enabled) => new() {
-    Enabled = enabled, LeftAmplification = -1, RightAmplification = 1, LeftTone = -0.25f, RightTone = 0.5f,
+    LeftEq = [0, 1, 2, 3, 4, 5, 6, 7], RightEq = [7, 6, 5, 4, 3, 2, 1, 0], OwnVoice = 0.5f,
+    Enabled = enabled, LeftAmplification = -1, RightAmplification = 2, LeftTone = -0.25f, RightTone = 0.5f,
     LeftConversationBoost = true, RightConversationBoost = false, LeftAmbientNoiseReduction = 0, RightAmbientNoiseReduction = 1
 };
 

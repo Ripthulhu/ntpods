@@ -250,14 +250,15 @@ impl MediaPackets {
                 if pending.len() < *aus {
                     return Ok(Vec::new());
                 }
-                let packet = writer.packet(pending, *timestamp, mtu)?;
+                let packet = writer.packet(pending, *timestamp, mtu);
+                pending.clear();
+                let packet = packet?;
                 let ticks_per_au = match clock {
                     EldRtpClock::Monotonic => 0,
                     EldRtpClock::Samples48000 => 480,
                     EldRtpClock::Samples1000 => 10,
                 };
-                *timestamp = timestamp.wrapping_add(pending.len() as u32 * ticks_per_au);
-                pending.clear();
+                *timestamp = timestamp.wrapping_add(*aus as u32 * ticks_per_au);
                 Ok(vec![packet])
             }
         }
@@ -361,6 +362,33 @@ mod tests {
                     &(ticks_per_au * (aus as u32 - 1)).to_be_bytes()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn rejected_eld_batch_cannot_leak_into_the_next_packet() {
+        for aus in [1, 2, 3] {
+            let mut packets = eld_packets(aus, EldRtpClock::Samples48000, 0);
+            let mut reference = eld_packets(aus, EldRtpClock::Samples48000, 0);
+            assert_eq!(eld_batch(&mut packets, aus), eld_batch(&mut reference, aus));
+            for _ in 1..aus {
+                assert!(packets.push(vec![3; 40], 48).unwrap().is_empty());
+            }
+            assert!(packets.push(vec![3; 40], 48).is_err());
+            assert_eq!(packets.pending_units(), 0);
+            assert_eq!(eld_batch(&mut packets, aus), eld_batch(&mut reference, aus));
+        }
+    }
+
+    #[test]
+    fn eld_sample_time_stays_continuous_across_au_and_rtp_rollovers() {
+        let mut packets = eld_packets(1, EldRtpClock::Samples48000, 0);
+        for index in 0..=u32::from(u16::MAX) + 1 {
+            let packet = eld_batch(&mut packets, 1);
+            assert_eq!(&packet[2..4], &(index as u16).to_be_bytes());
+            assert_eq!(&packet[4..8], &(index * 480).to_be_bytes());
+            let au = 0xb000 | ((index + 1) as u16 & 0x0fff);
+            assert_eq!(&packet[12..14], &au.to_be_bytes());
         }
     }
 

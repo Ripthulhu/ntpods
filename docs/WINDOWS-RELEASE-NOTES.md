@@ -8,9 +8,19 @@
 > Secure Boot can block Test Mode. Save your BitLocker recovery key before
 > changing either setting; Windows may ask for it at the next boot.
 
-## Head tracking
+## Changes in this preview
 
-A Windows client that briefly falls behind now receives the newest pending head pose. A burst of motion reports leaves the client connected and preserves the order of control events.
+- Direct Bluetooth can reconnect when you take the earbuds out of the case.
+  NTPods waits for phone music to stop before opening PC playback and respects
+  a manual disconnect.
+- Game Mode defaults to a 60 ms receiver buffer. The updated audio drivers
+  support fractional clock correction and check for stale volume after a
+  phone handoff. The handoff fix still needs a listening test.
+- Spatial Audio supports fixed and head-tracked listening. When motion reports
+  fall behind, the app uses the newest pose and discards expired readings.
+- On supported pairs, assign each stem's triple press separately, adjust an
+  existing hearing profile and check the case signal in Find.
+- For the portable USB edition, use the [separate dongle download](https://github.com/Ripthulhu/ntpods/releases/tag/dongle-nightly).
 
 ## Installation
 
@@ -43,7 +53,7 @@ Max (Lightning and USB-C). AAC and AAC-ELD share the paired AirPods output.
 Initial driver replacement may require
 selecting that output again; later codec changes keep it.
 
-Choose the codec under **Playback and microphone**. AAC-ELD is the default;
+Choose the codec under **Audio → Advanced Audio**. AAC-ELD is the default;
 an existing saved codec choice is preserved. Each codec saves its own Best effort
 or Manual bitrate. AAC-ELD also offers **Variable (experimental)** with a 256 kbps
 peak limit. Best effort selects the highest supported rate and does not adapt
@@ -54,8 +64,9 @@ bitrate. The menu keeps the preferred codec, and its tooltip shows the one in
 use. Unsupported manual rates and stream failures report errors. Stop recording
 and wait for microphone recovery before changing playback settings.
 
-NTPods can automatically request a smaller playback buffer on Pro 3 and AAC-ELD
-pairs that advertise gaming audio support while the microphone is idle.
+For direct Bluetooth playback, **Game Mode** offers receiver buffer targets of
+15, 30 and 60 ms (default). NTPods requests the selected target while the
+microphone is idle on Pro 3 and AAC-ELD pairs that advertise gaming audio support.
 End-to-end latency has not been measured. See the
 [latency reference](https://github.com/Ripthulhu/ntpods/blob/main/docs/WINDOWS-AUDIO-LATENCY.md).
 
@@ -77,8 +88,8 @@ Hardware testing covers AirPods Pro 1 (6F21) and Pro 3 (9A348) with an Intel
 AX200. Pro 1's high-quality microphone is disabled. Other models, long sessions
 and microphone transitions with the smaller buffer remain unverified.
 
-Available controls depend on model and firmware. Head tracking displays raw
-movement. Custom Transparency, Hearing Aid and Media Assist are experimental.
+Available controls depend on model and firmware. Custom Transparency, Hearing
+Aid and Media Assist are experimental.
 On Pro 3 (9A348), Hearing Aid and Media Assist can independently use a profile
 already fitted on an iPhone. Amplification, balance, tone, Conversation Boost
 and one audiogram field passed write/readback and restoration checks on that

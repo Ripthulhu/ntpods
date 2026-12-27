@@ -1,8 +1,9 @@
 # Device model support on Windows
 
-The shared [model catalog](../windows/device-models.json) defines which controls
-NTPods can offer. Rust and WinUI read the same file. Listed models have not all
-been tested on hardware.
+This table covers [Direct Bluetooth](WINDOWS-FEATURES.md). The [USB dongle](PICO-DONGLE.md)
+shares the [model catalog](../windows/device-models.json) but uses a different
+audio and sensor path. This edition requires Direct Bluetooth for heart rate.
+A catalog entry alone cannot establish hardware support.
 The recorded Windows hardware checks used AirPods Pro 3, firmware 9A348, and an
 Intel AX200. First-generation Pro A2084 has also passed connection, battery,
 listening-mode, automatic-pause and native AAC/AAC-ELD playback checks on that
@@ -31,10 +32,12 @@ High-quality microphone requests require an eligible model and firmware major
 These follow LibrePods' recorder and EQ gates, with the model check added to
 avoid enabling newer streams on older hardware. Max 2 has Apple's studio-quality
 recording feature, but its NTPods microphone stream has not been tested.
-The catalog limits heart-rate controls to Pro 3 and hearing-aid controls to
-Pro 2 and Pro 3. Loud Sound Reduction has its own capability: Pro 2, Pro 3 and
-Max 2 may expose it without giving Max 2 hearing-aid controls. Its Windows path
-still needs a Max 2 check.
+The catalog limits [heart rate](WINDOWS-FEATURES.md#sensors-and-hearing) to
+Pro 3 and [Hearing Aid](WINDOWS-FEATURES.md#hearing-settings) to Pro 2 and Pro 3.
+Headphone Accommodations and Custom Transparency cover Pro 1, Pro 2 and Pro 3.
+Pro 2 and Pro 3 can expose [Loud Sound Reduction](WINDOWS-FEATURES.md#hearing-settings)
+over Bluetooth or USB. Max 2 is eligible over Bluetooth only, independently
+of hearing-aid controls. Max 2 and USB operation still need hardware checks.
 
 AirPods 5 has separate entries for the USB-C case (A3531/A3532/A3533) and wireless
 charging case (A3439/A3440/A3441). Only the latter exposes volume swipe and case
@@ -76,12 +79,20 @@ protocol difference to investigate is the rewrite's AACP 1.3 initialization;
 NTPods starts its ordinary control session with 1.2. Another Windows implementation
 found Max 2 motion on advertised service 6; NTPods' descriptor discovery still
 needs a check on that model. Motion hardware alone does not establish NTPods graph
-support. NTPods does not provide head-tracked spatial playback.
+support. [Head-tracked playback](WINDOWS-NATIVE-PARITY.md) also requires
+timestamped orientation reports and a working Float32 render bridge.
+
+Ordinary AirPods 3 A2564/A2565 instead uses the model-gated RemoteHID path and
+exact XML motion declaration in [sensor contract v1](SENSOR-PROTOCOL.md). It never
+guesses WX service 14/16. This descriptor gate accepts internal firmware names;
+other models retain their public-firmware rules. AP3 raw parsing and ownership are
+covered by public/synthetic fixtures; live Windows AP3 streaming is not yet tested.
 
 Firmware gates accept public build strings and legacy dotted versions. Metadata
 also decodes release-only packed values such as `6619472` to `6F21`; that layout
 is inferred from matching release reports, with unknown prerelease forms left
-unknown. Internal build numbers must not enable newer microphone or sensor paths.
+unknown. Internal build numbers must not enable newer microphone or unverified
+sensor paths; the separately model/descriptor-gated AP3 path above is explicit.
 
 Pro 1 press-speed changes applied on the test pair, but did not echo or replay
 after another notification request. Refresh device settings reads the value

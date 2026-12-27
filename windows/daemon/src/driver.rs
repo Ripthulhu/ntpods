@@ -4,6 +4,7 @@ use std::ffi::c_void;
 use std::io;
 use std::ptr;
 use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use windows_sys::core::GUID;
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
@@ -40,6 +41,46 @@ const IOCTL_LP_RECEIVE: u32 = 0x8000_200C;
 const IOCTL_LP_GET_STATUS: u32 = 0x8000_2010;
 const IOCTL_LP_ATT_SEND: u32 = 0x8000_2014;
 const IOCTL_LP_ATT_RECEIVE: u32 = 0x8000_2018;
+const IOCTL_LP_GET_AAP_CLOSE: u32 = 0x8000_601C;
+
+// A stack indication describes the layer that closed. Even an HCI disconnect
+// does not identify which radio initiated it.
+#[derive(Debug, PartialEq)]
+pub(crate) struct AapClose {
+    pub generation: u32,
+    pub state: u32,
+    reason: u32,
+}
+
+impl AapClose {
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != 16 {
+            return None;
+        }
+        let word = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+        (word(0) == 1 && word(8) <= 2).then(|| Self {
+            generation: word(4),
+            state: word(8),
+            reason: word(12),
+        })
+    }
+
+    pub fn reason_for(&self, generation: u32) -> &'static str {
+        if self.generation != generation || self.state != 0 {
+            return "session-changed";
+        }
+        match self.reason {
+            0 => "unobserved",
+            1 => "hci-link",
+            2 => "l2cap-request",
+            3 => "radio-power",
+            4 => "hardware-removal",
+            5 => "other-indication",
+            6 => "local-request",
+            _ => "unknown",
+        }
+    }
+}
 
 struct WinHandle(HANDLE);
 unsafe impl Send for WinHandle {}
@@ -50,13 +91,27 @@ impl Drop for WinHandle {
     }
 }
 
+// Playback keeps the device handle across AAP reconnects. A worker from a
+// retired control session must never send into its replacement.
+#[derive(Default)]
+struct ControlService {
+    session: u64,
+    open: bool,
+}
+
+struct DriverHandle {
+    file: WinHandle,
+    service: Mutex<ControlService>,
+}
+
 #[derive(Clone)]
 pub struct Driver {
-    handle: Arc<WinHandle>,
+    handle: Arc<DriverHandle>,
+    session: u64,
 }
 
 #[derive(Default)]
-pub struct Shared(Mutex<Vec<(u64, Weak<WinHandle>)>>);
+pub struct Shared(Mutex<Vec<(u64, Weak<DriverHandle>)>>);
 
 impl Shared {
     pub fn open(&self, address: u64) -> io::Result<Driver> {
@@ -72,7 +127,8 @@ impl Shared {
             .iter()
             .find_map(|(peer, handle)| (*peer == address).then(|| handle.upgrade()).flatten())
         {
-            return Ok(Driver { handle });
+            let session = handle.service.lock().unwrap().session;
+            return Ok(Driver { handle, session });
         }
         let driver = Driver::open(address)?;
         crate::devnode::opened(address);
@@ -196,12 +252,47 @@ fn ioctl(handle: HANDLE, code: u32, input: &[u8], output: &mut [u8]) -> io::Resu
     ioctl_with_timeout(handle, code, input, output, 20_000)
 }
 
-fn ioctl_with_timeout(
+pub(crate) fn service_running(name: &str) -> bool {
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
+        SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS,
+    };
+    let wide: Vec<u16> = crate::wide(name);
+    unsafe {
+        let scm = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return false;
+        }
+        let svc = OpenServiceW(scm, wide.as_ptr(), SERVICE_QUERY_STATUS);
+        let mut st: SERVICE_STATUS = std::mem::zeroed();
+        let ok = !svc.is_null()
+            && QueryServiceStatus(svc, &mut st) != 0
+            && st.dwCurrentState == SERVICE_RUNNING;
+        if !svc.is_null() {
+            CloseServiceHandle(svc);
+        }
+        CloseServiceHandle(scm);
+        ok
+    }
+}
+
+pub(crate) fn ioctl_with_timeout(
     handle: HANDLE,
     code: u32,
     input: &[u8],
     output: &mut [u8],
     timeout_ms: u32,
+) -> io::Result<u32> {
+    submit_ioctl(handle, code, input, output, timeout_ms, None)
+}
+
+fn submit_ioctl(
+    handle: HANDLE,
+    code: u32,
+    input: &[u8],
+    output: &mut [u8],
+    timeout_ms: u32,
+    guard: Option<std::sync::MutexGuard<'_, ControlService>>,
 ) -> io::Result<u32> {
     unsafe {
         let mut returned: u32 = 0;
@@ -221,7 +312,7 @@ fn ioctl_with_timeout(
         } else {
             output.as_mut_ptr() as *mut c_void
         };
-        if DeviceIoControl(
+        let started = DeviceIoControl(
             handle,
             code,
             in_ptr,
@@ -230,9 +321,12 @@ fn ioctl_with_timeout(
             output.len() as u32,
             &mut returned,
             &mut overlapped,
-        ) == 0
-        {
-            let error = io::Error::last_os_error();
+        );
+        let error = (started == 0).then(io::Error::last_os_error);
+        // The driver now owns the request's generation. Never block retirement
+        // on completion of a previously submitted write.
+        drop(guard);
+        if let Some(error) = error {
             if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
                 return Err(error);
             }
@@ -258,13 +352,25 @@ unsafe fn wait_for_completion(
     timeout_ms: u32,
 ) -> io::Result<()> {
     if GetOverlappedResultEx(handle, overlapped, returned, timeout_ms, 0) == 0 {
-        let error = io::Error::last_os_error();
-        CancelIoEx(handle, overlapped);
-        // Cancellation is a request: drain it before freeing any referenced memory.
-        GetOverlappedResult(handle, overlapped, returned, 1);
-        return Err(error);
+        return cancel_and_drain(handle, overlapped, returned, io::Error::last_os_error());
     }
     Ok(())
+}
+
+unsafe fn cancel_and_drain(
+    handle: HANDLE,
+    overlapped: &OVERLAPPED,
+    returned: &mut u32,
+    wait_error: io::Error,
+) -> io::Result<()> {
+    CancelIoEx(handle, overlapped);
+    // A transfer can complete between the deadline and cancellation. Honor
+    // that completion so a consumed packet isn't discarded or sent twice.
+    if GetOverlappedResult(handle, overlapped, returned, 1) != 0 {
+        Ok(())
+    } else {
+        Err(wait_error)
+    }
 }
 
 fn require_reply(actual: u32, minimum: u32) -> io::Result<()> {
@@ -275,6 +381,28 @@ fn require_reply(actual: u32, minimum: u32) -> io::Result<()> {
         ))
     } else {
         Ok(())
+    }
+}
+
+fn poll_att(
+    timeout_ms: u32,
+    mut now: impl FnMut() -> Instant,
+    mut receive: impl FnMut(u32) -> io::Result<u32>,
+) -> io::Result<usize> {
+    let mut remaining = Duration::from_millis(timeout_ms.into());
+    let deadline = now() + remaining;
+    loop {
+        // LpReceiveTimeout maps zero to 100 ms. A drain or fractional last
+        // millisecond needs the shortest driver wait instead.
+        let wait_ms = remaining.as_millis().clamp(1, 100) as u32;
+        let count = receive(wait_ms)?;
+        if count != 0 {
+            return Ok(count as usize);
+        }
+        remaining = deadline.saturating_duration_since(now());
+        if remaining.is_zero() {
+            return Ok(0);
+        }
     }
 }
 
@@ -291,6 +419,10 @@ fn playback_error(error: io::Error) -> io::Error {
 }
 
 impl Driver {
+    pub(crate) fn same_handle(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.handle, &other.handle) && self.session == other.session
+    }
+
     /// Old drivers retain their outbound-only path. A supported listener must
     /// acknowledge the explicit intent before Windows primes HFP.
     #[cfg(feature = "experimental-playback")]
@@ -336,7 +468,7 @@ impl Driver {
             _ => 2_000,
         };
         Ok(ioctl_with_timeout(
-            self.handle.0,
+            self.handle.file.0,
             0x8000_c000 | (function << 2),
             input,
             output,
@@ -346,10 +478,14 @@ impl Driver {
     }
 
     pub fn open(mac: u64) -> io::Result<Driver> {
-        let handle = open_driver(mac)?;
-        Ok(Driver {
-            handle: Arc::new(WinHandle(handle)),
-        })
+        Ok(Self::new(WinHandle(open_driver(mac)?)))
+    }
+
+    fn new(file: WinHandle) -> Self {
+        Self {
+            handle: Arc::new(DriverHandle { file, service: Mutex::default() }),
+            session: 0,
+        }
     }
 
     pub fn connect(&self, addr: u64, psm: u16) -> io::Result<bool> {
@@ -357,12 +493,13 @@ impl Driver {
         input[0..8].copy_from_slice(&addr.to_le_bytes());
         input[8..10].copy_from_slice(&psm.to_le_bytes());
         let mut out = [0u8; 8];
-        let bytes = ioctl(self.handle.0, IOCTL_LP_CONNECT, &input, &mut out).map_err(|error| {
+        let bytes = ioctl(self.handle.file.0, IOCTL_LP_CONNECT, &input, &mut out).map_err(|error| {
             crate::log(&format!("AAP connect: driver request failed: {error}"));
             error
         })?;
         require_reply(bytes, 8)?;
         let connected = u32::from_le_bytes(out[..4].try_into().unwrap()) != 0;
+        self.handle.service.lock().unwrap().open = connected;
         if !connected {
             crate::log(&format!(
                 "AAP connect: rejected with NTSTATUS {:#010x}",
@@ -372,58 +509,93 @@ impl Driver {
         Ok(connected)
     }
 
+    fn control_ioctl(
+        &self,
+        code: u32,
+        data: &[u8],
+        output: &mut [u8],
+        timeout_ms: u32,
+        session: Option<u64>,
+    ) -> io::Result<u32> {
+        let service = self.handle.service.lock().unwrap();
+        if !service.open || session.is_some_and(|s| s != service.session) {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        submit_ioctl(self.handle.file.0, code, data, output, timeout_ms, Some(service))
+    }
+
+    pub fn close_service(&self, accepted: bool) {
+        self.retire_for_peer(accepted, |reply| {
+            ioctl_with_timeout(self.handle.file.0, IOCTL_LP_SEND, reply, &mut [], 250).map(|_| ())
+        });
+    }
+
+    fn retire_for_peer(&self, accepted: bool, reply: impl FnOnce(&[u8]) -> io::Result<()>) {
+        let mut service = self.handle.service.lock().unwrap();
+        if !service.open || self.session != service.session {
+            return;
+        }
+        service.open = false;
+        drop(service);
+        if !accepted {
+            return;
+        }
+        if let Err(error) = reply(&crate::aap::SERVICE_CLOSE_REPLY) {
+            crate::log(&format!("AAP peer close response failed: {error}"));
+        }
+    }
+
     pub fn send(&self, data: &[u8]) -> io::Result<()> {
-        ioctl(self.handle.0, IOCTL_LP_SEND, data, &mut [])?;
-        Ok(())
+        self.control_ioctl(IOCTL_LP_SEND, data, &mut [], 20_000, Some(self.session)).map(|_| ())
+    }
+
+    pub(crate) fn send_settings(&self, data: &[u8]) -> io::Result<()> {
+        self.control_ioctl(IOCTL_LP_SEND, data, &mut [], 2_000, Some(self.session)).map(|_| ())
     }
 
     pub fn send_sensor(&self, data: &[u8]) -> io::Result<()> {
         // Optional sensors must leave time for microphone cleanup during shutdown.
-        ioctl_with_timeout(self.handle.0, IOCTL_LP_SEND, data, &mut [], 2_000)?;
-        Ok(())
+        self.send_settings(data)
     }
 
     #[cfg(feature = "experimental-playback")]
     pub(crate) fn send_playback_control(&self, data: &[u8]) -> io::Result<()> {
         // Leave time to restore a trial before the microphone's transport-reset deadline.
-        ioctl_with_timeout(self.handle.0, IOCTL_LP_SEND, data, &mut [], 1_000)?;
-        Ok(())
+        self.control_ioctl(IOCTL_LP_SEND, data, &mut [], 1_000, None).map(|_| ())
     }
 
     pub fn recv(&self, timeout_ms: u32, buf: &mut [u8]) -> io::Result<usize> {
         let to = timeout_ms.to_le_bytes();
-        Ok(ioctl(self.handle.0, IOCTL_LP_RECEIVE, &to, buf)? as usize)
+        Ok(ioctl(self.handle.file.0, IOCTL_LP_RECEIVE, &to, buf)? as usize)
     }
 
     /// Send a raw ATT PDU over the ATT (PSM 0x001F) hearing-aid channel.
     pub fn att_send(&self, data: &[u8]) -> io::Result<()> {
-        ioctl(self.handle.0, IOCTL_LP_ATT_SEND, data, &mut [])?;
-        Ok(())
+        self.control_ioctl(IOCTL_LP_ATT_SEND, data, &mut [], 20_000, Some(self.session)).map(|_| ())
     }
 
-    /// Receive a raw ATT PDU from the ATT channel (blocking up to timeout_ms).
+    /// Receive a raw ATT PDU. A zero timeout performs one 1 ms queue check.
     pub fn att_recv(&self, timeout_ms: u32, buf: &mut [u8]) -> io::Result<usize> {
-        let deadline =
-            std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
-        loop {
-            // Retain short waits for compatibility with the older serial driver.
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            let to = (remaining.as_millis().min(100) as u32).to_le_bytes();
-            let n = ioctl(self.handle.0, IOCTL_LP_ATT_RECEIVE, &to, buf)? as usize;
-            if n > 0 || std::time::Instant::now() >= deadline {
-                return Ok(n);
-            }
-        }
+        poll_att(timeout_ms, Instant::now, |ms| {
+            self.control_ioctl(IOCTL_LP_ATT_RECEIVE, &ms.to_le_bytes(), buf, 20_000, Some(self.session))
+        })
     }
 
     /// Driver connection state (2 = connected), read without L2CAP traffic.
     pub fn status(&self) -> io::Result<u32> {
         let mut out = [0u8; 32];
         require_reply(
-            ioctl(self.handle.0, IOCTL_LP_GET_STATUS, &[], &mut out)?,
+            ioctl(self.handle.file.0, IOCTL_LP_GET_STATUS, &[], &mut out)?,
             32,
         )?;
         Ok(u32::from_le_bytes([out[0], out[1], out[2], out[3]]))
+    }
+
+    // Older drivers only implement GET_STATUS. Diagnostics must never affect liveness.
+    pub fn aap_close(&self) -> Option<AapClose> {
+        let mut out = [0u8; 16];
+        let count = ioctl_with_timeout(self.handle.file.0, IOCTL_LP_GET_AAP_CLOSE, &[], &mut out, 200).ok()?;
+        AapClose::decode(out.get(..count as usize)?)
     }
 
     /// Legacy diagnostic layout: the removed ATT server's first three fields
@@ -432,7 +604,7 @@ impl Driver {
     pub fn att_diag(&self) -> io::Result<(i32, u32, u32, i32, u32)> {
         let mut out = [0u8; 32];
         require_reply(
-            ioctl(self.handle.0, IOCTL_LP_GET_STATUS, &[], &mut out)?,
+            ioctl(self.handle.file.0, IOCTL_LP_GET_STATUS, &[], &mut out)?,
             32,
         )?;
         Ok((
@@ -445,7 +617,12 @@ impl Driver {
     }
 
     pub fn disconnect(&self) -> io::Result<()> {
-        ioctl(self.handle.0, IOCTL_LP_DISCONNECT, &[], &mut [])?;
+        {
+            let mut service = self.handle.service.lock().unwrap();
+            service.open = false;
+            service.session = service.session.wrapping_add(1);
+        }
+        ioctl(self.handle.file.0, IOCTL_LP_DISCONNECT, &[], &mut [])?;
         Ok(())
     }
 }
@@ -615,6 +792,67 @@ mod tests {
         ConnectNamedPipe, CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS,
     };
 
+    #[test]
+    fn close_reason_only_applies_to_the_same_closed_channel() {
+        let mut reply = [0u8; 16];
+        assert!(AapClose::decode(&reply).is_none());
+        reply[0] = 1;
+        reply[4..8].copy_from_slice(&0x0102_0304u32.to_le_bytes());
+        assert!(AapClose::decode(&reply[..15]).is_none());
+        for (code, expected) in [(0, "unobserved"), (1, "hci-link"), (2, "l2cap-request"),
+            (3, "radio-power"), (4, "hardware-removal"), (5, "other-indication"),
+            (6, "local-request"), (7, "unknown")] {
+            reply[12] = code;
+            let close = AapClose::decode(&reply).unwrap();
+            assert_eq!(close.reason_for(0x0102_0304), expected);
+            assert_eq!(close.reason_for(0x0102_0305), "session-changed");
+        }
+        reply[8] = 2;
+        assert_eq!(AapClose::decode(&reply).unwrap().reason_for(0x0102_0304), "session-changed");
+        reply[8] = 3;
+        assert!(AapClose::decode(&reply).is_none());
+    }
+
+    #[test]
+    fn att_drain_checks_once_with_the_shortest_driver_wait() {
+        for count in [0, 3] {
+            let mut waits = Vec::new();
+            let result = poll_att(0, Instant::now, |ms| {
+                waits.push(ms);
+                Ok(count)
+            });
+            assert_eq!(result.unwrap(), count as usize);
+            assert_eq!(waits, [1]);
+        }
+    }
+
+    #[test]
+    fn att_retries_use_one_deadline_including_the_fractional_tail() {
+        let start = Instant::now();
+        let mut elapsed_us = [0, 100_000, 199_900, 200_000].into_iter();
+        let mut waits = Vec::new();
+        let count = poll_att(
+            200,
+            || start + Duration::from_micros(elapsed_us.next().unwrap()),
+            |ms| {
+                waits.push(ms);
+                Ok(0)
+            },
+        )
+        .unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(waits, [100, 100, 1]);
+    }
+
+    #[test]
+    fn att_packet_and_error_both_end_a_long_wait() {
+        let mut replies = [Ok(12), Err(io::ErrorKind::NotConnected.into())].into_iter();
+        let mut receive = |_| replies.next().unwrap();
+        assert_eq!(poll_att(500, Instant::now, &mut receive).unwrap(), 12);
+        let error = poll_att(500, Instant::now, receive).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+    }
+
     #[cfg(feature = "experimental-playback")]
     #[test]
     fn playback_disconnect_is_classified_without_losing_the_windows_error() {
@@ -668,20 +906,58 @@ mod tests {
     }
 
     #[test]
+    fn peer_close_retires_all_writers_before_one_reply_even_on_failure() {
+        for fail in [false, true] {
+            let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+            assert!(!event.is_null());
+            let driver = Driver::new(WinHandle(event));
+            let worker = driver.clone();
+            driver.handle.service.lock().unwrap().open = true;
+            let mut replies = Vec::new();
+            driver.retire_for_peer(true, |reply| {
+                replies.push(reply.to_vec());
+                let closed = |result: io::Result<()>| {
+                    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotConnected);
+                };
+                closed(worker.send(&[4]));
+                closed(worker.send_settings(&[4]));
+                closed(worker.send_sensor(&[4]));
+                closed(worker.att_send(&[4]));
+                #[cfg(feature = "experimental-playback")]
+                closed(worker.send_playback_control(&[4]));
+                if fail { Err(io::ErrorKind::TimedOut.into()) } else { Ok(()) }
+            });
+            assert_eq!(replies, [[3, 0, 4, 0, 0, 0]]);
+            worker.retire_for_peer(true, |_| panic!("duplicate close reply"));
+            assert!(!driver.handle.service.lock().unwrap().open);
+            driver.handle.service.lock().unwrap().open = true;
+            driver.retire_for_peer(false, |_| panic!("unaccepted session"));
+            assert!(!driver.handle.service.lock().unwrap().open);
+        }
+    }
+
+    #[test]
     fn shared_handle_survives_control_session_replacement() {
         let shared = Shared::default();
         let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
         assert!(!event.is_null());
-        let original = Driver {
-            handle: Arc::new(WinHandle(event)),
-        };
+        let original = Driver::new(WinHandle(event));
         let weak = Arc::downgrade(&original.handle);
         shared.0.lock().unwrap().push((42, weak.clone()));
         assert!(!shared.request_recovery(42, |_| panic!("Recovery ran with a live handle")));
         let playback = shared.open(42).unwrap();
+        let worker = original.clone();
+        // The event cannot process a disconnect. Failed teardown still retires old workers.
+        assert!(original.disconnect().is_err());
         drop(original);
         let replacement = shared.open(42).unwrap();
         assert!(Arc::ptr_eq(&playback.handle, &replacement.handle));
+        replacement.handle.service.lock().unwrap().open = true;
+        assert!(!worker.same_handle(&replacement));
+        assert_eq!(worker.send(&[4]).unwrap_err().kind(), io::ErrorKind::NotConnected);
+        worker.retire_for_peer(true, |_| panic!("stale close reply"));
+        assert!(replacement.handle.service.lock().unwrap().open);
+        drop(worker);
         drop(replacement);
         assert!(weak.upgrade().is_some());
         drop(playback);
@@ -786,6 +1062,40 @@ mod tests {
         assert_ne!(client.0, INVALID_HANDLE_VALUE);
         wait_for_completion(server.0, &connection, &mut 0, 1000).unwrap();
         (server, client)
+    }
+
+    #[test]
+    fn completed_packet_wins_the_timeout_cancel_race() {
+        unsafe {
+            let (server, client) = pipe_pair();
+            let event = WinHandle(CreateEventW(ptr::null(), 1, 0, ptr::null()));
+            assert!(!event.0.is_null());
+            let mut read: OVERLAPPED = std::mem::zeroed();
+            read.hEvent = event.0;
+            let mut packet = [0u8; 8];
+            let mut count = 0;
+            assert_eq!(
+                ReadFile(server.0, packet.as_mut_ptr(), 8, ptr::null_mut(), &mut read),
+                0
+            );
+            assert_eq!(GetLastError(), ERROR_IO_PENDING);
+            assert_eq!(GetOverlappedResultEx(server.0, &read, &mut count, 10, 0), 0);
+            let timeout = io::Error::last_os_error();
+            assert_eq!(timeout.raw_os_error(), Some(WAIT_TIMEOUT as i32));
+            assert_ne!(
+                WriteFile(client.0, b"audio".as_ptr(), 5, &mut count, ptr::null_mut()),
+                0
+            );
+            // Force completion on the other side of the deadline before cancel.
+            assert_ne!(
+                GetOverlappedResultEx(server.0, &read, &mut count, 1000, 0),
+                0
+            );
+            count = 0;
+            cancel_and_drain(server.0, &read, &mut count, timeout).unwrap();
+            assert_eq!(count, 5);
+            assert_eq!(&packet[..5], b"audio");
+        }
     }
 
     #[test]

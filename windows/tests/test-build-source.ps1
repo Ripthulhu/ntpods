@@ -4,7 +4,7 @@ $parseErrors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile($build, [ref]$null, [ref]$parseErrors)
 if ($parseErrors) { throw $parseErrors[0] }
 # Exercise the production checks without running compilers or touching the working checkout.
-foreach ($name in 'Get-BuildSourceIdentity', 'Assert-BuildSourceUnchanged') {
+foreach ($name in 'Get-BuildSourceIdentity', 'Assert-BuildSourceUnchanged', 'Run') {
     $function = $ast.Find({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
     }, $true)
@@ -28,6 +28,25 @@ New-Item -ItemType Directory -Path (Join-Path $fixture 'build-output') -Force | 
 try {
     Invoke-FixtureGit @('init', '--quiet')
     Invoke-FixtureGit @('config', 'core.autocrlf', 'false')
+    # A successful git command must never mask a failed protocol check.
+    $check = $ast.Find({ param($node)
+        $node -is [Management.Automation.Language.CommandAst] -and
+            $node.Extent.Text -like '*tools/check_dongle_protocol.py*'
+    }, $true)
+    if (-not $check) { throw 'Missing protocol check.' }
+    $tools = New-Item -ItemType Directory -Path (Join-Path $fixture 'tools')
+    $probe = Join-Path $tools.FullName 'check_dongle_protocol.py'
+    [IO.File]::WriteAllText($probe, 'raise SystemExit(17)')
+    $failed = $false
+    try {
+        & ([scriptblock]::Create('param($repo) ' + $check.Extent.Text)) $fixture
+        Invoke-FixtureGit @('status', '--porcelain')
+    } catch {
+        if ($_.Exception.Message -ne 'python.exe failed (17).') { throw }
+        $failed = $true
+    }
+    if (-not $failed) { throw 'A protocol mismatch was ignored.' }
+    Remove-Item -LiteralPath $probe
     $source = Join-Path $fixture 'source with spaces.txt'
     $trackedOutput = Join-Path $fixture 'build-output/tracked.txt'
     [IO.File]::WriteAllText((Join-Path $fixture '.gitignore'), "build-output/`n")

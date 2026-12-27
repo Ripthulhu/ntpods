@@ -424,6 +424,10 @@ CStreamEngine::Run()
     startQpc = KeQueryPerformanceCounter(NULL);
     m_StartTime = GetAudioTime(startQpc);
     m_StartPosition = m_Position;
+    // Preserve packet numbering across Pause, but a resumed capture must
+    // complete a new packet before it can return speech or a timestamp.
+    m_HasCompletedPacket = FALSE;
+    m_LastPacketStart.QuadPart = 0;
     m_CurrentPacketStart = startQpc;
     m_GlitchAdjust = 0;
     m_CurrentState = AcxStreamStateRun;

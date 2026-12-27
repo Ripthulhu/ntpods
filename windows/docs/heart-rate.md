@@ -1,8 +1,11 @@
 # Heart rate on Windows
 
-NTPods requests one heart-rate reading per second on AirPods Pro 3. The Heart
-Rate section shows live readings and saved sessions. Monitoring uses extra battery;
-model support is defined in [`device-models.json`](../device-models.json).
+On a native Bluetooth connection, NTPods requests one heart-rate reading per
+second on AirPods Pro 3. Monitoring uses extra battery and stays on when you
+leave the page. A reading expires after ten seconds without a new sample. The
+live graph covers the last minute. This edition has no USB heart rate view.
+The [dongle-only preview](https://github.com/Ripthulhu/ntpods/blob/dongle-only/docs/WINDOWS-FEATURES.md#heart-rate)
+has a separate experimental view with no saved readings.
 
 ## L2CAP requirements
 
@@ -33,10 +36,10 @@ sends `HRM_STATE` (`0x30`) with value `0x01`, waits 120 ms, then starts service 
 IDs remain firmware-specific even when descriptor discovery supplies a different
 report ID.
 
-The daemon waits up to 12 seconds for a decoded reading and makes at most four
-attempts, with bounded backoff. It does not reconnect the shared Bluetooth channel
-for a failed optional sensor. Turning monitoring off cancels the request; turning
-it back on starts another attempt.
+The daemon waits up to 12 seconds per attempt for a decoded reading. After
+four unsuccessful attempts it turns monitoring off and requests interval zero
+on both services. You can turn it back on to retry. This leaves the shared
+Bluetooth channel open.
 
 [`aap.rs`](../daemon/src/aap.rs) defines the packets. The start frame uses
 SensorDataWX with a service setting of `2` and configuration bytes
@@ -47,8 +50,10 @@ The active host must own the AirPods connection for sensor requests to work.
 ## Reading the reports
 
 [`hr.rs`](../daemon/src/hr.rs) reassembles bounded RTBuddy frames and accepts live
-log types 1 and 3. It uses the discovered report service when available, otherwise
-legacy services 19, 20 and 84. The heart-rate payload is 18 bytes:
+log types 1 and 3. Before discovery it accepts legacy services 19, 20 and 84
+unless the device has withdrawn the ID or assigned it to another service.
+Once the device announces HeartRate, only its current report ID is accepted.
+The heart-rate payload is 18 bytes:
 
 | Offset | Meaning |
 | --- | --- |
@@ -77,9 +82,10 @@ so storage does not block Bluetooth reception. Data stays in
 - `sessions`: device identity, start and end time.
 - `samples`: session, Unix timestamp in milliseconds, BPM and confidence.
 
-The app reads this database for history. If it cannot be opened, live monitoring
-continues without saving readings. Keep the database out of bug reports unless
-its contents have been reviewed and sharing is intended.
+The Readings menu shows the selected pair’s 50 most recent sessions with
+samples. If the daemon cannot open the database, live monitoring continues
+without saving readings. Keep the database out of bug reports unless you
+have reviewed its contents and intend to share them.
 
 The enable sequence and legacy report layouts follow
 [LibrePods PR #702](https://github.com/librepods-org/librepods/pull/702).

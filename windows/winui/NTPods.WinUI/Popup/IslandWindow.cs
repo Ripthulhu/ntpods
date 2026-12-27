@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using NTPods.WinUI.Ipc;
+using NTPods.WinUI.Services;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
@@ -24,7 +25,6 @@ public sealed class IslandWindow : Window
     private int _width;
     private int _height;
     private double _scale = 1;
-    private DisplayArea? _display;
     private bool _closed;
     private bool _frozen;
     private bool _holdConnect;
@@ -47,11 +47,11 @@ public sealed class IslandWindow : Window
         {
             if (_snapshot is { } snapshot) UpdateSnapshot(snapshot);
         };
-        _view.Loaded += (_, _) =>
+        WindowDisplay.Observe(this, _view, () =>
         {
-            if (!_motion.Visible) return;
+            if (_closed || !_motion.Visible) return;
             try { Prepare(); AdvanceFrame(); } catch { Hide(); }
-        };
+        });
         if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041))
             _uiSettings.AnimationsEnabledChanged += OnAnimationsEnabledChanged;
         Closed += (_, _) =>
@@ -74,24 +74,33 @@ public sealed class IslandWindow : Window
             _holdConnect = false;
             double now = _clock.Elapsed.TotalMilliseconds;
             _snapshot = snapshot;
-            _view.Apply(snapshot, now, _motion.Visible && !_motion.Closing && _uiSettings.AnimationsEnabled);
-            _motion.Pin(false, now);
+            _view.Apply(snapshot, now, _motion.Visible && _uiSettings.AnimationsEnabled);
             Show();
         }
         catch { Hide(); }
     }
 
-    public void ShowMessage(string title, string body, Snapshot? snapshot = null, string? model = null)
+    internal bool Connecting => _motion.Visible && _view.IsConnecting;
+
+    // The dispatcher may deliver a snapshot or a click before an overdue dismissal tick.
+    private bool CanUpdate(double now) => !_closed && !_frozen && _motion.AcceptsUpdate(now);
+
+    internal bool CanUpdateNearby(Snapshot snapshot) =>
+        CanUpdate(_clock.Elapsed.TotalMilliseconds) && _view.IsNearbyConnection &&
+        _snapshot is { } current && string.Equals(current.DeviceId, snapshot.DeviceId, StringComparison.OrdinalIgnoreCase);
+
+    internal void ShowMessage(string title, string body, Snapshot? snapshot, string? model, IslandMessage? notice)
     {
         if (_closed) return;
         try
         {
             _frozen = false;
             _holdConnect = false;
-            _motion.Pin(false, _clock.Elapsed.TotalMilliseconds);
             _snapshot = snapshot ?? new Snapshot { Model = model ?? "" };
-            _view.ApplyMessage(title, body, snapshot, model, _clock.Elapsed.TotalMilliseconds,
-                _motion.Visible && !_motion.Closing && _uiSettings.AnimationsEnabled);
+            bool animate = _motion.Visible && _uiSettings.AnimationsEnabled;
+            double now = _clock.Elapsed.TotalMilliseconds;
+            if (notice is { } message) _view.ApplyNotice(message, _snapshot, now, animate);
+            else _view.ApplyMessage(title, body, snapshot, model, now, animate);
             Show();
         }
         catch { Hide(); }
@@ -99,17 +108,17 @@ public sealed class IslandWindow : Window
 
     public void SetConnectState(IslandConnectState state, bool hold = false)
     {
-        if (_closed || _frozen || _motion.Closing) return;
+        double now = _clock.Elapsed.TotalMilliseconds;
+        if (!CanUpdate(now)) return;
         state = _view.IsNearbyConnection ? state : IslandConnectState.Hidden;
         hold &= _view.IsNearbyConnection;
         if (_view.ConnectState == state && _holdConnect == hold) return;
         try
         {
-            double now = _clock.Elapsed.TotalMilliseconds;
             _view.SetConnectState(state, now, _uiSettings.AnimationsEnabled);
             _holdConnect = hold;
             _motion.Pin(_view.IsConnecting || _holdConnect, now);
-            if (_motion.Visible) AdvanceFrame();
+            AdvanceFrame();
         }
         catch { Hide(); }
     }
@@ -139,10 +148,10 @@ public sealed class IslandWindow : Window
 
     public void UpdateSnapshot(Snapshot snapshot)
     {
-        if (_closed || !_motion.Visible || _frozen || _motion.Closing) return;
+        double now = _clock.Elapsed.TotalMilliseconds;
+        if (!CanUpdate(now)) return;
         try
         {
-            double now = _clock.Elapsed.TotalMilliseconds;
             _snapshot = snapshot;
             _view.UpdateSnapshot(snapshot, now, _uiSettings.AnimationsEnabled);
             _motion.Pin(_view.IsConnecting || _holdConnect && _view.IsNearbyConnection, now);
@@ -155,21 +164,11 @@ public sealed class IslandWindow : Window
 
     private void Show()
     {
-        _view.RequestedTheme = Services.AppSettings.Theme;
-        var display = DisplayArea.Primary;
-        bool changedDisplay = _display is null || !_display.DisplayId.Equals(display.DisplayId);
-        _display = display;
-        if (changedDisplay)
-        {
-            // Move hidden so destination DPI is current before measuring the content.
-            AppWindow.Hide();
-            var work = display.WorkArea;
-            AppWindow.Move(new PointInt32(work.X + work.Width / 2, work.Y));
-        }
+        _view.RequestedTheme = AppSettings.Theme;
         // Snap a hidden popup to its final size; reverse dismissal before measuring a visible one.
         bool wasVisible = _motion.Visible;
         if (!wasVisible) Prepare();
-        _motion.Show(_clock.Elapsed.TotalMilliseconds, _uiSettings.AnimationsEnabled);
+        _motion.Show(_clock.Elapsed.TotalMilliseconds, _uiSettings.AnimationsEnabled, pinned: _view.IsConnecting);
         if (wasVisible) Prepare();
         Render(_clock.Elapsed.TotalMilliseconds);
         AppWindow.Show(false);
@@ -188,16 +187,17 @@ public sealed class IslandWindow : Window
 
     private void Prepare()
     {
-        _scale = PopupWindowNative.Scale(this);
-        var work = (_display ?? DisplayArea.Primary).WorkArea;
-        if (!_motion.Closing)
-            _view.Width = Math.Max(80, Math.Min(420, work.Width / _scale - 32));
+        var (work, scale) = PopupWindowNative.Target(this, DisplayArea.Primary);
+        var bounds = WindowSizing.Popup(scale, 420, work.X, work.Width);
+        bool scaleChanged = scale != _scale;
+        _scale = scale;
+        _view.Width = bounds.WidthDip;
         _view.Measure(new Windows.Foundation.Size(_view.Width, double.PositiveInfinity));
-        _width = (int)Math.Ceiling(_view.Width * _scale);
+        _width = bounds.Width;
         _height = (int)Math.Ceiling(Math.Max(_view.MinHeight, _view.DesiredSize.Height) * _scale);
-        _motion.SetHeight(_height, _clock.Elapsed.TotalMilliseconds, _uiSettings.AnimationsEnabled);
-        ResizeSurface();
-        AppWindow.Move(new PointInt32(work.X + (work.Width - _width) / 2, work.Y + (int)Math.Round(16 * _scale)));
+        // A DPI change must replace the old pixel height immediately, even while pinned.
+        _motion.SetHeight(_height, _clock.Elapsed.TotalMilliseconds, !scaleChanged && _uiSettings.AnimationsEnabled);
+        WindowDisplay.Place(AppWindow, bounds.X, work.Y + bounds.Inset, _width, SurfaceHeight);
     }
 
     private void OnRendering(object? sender, object args) => AdvanceFrame();
@@ -259,8 +259,10 @@ public sealed class IslandWindow : Window
 
     private void Render(double now)
     {
-        ResizeSurface();
-        int revealedWidth = (int)Math.Round(96 * _scale + (_width - 96 * _scale) * _motion.Expansion);
+        int height = SurfaceHeight;
+        if (AppWindow.Size.Width != _width || AppWindow.Size.Height != height)
+            AppWindow.Resize(new SizeInt32(_width, height));
+        int revealedWidth = Math.Min(_width, (int)Math.Round(96 * _scale + (_width - 96 * _scale) * _motion.WidthExpansion));
         int revealedHeight = (int)Math.Round(34 * _scale + (_motion.Height - 34 * _scale) * _motion.Expansion);
         int diameter = (int)Math.Round((34 + 38 * _motion.Expansion) * _scale);
         int left = (_width - revealedWidth) / 2;
@@ -274,15 +276,10 @@ public sealed class IslandWindow : Window
         _view.RenderFrame(now, _motion);
     }
 
-    private void ResizeSurface()
-    {
-        // Keep enough backing surface while the rounded region changes height.
-        int height = _motion.Resizing ? Math.Max(AppWindow.Size.Height, _height) : _height;
-        if (AppWindow.Size.Width != _width || AppWindow.Size.Height != height)
-            AppWindow.Resize(new SizeInt32(_width, height));
-    }
+    // Keep enough backing surface while the rounded region changes height.
+    private int SurfaceHeight => _motion.Resizing ? Math.Max(AppWindow.Size.Height, _height) : _height;
 
-    private void Hide()
+    internal void Hide()
     {
         _dismissTimer.Stop();
         _batteryExpiry.Stop();
@@ -296,8 +293,7 @@ public sealed class IslandWindow : Window
     private void OnConnectRequested()
     {
         var callback = ConnectRequested;
-        if (_closed || _frozen || !_view.CanConnect || callback is null) return;
-        if (_motion.Closing) _motion.Show(_clock.Elapsed.TotalMilliseconds, _uiSettings.AnimationsEnabled);
+        if (!CanUpdate(_clock.Elapsed.TotalMilliseconds) || !_view.CanConnect || callback is null) return;
         SetConnectState(IslandConnectState.Connecting);
         callback();
     }

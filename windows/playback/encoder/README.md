@@ -13,8 +13,16 @@ python windows/playback/encoder/test.py
 ```
 
 The test checks stereo tones, quiet Float32 signals, S16 compatibility, bitrate
-limits and malformed input through FDK's decoder. It does not play audio or
-open Bluetooth. This round trip uses the encoder library's own decoder.
+limits and malformed input through FDK's decoder. At fixed 256 kbps it also
+checks gain through 17.5 kHz, level steps from -12 to -60 dBFS, and peak-to-RMS
+ratios to catch cutoff, level changes and clipping. It alternates faint pulses
+between ears against louder tones and noise, checks the delay-aligned waveforms
+on both channels and verifies the gaps between pulses. At seven frequencies from
+7,200 to 8,050 Hz it also checks that the decoded tone falls at every 5 dB step from
+-100 to -110 dBFS. Separate 60-second fixed and variable streams alternate
+-1 dBFS and -100 dBFS tones with silence to check clipping, quiet detail and
+frame counts. The VBR check also measures gain at 19 kHz. These offline round
+trips use the encoder library's own decoder.
 
 Build output and downloaded source stay in ignored `build` and `vendor` folders.
 The executable and `ntpods-fdk-q31.dll` are in `build/Release`.
@@ -48,7 +56,23 @@ access unit. Lengths are 1–321 bytes. EOF ends the stream; there is no zero-le
 record. Errors go to stderr and return a nonzero exit code. The caller must check
 the exit code before treating EOF as a normal stop.
 
-The encoder uses AOT 39 and 480-sample frames, with SBR disabled.
+The encoder uses AOT 39 and 480-sample frames, with SBR disabled and FDK's
+afterburner quality refinement enabled. Fixed 256 kbps and VBR with a 256 kbps
+ceiling use a 20 kHz bandwidth. Lower fixed rates use FDK's automatic bandwidth.
+The worker checks the effective encoder settings and buffer sizes before
+writing the header. Each complete PCM block produces one access unit.
+
+At fixed 256 kbps a shared stereo scale can round every masking threshold in
+one channel to zero. When that channel still contains a narrow peak, the
+encoder lowers its masking floor. Against broadband noise, it also sets a
+stricter noise limit for weak peaks through the band spanning 8 kHz.
+It includes adjacent bands carrying at least 1/128 of the peak power. This keeps
+FDK's bit allocation from dropping a stronger tone more often than a weaker
+one in the level sweep. A separate gain limit prevents overshoot when only
+one unit coefficient survives in an independently coded channel. These rules
+come from LibrePods and the AirPods Dongle encoder. Lower fixed rates and VBR
+retain FDK's original allocation.
+
 `--bitrate <bits-per-second>` accepts 128000–256000 in 1000-bit steps; omitted, it
 uses 256000. FDK's CBR frames can vary by one byte. Each access unit is limited to
 `ceil(bitrate / 800) + 1` bytes, at most 321 bytes at 256 kbps.
@@ -87,9 +111,10 @@ The build verifies the source archive's SHA-256:
 The worker's original code uses the [MIT license](LICENSE). FDK's license is
 retained in [NOTICE-FDK.txt](NOTICE-FDK.txt). Packages include both notices and
 the complete modified FDK source archive in `licenses/FDK-AAC-source.zip`.
-The build verifies the original archive, changes the five PCM definitions in
-`libSYS/include/machine_type.h` to use FDK's existing 32-bit paths, and includes
-`ntpods-pcm-abi.c` and a dated modification notice in the source archive.
+The build verifies the original archive and changes the five PCM definitions in
+`libSYS/include/machine_type.h` to use FDK's existing 32-bit paths. The source
+archive includes the modified encoder files, [quiet-stereo.h](quiet-stereo.h),
+the MIT notice, `ntpods-pcm-abi.c` and a dated modification notice.
 The source ZIP's hash receipt is checked during packaging. Wider input preserves
 signals lost by S16 conversion, but its floor depends on the signal: the round
 trip still loses a one-ear-only 8 kHz tone at -110 dBFS. It does not establish

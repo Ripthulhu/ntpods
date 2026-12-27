@@ -33,7 +33,7 @@ The normal build includes [AAC and AAC-ELD playback](windows/playback/README.md)
 The codec and bitrate are selected in the app; both use the same AirPods output.
 
 For Bluetooth work, start with the [protocol reference](docs/AIRPODS-PROTOCOL.md)
-and [macOS capture procedure](docs/MACOS-PROTOCOL-CAPTURE.md). Keep decoded fields,
+and [macOS capture procedure](docs/research/MACOS-PROTOCOL-CAPTURE.md). Keep decoded fields,
 hardware observations and unresolved interpretations distinct.
 
 ## Build and test
@@ -42,7 +42,7 @@ Install the tools listed in [BUILD-WINDOWS.md](docs/BUILD-WINDOWS.md). From the
 repository root, PowerShell 7 runs the build and its automated checks:
 
 ```powershell
-./windows/build.ps1
+./windows/build.ps1 -Version 0.3.0
 ```
 
 This builds the app, the drivers and MSI. It does not install them or change

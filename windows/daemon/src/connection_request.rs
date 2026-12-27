@@ -1,7 +1,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Keep control/audio intent and its generation together so stale cleanup cannot
-/// clear a newer Connect. A passive Windows link authorizes controls only.
+/// clear a newer Connect. Low bits: idle (0), passive controls (1), verified
+/// Windows audio (2), explicit Connect (3). Only the last may request audio
+/// without a Windows link. A removal can separately authorize one AAP page.
 pub struct ConnectionRequest(AtomicU64);
 
 #[derive(Clone)]
@@ -56,15 +58,26 @@ impl ConnectionRequest {
     }
 
     pub fn load(&self, ordering: Ordering) -> bool {
-        self.0.load(ordering) & 1 != 0
+        self.0.load(ordering) & 3 != 0
     }
 
     pub fn explicit(&self) -> bool {
         self.snapshot() & 3 == 3
     }
 
+    pub fn audio_requested(&self) -> bool {
+        self.snapshot() & 2 != 0
+    }
+
+    #[cfg(feature = "experimental-playback")]
+    pub fn adopt_windows_audio(&self, token: u64) -> bool {
+        token & 3 == 1 && self.0.compare_exchange(
+            token, token + 1, Ordering::AcqRel, Ordering::Acquire,
+        ).is_ok()
+    }
+
     pub fn may_open_controls(&self, token: u64, windows_connected: bool) -> bool {
-        token & 1 != 0 && self.is_current(token) && (token & 2 != 0 || windows_connected)
+        token & 3 != 0 && self.is_current(token) && (token & 3 == 3 || windows_connected)
     }
 
     pub fn store(&self, requested: bool, ordering: Ordering) {
@@ -88,7 +101,7 @@ impl ConnectionRequest {
     pub fn claim(&self) -> bool {
         self.0
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |token| {
-                (token & 1 == 0).then(|| (token.wrapping_add(4) & !3) | 1)
+                (token & 3 == 0).then(|| (token.wrapping_add(4) & !3) | 1)
             })
             .is_ok()
     }
@@ -154,14 +167,15 @@ mod tests {
 
     #[test]
     fn pairing_reservation_preserves_off_passive_and_explicit_audio_intent() {
-        for flags in [0, 1, 3] {
+        for flags in [0, 1, 2, 3] {
             let request = ConnectionRequest(AtomicU64::new(flags));
             let old = request.snapshot();
             let renewed = request.renew();
             assert!(!request.is_current(old));
             assert!(request.is_current(renewed));
             assert_eq!(renewed & 3, flags);
-            assert_eq!(request.load(Ordering::Acquire), flags & 1 != 0);
+            assert_eq!(request.load(Ordering::Acquire), flags != 0);
+            assert_eq!(request.audio_requested(), flags & 2 != 0);
             assert_eq!(request.explicit(), flags == 3);
         }
     }

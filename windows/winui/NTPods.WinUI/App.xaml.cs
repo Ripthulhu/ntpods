@@ -21,6 +21,7 @@ public partial class App : Application
 
     // Reuse the island window to avoid WinUI theme teardown on dismissal.
     private IslandWindow? _island;
+    private readonly IslandActivity _islandActivity = new();
     private readonly IslandPresence _islandPresence = new();
     private readonly IslandTakeover _islandTakeover = new();
     private readonly Stopwatch _islandClock = Stopwatch.StartNew();
@@ -28,7 +29,7 @@ public partial class App : Application
     private readonly MicrophoneNotifications _micNotifications = new();
     internal GlobalHotkey? MicHotkey { get; private set; }
     internal int MicHotkeyError { get; private set; }
-    private Snapshot? _latestSnapshot;
+    private TrayPresentation? _latest;
     // Retain artwork identity for messages that arrive without a snapshot.
     private string _lastModel = "";
     private bool _quitting;
@@ -74,7 +75,7 @@ public partial class App : Application
         _tray = new TrayController(
             onOpen: () => _window.ShowFromTray(),
             onQuit: ExitApp,
-            onBatteries: () => ShowIsland(_latestSnapshot ?? new Snapshot()),
+            onBatteries: () => ShowIsland(_latest?.Device ?? new Snapshot()),
             client: Daemon);
         _tray.Show();
 
@@ -87,10 +88,10 @@ public partial class App : Application
                     preferences.Boolean("connection_popup_enabled") is not { } enabled) return;
                 if (AppSettings.ConnectionPopupEnabled(deviceId) != enabled)
                     AppSettings.SetConnectionPopupEnabled(deviceId, enabled);
-                if (_latestSnapshot is { } snapshot)
+                if (_latest is { } latest)
                 {
-                    _tray?.UpdateSnapshot(snapshot);
-                    _island?.UpdateSnapshot(snapshot);
+                    _tray?.UpdateSnapshot(latest);
+                    _island?.UpdateSnapshot(latest.Device);
                 }
             });
         };
@@ -100,8 +101,11 @@ public partial class App : Application
             ulong epoch = Daemon.SessionEpoch;
             _window.DispatcherQueue.TryEnqueue(() =>
             {
-                if (epoch == Daemon.SessionEpoch && Daemon.IsReady &&
-                    AppSettings.ConnectionPopupEnabled(_latestSnapshot?.DeviceId ?? "")) ShowIslandMessage(title, body);
+                // Daemon overlays belong to the native pair, including its final disconnect after a route switch.
+                if (epoch == Daemon.SessionEpoch && Daemon.IsReady && _latest?.Native is { } native &&
+                    !OverlayText.IsListeningMode(body) &&
+                    (AppSettings.Island.Connections || !OverlayText.IsConnection(body)) &&
+                    AppSettings.ConnectionPopupEnabled(native.DeviceId)) ShowIslandMessage(title, body);
             });
         };
         Daemon.PairedLidReceived += lid =>
@@ -109,64 +113,76 @@ public partial class App : Application
             ulong epoch = Daemon.SessionEpoch;
             _window.DispatcherQueue.TryEnqueue(() =>
             {
-                if (epoch != Daemon.SessionEpoch || !Daemon.IsReady) return;
-                bool? dismiss = _islandTakeover.ObserveLid(lid, _latestSnapshot, _islandClock.ElapsedMilliseconds);
+                if (epoch != Daemon.SessionEpoch || !Daemon.IsReady || _latest?.Native is not { } snapshot) return;
+                bool? dismiss = _islandTakeover.ObserveLid(lid, snapshot, _islandClock.ElapsedMilliseconds);
                 if (!lid.LidOpen && dismiss is not null)
                 {
                     _islandPresence.OnPairedLidClose();
                     if (dismiss == true) _island?.DismissConnection();
                 }
+                else if (lid.LidOpen && dismiss is not null &&
+                    BatteryPresentation.IsLive(snapshot) && BatteryPresentation.HasData(snapshot) &&
+                    _islandPresence.Update(snapshot, allowPresentation: _islandTakeover.MayShow(snapshot)) &&
+                    AppSettings.Island.Connections &&
+                    AppSettings.ConnectionPopupEnabled(snapshot.DeviceId)) ShowIsland(snapshot);
                 RefreshIslandAction();
             });
         };
 
-        // Daemon callbacks arrive on a background thread; tray updates require the UI thread.
-        Daemon.SnapshotReceived += s =>
-        {
-            ulong epoch = Daemon.SessionEpoch;
-            _window.DispatcherQueue.TryEnqueue(() =>
-            {
-                if (epoch == Daemon.SessionEpoch && Daemon.IsReady) _tray?.UpdateSnapshot(s);
-            });
-        };
         Daemon.ConnectionChanged += connected =>
         {
             ulong epoch = Daemon.SessionEpoch;
             if (!connected) _window.DispatcherQueue.TryEnqueue(() =>
             {
                 if (epoch != Daemon.SessionEpoch) return;
-                _latestSnapshot = null;
+                _latest = null;
+                _lastModel = "";
+                _islandActivity.Reset();
                 _islandTakeover.SessionLost();
                 _islandTimer?.Stop();
                 _micNotifications.Reset();
-                _tray?.UpdateSnapshot(new Snapshot());
-                _island?.DismissConnection();
+                _tray?.UpdateSnapshot(new TrayPresentation(new Snapshot()));
+                _island?.Hide();
             });
         };
 
         // Track AirPods connection transitions so reopening the daemon pipe does
         // not repeat the connection popup.
-        Daemon.SnapshotReceived += s =>
+        Daemon.SnapshotReceived += source =>
         {
             ulong epoch = Daemon.SessionEpoch;
             bool sessionReady = Daemon.IsReady;
+            ulong receivedAtMs = (ulong)DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             _window.DispatcherQueue.TryEnqueue(() =>
             {
                 if (!sessionReady || !Daemon.IsReady || epoch != Daemon.SessionEpoch) return;
-                bool changedDevice = _latestSnapshot is { DeviceId: { Length: > 0 } previousId } &&
+                var latest = new TrayPresentation(source, receivedAtMs);
+                var s = latest.Device;
+                bool changedDevice = _latest?.Device is { DeviceId: { Length: > 0 } previousId } &&
                     !string.Equals(previousId, s.DeviceId, StringComparison.OrdinalIgnoreCase);
-                if (changedDevice) _island?.DismissConnection();
-                _latestSnapshot = s;
+                if (changedDevice)
+                {
+                    _lastModel = "";
+                    _island?.Hide();
+                }
+                _latest = latest;
+                _tray?.UpdateSnapshot(latest);
                 _islandTakeover.ObserveSnapshot(s, _islandClock.ElapsedMilliseconds);
                 if (!string.IsNullOrEmpty(s.Model))
                 {
                     _lastModel = s.Model;
                     AppSettings.SetLastModel(s.Model, s.DeviceId); // survive restarts for this device's connect island
                 }
-                bool connectionMessage = _islandPresence.Update(s, sessionReady, _islandTakeover.MayShow(s));
+                var preferences = AppSettings.Island;
+                var activity = _islandActivity.Update(s, _islandClock.ElapsedMilliseconds, epoch, preferences);
+                bool connectionMessage = _islandPresence.Update(s, sessionReady, _islandTakeover.MayShow(s),
+                    nearbyVisible: _island?.CanUpdateNearby(s) == true) && preferences.Connections && !_islandActivity.HandoffObserved;
                 string? micMessage = _micNotifications.Update(s, sessionReady);
+                bool enabled = AppSettings.ConnectionPopupEnabled(latest.PreferenceDeviceId);
                 if (micMessage is not null) ShowIslandMessage(s.DevName, Localize.Get(micMessage));
-                else if (connectionMessage && _islandTakeover.MayShow(s) && AppSettings.ConnectionPopupEnabled(s.DeviceId)) ShowIsland(s);
+                else if (enabled && !connectionMessage && activity is { } notice && _island?.Connecting != true)
+                    ShowIslandMessage("", notice.Text, notice);
+                else if (enabled && connectionMessage) ShowIsland(s);
                 else _island?.UpdateSnapshot(s);
                 RefreshIslandAction();
             });
@@ -196,7 +212,7 @@ public partial class App : Application
     {
         if (_quitting) return;
         if (!Daemon.Send(new ToggleMicManualCmd()))
-            ShowIslandMessage(_latestSnapshot?.DevName ?? "", Localize.Get("Mic_ShortcutUnavailable"));
+            ShowIslandMessage(_latest?.Device.DevName ?? "", Localize.Get("Mic_ShortcutUnavailable"));
     }
 
     /// Show the connection popup on the UI thread, containing window-creation failures.
@@ -222,10 +238,10 @@ public partial class App : Application
     }
 
     /// Show a daemon overlay as the centred floating island (message mode).
-    private void ShowIslandMessage(string title, string body)
+    private void ShowIslandMessage(string title, string body, IslandMessage? notice = null)
     {
         // The daemon follows its first battery snapshot with this connection event.
-        if (body.StartsWith(Localize.Get("Status_Connected") + "  ·  ", StringComparison.Ordinal) && _latestSnapshot is { Connected: true } snapshot)
+        if (body.StartsWith(Localize.Get("Status_Connected") + "  ·  ", StringComparison.Ordinal) && _latest?.Device is { Connected: true } snapshot)
         {
             _island?.UpdateSnapshot(snapshot);
             return;
@@ -240,7 +256,7 @@ public partial class App : Application
                 _island.ConnectRequested += ConnectFromIsland;
                 _island.Closed += (_, _) => _island = null;
             }
-            _island.ShowMessage(title, body, _latestSnapshot, _lastModel);
+            _island.ShowMessage(title, body, _latest?.Device, _lastModel, notice);
         }
         catch
         {
@@ -250,7 +266,7 @@ public partial class App : Application
 
     private void ConnectFromIsland()
     {
-        if (_latestSnapshot is not { } snapshot || !Daemon.IsReady ||
+        if (_latest?.Native is not { } snapshot || !Daemon.IsReady ||
             !_islandTakeover.BeginConnect(snapshot, _islandClock.ElapsedMilliseconds))
         {
             RefreshIslandAction();
@@ -262,8 +278,9 @@ public partial class App : Application
 
     private void RefreshIslandAction()
     {
-        if (_latestSnapshot is not { } snapshot || _island is null)
+        if (_latest?.Native is not { } snapshot || _island is null)
         {
+            _island?.SetConnectState(IslandConnectState.Hidden);
             _islandTimer?.Stop();
             return;
         }

@@ -4,9 +4,9 @@ on:
   push:
     branches: [main]
     tags: ['windows-v*']
-    paths: ['windows/**', 'licenses/**', 'THIRD_PARTY.md', 'docs/WINDOWS-RELEASE-NOTES.md', 'docs/FFMPEG-SOURCES.md', 'global.json', 'rust-toolchain.toml', '.github/workflows/ci-windows.yml']
+    paths: ['windows/**', 'tools/check_dongle_protocol.py', 'dongle-protocol.lock.json', 'licenses/**', 'THIRD_PARTY.md', 'docs/WINDOWS-RELEASE-NOTES.md', 'docs/FFMPEG-SOURCES.md', 'global.json', 'rust-toolchain.toml', '.github/workflows/ci-windows.yml']
   pull_request:
-    paths: ['windows/**', 'licenses/**', 'THIRD_PARTY.md', 'docs/WINDOWS-RELEASE-NOTES.md', 'docs/FFMPEG-SOURCES.md', 'global.json', 'rust-toolchain.toml', '.github/workflows/ci-windows.yml']
+    paths: ['windows/**', 'tools/check_dongle_protocol.py', 'dongle-protocol.lock.json', 'licenses/**', 'THIRD_PARTY.md', 'docs/WINDOWS-RELEASE-NOTES.md', 'docs/FFMPEG-SOURCES.md', 'global.json', 'rust-toolchain.toml', '.github/workflows/ci-windows.yml']
   workflow_dispatch:
 
 permissions:
@@ -31,12 +31,13 @@ jobs:
       - name: Select package version
         shell: pwsh
         run: |
-          $version = "0.2.$env:GITHUB_RUN_NUMBER"
+          $version = "0.3.$env:GITHUB_RUN_NUMBER"
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
             if ($env:GITHUB_REF_NAME -notmatch '^windows-v(\d+\.\d+\.\d+)$') { throw 'Expected windows-vX.Y.Z tag.' }
             $version = $Matches[1]
-            if ([version]$version -lt [version]'0.3.0') { throw 'Tagged releases must be 0.3.0 or later, above the 0.2 nightly series.' }
+            if ([version]$version -lt [version]'0.4.0') { throw 'Tagged releases must be 0.4.0 or later, above the 0.3 nightly series.' }
           }
+          ./windows/installer/msi/check-version.ps1 -Version $version
           "NTPODS_BUILD_VERSION=$version" >> $env:GITHUB_ENV
       - name: Install pinned SDK, WDK, and WinUI tools
         shell: pwsh
@@ -73,6 +74,12 @@ jobs:
       - name: Build and test current source
         shell: pwsh
         run: |
+          $env:LIBCLANG_PATH = Join-Path $env:ProgramFiles 'LLVM/bin'
+          if (-not (Test-Path (Join-Path $env:LIBCLANG_PATH 'libclang.dll'))) {
+            throw 'The runner is missing x64 LLVM.'
+          }
+          node --test windows/tests/SpatialRoom/geometry.test.cjs windows/tests/SpatialRoom/gestures.test.cjs
+          if ($LASTEXITCODE) { throw 'Spatial room tests failed.' }
           ./windows/tests/test-release-package.ps1
           ./windows/build.ps1 -Version $env:NTPODS_BUILD_VERSION
       - name: Package downloads
@@ -124,10 +131,10 @@ jobs:
               exit 0
             fi
             tag=nightly
-            title="NTPods nightly 0.2.$GITHUB_RUN_NUMBER (experimental)"
+            title="NTPods nightly 0.3.$GITHUB_RUN_NUMBER (experimental)"
             if gh release view "$tag" >/dev/null 2>&1; then
               previous=$(gh release view "$tag" --json name --jq .name)
-              if [[ "$previous" =~ nightly\ 0\.2\.([0-9]+) ]] && (( BASH_REMATCH[1] >= GITHUB_RUN_NUMBER )); then
+              if [[ "$previous" =~ nightly\ 0\.3\.([0-9]+) ]] && (( BASH_REMATCH[1] >= GITHUB_RUN_NUMBER )); then
                 echo 'This nightly or a newer build is already published.'
                 exit 0
               fi

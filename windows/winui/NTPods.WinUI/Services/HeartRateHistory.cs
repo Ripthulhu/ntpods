@@ -10,74 +10,78 @@ namespace NTPods.WinUI.Services;
 /// The daemon owns the writes; the app only reads, and WAL lets both run at once.
 public static class HeartRateHistory
 {
-    public sealed record Session(long Id, DateTime Start, DateTime? End, int Count, int Min, int Avg, int Max);
+    public sealed record Session(long Id, DateTime Start, DateTime End, int Count, int Min, int Avg, int Max);
 
     private static string DbPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "NTPods", "heart-rate.sqlite3");
 
-    private static DateTime FromUnixMs(long ms) => DateTimeOffset.FromUnixTimeMilliseconds(ms).LocalDateTime;
+    private static DateTime FromUnixMs(long ms) => DateTimeOffset.FromUnixTimeMilliseconds(ms).UtcDateTime;
 
-    private static SqliteConnection? Open()
+    private static Task<List<T>> ReadAsync<T>(string deviceId, CancellationToken cancellation,
+        Func<SqliteConnection, string, List<T>> read) => Task.Run(() =>
     {
-        if (!File.Exists(DbPath)) return null;
-        var c = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = DbPath, Mode = SqliteOpenMode.ReadOnly }.ToString());
-        c.Open();
-        return c;
-    }
-
-    public static Task<List<Session>> SessionsAsync(CancellationToken cancellation) =>
-        Task.Run(() => Sessions(cancellation), cancellation);
-
-    public static Task<List<(DateTime At, ushort Bpm)>> SamplesAsync(long sessionId, CancellationToken cancellation) =>
-        Task.Run(() => Samples(sessionId, cancellation), cancellation);
-
-    /// Most recent sessions that have readings, newest first.
-    private static List<Session> Sessions(CancellationToken cancellation, int limit = 50)
-    {
-        var list = new List<Session>();
+        if (Address(deviceId) is not { } address || !File.Exists(DbPath)) return [];
         try
         {
-            using var c = Open();
-            if (c is null) return list;
-            using var cmd = c.CreateCommand();
-            cmd.CommandText =
-                @"SELECT s.id, s.started_at, s.ended_at, COUNT(x.id), MIN(x.bpm), AVG(x.bpm), MAX(x.bpm), MAX(x.ts)
-                  FROM sessions s JOIN samples x ON x.session_id = s.id
-                  GROUP BY s.id ORDER BY s.started_at DESC LIMIT $limit";
-            cmd.Parameters.AddWithValue("$limit", limit);
-            using var r = cmd.ExecuteReader();
-            while (r.Read())
-            {
-                cancellation.ThrowIfCancellationRequested();
-                // A session left open (daemon stopped mid-run) ends at its last reading.
-                long? end = r.IsDBNull(2) ? r.GetInt64(7) : r.GetInt64(2);
-                list.Add(new Session(r.GetInt64(0), FromUnixMs(r.GetInt64(1)), end is long e ? FromUnixMs(e) : null,
-                    r.GetInt32(3), r.GetInt32(4), (int)Math.Round(r.GetDouble(5)), r.GetInt32(6)));
-            }
+            using var c = new SqliteConnection(new SqliteConnectionStringBuilder
+                { DataSource = DbPath, Mode = SqliteOpenMode.ReadOnly }.ToString());
+            c.Open();
+            return read(c, address);
         }
-        catch (Exception error) when (error is not OperationCanceledException) { }
+        catch (Exception error) when (error is SqliteException or ArgumentOutOfRangeException or InvalidCastException or OverflowException or FormatException)
+        {
+            return [];
+        }
+    }, cancellation);
+
+    // Snapshot IDs are compact hex. The daemon stores lowercase colon-separated addresses.
+    internal static string? Address(string deviceId) =>
+        deviceId is { Length: 12 } && deviceId != "000000000000" && deviceId.All(Uri.IsHexDigit)
+            ? string.Join(":", Enumerable.Range(0, 6).Select(i => deviceId.Substring(i * 2, 2))).ToLowerInvariant()
+            : null;
+
+    public static Task<List<Session>> SessionsAsync(string deviceId, CancellationToken cancellation) =>
+        ReadAsync(deviceId, cancellation, (c, address) => Sessions(c, address, cancellation));
+
+    public static Task<List<(DateTime At, ushort Bpm)>> SamplesAsync(string deviceId, long sessionId, CancellationToken cancellation) =>
+        ReadAsync(deviceId, cancellation, (c, address) => Samples(c, address, sessionId, cancellation));
+
+    internal static List<Session> Sessions(SqliteConnection c, string address, CancellationToken cancellation, int limit = 50)
+    {
+        var list = new List<Session>();
+        using var cmd = c.CreateCommand();
+        cmd.CommandText =
+            @"SELECT s.id, s.started_at, COALESCE(s.ended_at, MAX(x.ts)), COUNT(x.id), MIN(x.bpm), AVG(x.bpm), MAX(x.bpm)
+              FROM sessions s JOIN samples x ON x.session_id = s.id
+              WHERE s.device = $device
+              GROUP BY s.id ORDER BY s.started_at DESC, s.id DESC LIMIT $limit";
+        cmd.Parameters.AddWithValue("$device", address);
+        cmd.Parameters.AddWithValue("$limit", limit);
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            cancellation.ThrowIfCancellationRequested();
+            list.Add(new Session(r.GetInt64(0), FromUnixMs(r.GetInt64(1)), FromUnixMs(r.GetInt64(2)),
+                r.GetInt32(3), r.GetInt32(4), (int)Math.Round(r.GetDouble(5)), r.GetInt32(6)));
+        }
         return list;
     }
 
-    /// Every reading of one session, oldest first.
-    private static List<(DateTime At, ushort Bpm)> Samples(long sessionId, CancellationToken cancellation)
+    internal static List<(DateTime At, ushort Bpm)> Samples(SqliteConnection c, string address, long sessionId, CancellationToken cancellation)
     {
         var list = new List<(DateTime, ushort)>();
-        try
+        using var cmd = c.CreateCommand();
+        cmd.CommandText =
+            @"SELECT x.ts, x.bpm FROM samples x JOIN sessions s ON s.id = x.session_id
+              WHERE s.device = $device AND s.id = $id ORDER BY x.ts, x.id";
+        cmd.Parameters.AddWithValue("$device", address);
+        cmd.Parameters.AddWithValue("$id", sessionId);
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
         {
-            using var c = Open();
-            if (c is null) return list;
-            using var cmd = c.CreateCommand();
-            cmd.CommandText = "SELECT ts, bpm FROM samples WHERE session_id = $id ORDER BY ts";
-            cmd.Parameters.AddWithValue("$id", sessionId);
-            using var r = cmd.ExecuteReader();
-            while (r.Read())
-            {
-                cancellation.ThrowIfCancellationRequested();
-                list.Add((FromUnixMs(r.GetInt64(0)), (ushort)r.GetInt32(1)));
-            }
+            cancellation.ThrowIfCancellationRequested();
+            list.Add((FromUnixMs(r.GetInt64(0)), (ushort)r.GetInt32(1)));
         }
-        catch (Exception error) when (error is not OperationCanceledException) { }
         return list;
     }
 }

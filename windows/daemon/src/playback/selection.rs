@@ -1,4 +1,4 @@
-use ntpods_ipc::{PlaybackBitrate, PlaybackLinkSettings, PlaybackMode, Snapshot};
+use ntpods_ipc::{valid_game_target_ms, PlaybackBitrate, PlaybackLinkSettings, PlaybackMode, Snapshot};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -7,9 +7,95 @@ pub struct Selection {
     pub mode: PlaybackMode,
     pub revision: u64,
     pub cancel: Option<Arc<AtomicBool>>,
+    pub(super) mic_restart: Option<MicRestart>,
     pub bitrates: [PlaybackBitrate; 2],
     pub link: PlaybackLinkSettings,
-    pub game_mode: bool,
+    pub game_mode: GameMode,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct RestartOwner {
+    pub address: u64,
+    pub intent: u64,
+    pub connection: u64,
+    pub revision: u64,
+}
+
+pub(super) struct MicRestart {
+    pub owner: RestartOwner,
+    pub ready: Option<std::sync::mpsc::SyncSender<RestartOutcome>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RestartOutcome {
+    Ready,
+    Suspended,
+    Failed,
+}
+
+pub const DEFAULT_GAME_TARGET_MS: u16 = 60;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GameMode {
+    enabled: bool,
+    #[serde(default, deserialize_with = "saved_game_target")]
+    target_ms: u16,
+    #[serde(default)]
+    adaptive: bool,
+}
+
+fn saved_game_target<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
+    // Treat an unreadable target like a missing one so decode preserves the saved switch.
+    let value = serde::Deserialize::deserialize(d)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+impl Default for GameMode {
+    fn default() -> Self {
+        Self::new(true, DEFAULT_GAME_TARGET_MS, false)
+    }
+}
+
+impl GameMode {
+    fn new(enabled: bool, target_ms: u16, adaptive: bool) -> Self {
+        Self {
+            enabled,
+            target_ms,
+            // Adaptive buffering can raise the receiver target only up to 60 ms.
+            adaptive: adaptive && target_ms < 60,
+        }
+    }
+
+    pub fn requested(
+        self,
+        enabled: bool,
+        target_ms: Option<u16>,
+        adaptive: Option<bool>,
+    ) -> io::Result<Self> {
+        let target_ms = target_ms.unwrap_or(self.target_ms);
+        if !valid_game_target_ms(target_ms) {
+            return Err(io::Error::other("Choose a supported Game Mode target."));
+        }
+        Ok(Self::new(enabled, target_ms, adaptive.unwrap_or(self.adaptive)))
+    }
+
+    pub fn publish(self, state: &mut Snapshot) {
+        state.playback_game_mode = Some(self.enabled);
+        state.playback_game_target_ms = Some(self.target_ms);
+        state.playback_game_adaptive = Some(self.adaptive);
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        // Earlier releases saved just the switch.
+        if let Ok(enabled) = serde_json::from_slice::<bool>(bytes) {
+            return Some(Self { enabled, ..Self::default() });
+        }
+        let mut game: Self = serde_json::from_slice(bytes).ok()?;
+        if !valid_game_target_ms(game.target_ms) {
+            game.target_ms = DEFAULT_GAME_TARGET_MS;
+        }
+        Some(Self::new(game.enabled, game.target_ms, game.adaptive))
+    }
 }
 
 impl Selection {
@@ -18,9 +104,10 @@ impl Selection {
             mode,
             revision: 0,
             cancel: None,
+            mic_restart: None,
             bitrates: [PlaybackBitrate::default(); 2],
             link: PlaybackLinkSettings::default(),
-            game_mode: true,
+            game_mode: GameMode::default(),
         }
     }
 
@@ -62,16 +149,17 @@ impl Selection {
         attempted: Option<u64>,
         stopped: bool,
         state: &Snapshot,
-        _capture_active: bool,
+        drained_restart: bool,
         mic_on: bool,
-        explicit_connection: bool,
+        audio_requested: bool,
     ) -> bool {
-        explicit_connection && state.connected && !state.link_stale
+        audio_requested && state.connected && !state.link_stale
             && !stopped && attempted != Some(self.revision)
             // A command reserves the transition before a new capture client can start.
             && (matches!(state.playback_state.as_str(), "starting" | "stopping")
                 || (!mic_on && !state.mic_uplink_active
-                    && !matches!(state.mic_state.as_str(), "starting" | "capturing" | "stopping" | "recovering")))
+                    && (drained_restart && state.mic_state == "recovering"
+                        || !matches!(state.mic_state.as_str(), "starting" | "capturing" | "stopping" | "recovering"))))
     }
 
     pub fn uses_bitrate(&self, mode: PlaybackMode, active: Option<PlaybackMode>) -> bool {
@@ -117,10 +205,13 @@ impl Selection {
     pub fn change_game_mode(
         &mut self,
         enabled: bool,
+        target_ms: Option<u16>,
+        adaptive: Option<bool>,
         busy: bool,
-        persist: impl FnOnce(bool) -> io::Result<()>,
+        persist: impl FnOnce(GameMode) -> io::Result<()>,
     ) -> io::Result<bool> {
-        if self.game_mode == enabled {
+        let next = self.game_mode.requested(enabled, target_ms, adaptive)?;
+        if self.game_mode == next {
             return Ok(false);
         }
         if busy {
@@ -128,9 +219,9 @@ impl Selection {
                 "Stop the microphone before changing playback.",
             ));
         }
-        persist(enabled)?;
+        persist(next)?;
         // The stream owns the buffer transition; keep its existing PCM and session.
-        self.game_mode = enabled;
+        self.game_mode = next;
         Ok(true)
     }
 
@@ -256,16 +347,16 @@ pub fn save_link(settings: PlaybackLinkSettings) -> io::Result<()> {
     crate::persist_preference("playback-link.json", &serde_json::to_vec(&settings)?)
 }
 
-pub fn load_game_mode() -> bool {
+pub fn load_game_mode() -> GameMode {
     path()
         .ok()
         .and_then(|path| std::fs::read(path.with_file_name("playback-game-mode.json")).ok())
-        .and_then(|bytes| serde_json::from_slice::<bool>(&bytes).ok())
-        .unwrap_or(true)
+        .and_then(|bytes| GameMode::decode(&bytes))
+        .unwrap_or_default()
 }
 
-pub fn save_game_mode(enabled: bool) -> io::Result<()> {
-    crate::persist_preference("playback-game-mode.json", &serde_json::to_vec(&enabled)?)
+pub fn save_game_mode(game: GameMode) -> io::Result<()> {
+    crate::persist_preference("playback-game-mode.json", &serde_json::to_vec(&game)?)
 }
 
 pub fn save(mode: PlaybackMode) -> io::Result<()> {
@@ -281,28 +372,111 @@ mod tests {
         let mut selected = Selection::new(PlaybackMode::AacEld);
         let cancel = Arc::new(AtomicBool::new(false));
         selected.cancel = Some(cancel.clone());
-        assert!(selected.game_mode);
+        assert_eq!(selected.game_mode, GameMode::default());
+        assert!(!selected.game_mode.adaptive);
         assert!(selected
-            .change_game_mode(false, true, |_| panic!("busy"))
+            .change_game_mode(true, Some(15), Some(true), true, |_| panic!("busy"))
             .is_err());
         assert!(selected
-            .change_game_mode(false, false, |_| Err(io::Error::other("disk full")))
+            .change_game_mode(false, Some(15), Some(true), false, |_| {
+                Err(io::Error::other("disk full"))
+            })
             .is_err());
-        assert!(selected.game_mode);
         assert!(selected
-            .change_game_mode(true, true, |_| panic!("no change"))
+            .change_game_mode(true, Some(16), None, false, |_| panic!("invalid"))
+            .is_err());
+        assert_eq!(selected.game_mode, GameMode::default());
+        assert!(selected
+            .change_game_mode(true, None, None, true, |_| panic!("no change"))
             .is_ok_and(|changed| !changed));
         assert!(selected
-            .change_game_mode(false, false, |enabled| {
-                assert!(!enabled);
+            .change_game_mode(false, Some(15), Some(true), false, |game| {
+                assert_eq!(game, GameMode::new(false, 15, true));
                 Ok(())
             })
             .unwrap());
-        assert!(!selected.game_mode);
+        assert!(!selected.game_mode.enabled);
+        assert!(selected
+            .change_game_mode(true, None, None, false, |_| Ok(()))
+            .unwrap());
+        let mut state = Snapshot::default();
+        selected.game_mode.publish(&mut state);
+        assert_eq!(state.playback_game_mode, Some(true));
+        assert_eq!(state.playback_game_target_ms, Some(15));
+        assert_eq!(state.playback_game_adaptive, Some(true));
+        assert!(selected
+            .change_game_mode(true, Some(30), None, false, |_| Ok(()))
+            .unwrap());
+        assert_eq!(selected.game_mode.target_ms, 30);
+        assert!(selected.game_mode.adaptive);
+        assert!(selected
+            .change_game_mode(true, None, Some(false), false, |_| Ok(()))
+            .unwrap());
+        assert!(!selected.game_mode.adaptive);
+        assert_eq!(selected.game_mode.target_ms, 30);
         assert_eq!(selected.revision, 0);
         assert!(!cancel.load(Ordering::Acquire));
-        assert!(selected.change_game_mode(true, false, |_| Ok(())).unwrap());
-        assert!(selected.game_mode);
+    }
+
+    #[test]
+    fn maximum_game_target_clears_adaptive_until_it_is_requested_again() {
+        let mut selected = Selection::new(PlaybackMode::AacEld);
+        for adaptive in [None, Some(true)] {
+            selected.game_mode = GameMode::new(true, 15, true);
+            assert!(selected
+                .change_game_mode(true, Some(60), adaptive, false, |game| {
+                    assert!(!game.adaptive);
+                    Ok(())
+                })
+                .unwrap());
+            assert!(selected
+                .change_game_mode(true, Some(15), None, false, |_| Ok(()))
+                .unwrap());
+            assert!(!selected.game_mode.adaptive);
+            assert!(selected
+                .change_game_mode(true, None, Some(true), false, |_| Ok(()))
+                .unwrap());
+            assert!(selected.game_mode.adaptive);
+        }
+    }
+
+    #[test]
+    fn game_target_survives_restart_and_legacy_switches_keep_the_default() {
+        for enabled in [false, true] {
+            let legacy = GameMode::decode(&serde_json::to_vec(&enabled).unwrap()).unwrap();
+            assert_eq!(legacy, GameMode::new(enabled, 60, false));
+            for target_ms in [15, 30, 60] {
+                for adaptive in [false, true] {
+                    let game = GameMode {
+                        enabled,
+                        target_ms,
+                        adaptive,
+                    };
+                    let saved = serde_json::to_vec(&game).unwrap();
+                    let loaded = GameMode::decode(&saved).unwrap();
+                    assert_eq!(loaded.enabled, enabled);
+                    assert_eq!(loaded.target_ms, target_ms);
+                    assert_eq!(loaded.adaptive, adaptive && target_ms != 60);
+                }
+            }
+        }
+        let legacy = GameMode::decode(br#"{"enabled":true,"target_ms":15}"#).unwrap();
+        assert_eq!(legacy, GameMode::new(true, 15, false));
+        let missing = GameMode::decode(br#"{"enabled":false,"adaptive":true}"#).unwrap();
+        assert_eq!(missing, GameMode::new(false, 60, false));
+        assert!(GameMode::decode(br#"{"enabled":true,"target_ms":15,"adaptive":1}"#).is_none());
+    }
+
+    #[test]
+    fn invalid_saved_target_keeps_game_mode_off() {
+        for target in ["1", "null", "-1", "65536", "65551", "30.0", r#""15""#] {
+            let saved = format!(r#"{{"enabled":false,"target_ms":{target},"adaptive":true}}"#);
+            assert_eq!(
+                GameMode::decode(saved.as_bytes()),
+                Some(GameMode::new(false, 60, false)),
+                "{saved}"
+            );
+        }
     }
 
     #[test]
@@ -633,19 +807,19 @@ mod tests {
                 &state,
                 capture,
                 false,
-                requested.explicit()
+                requested.audio_requested()
             ));
         }
         requested.store(true, Ordering::Release);
         let completed = requested.snapshot();
-        assert!(selected.should_attempt(None, false, &state, false, false, requested.explicit()));
+        assert!(selected.should_attempt(None, false, &state, false, false, requested.audio_requested()));
         assert!(requested.release(completed));
-        assert!(!selected.should_attempt(None, false, &state, true, false, requested.explicit()));
+        assert!(!selected.should_attempt(None, false, &state, true, false, requested.audio_requested()));
         assert!(requested.claim());
-        assert!(!selected.should_attempt(None, false, &state, false, false, requested.explicit()));
+        assert!(!selected.should_attempt(None, false, &state, false, false, requested.audio_requested()));
         requested.store(true, Ordering::Release);
         assert!(!requested.release(completed));
-        assert!(selected.should_attempt(None, false, &state, false, false, requested.explicit()));
+        assert!(selected.should_attempt(None, false, &state, false, false, requested.audio_requested()));
     }
 
     #[test]

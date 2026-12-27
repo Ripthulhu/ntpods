@@ -1,26 +1,33 @@
 //! AAC and Apple AAC-ELD playback through the AirPods AudioSink driver.
 mod aac_protocol;
+mod adaptive;
 mod buffer;
 mod capabilities;
 mod codec;
+mod continuity;
 mod coordination;
 mod encoder;
 mod engine_period;
+mod fractional;
 mod link;
 mod pcm;
+pub(crate) mod phone_return;
 mod protocol;
 mod render;
 mod scheduling;
 mod selection;
 mod session;
 mod settings;
+mod spatial;
+mod spatial_path;
+mod swipe_idle;
 mod timing;
 mod wifi;
 
 use crate::{bt, driver::Driver, Ctx};
 pub use buffer::{
-    begin_automatic_pause, set as set_buffer, stop as stop_buffer, Active as BufferActive,
-    AutomaticPause,
+    begin_automatic_pause, feedback_requested, set as set_buffer, stop as stop_buffer,
+    Active as BufferActive, AutomaticPause,
 };
 use codec::{AudioEncoder, EldRtpClock, MediaPackets, Mode};
 use link::LinkBudget;
@@ -30,6 +37,7 @@ use pcm::MAX_READ_BYTES;
 use pcm::{FrameAssembler, FrameClock};
 use render::Render;
 pub use selection::{load as load_selection, Selection};
+use selection::{MicRestart, RestartOutcome, RestartOwner};
 use session::Session;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -45,6 +53,7 @@ struct Control {
     reset: SyncSender<Reset>,
     stop: Arc<AtomicBool>,
     windows_suspended: bool,
+    companion_return: Option<Instant>,
 }
 static CONTROL: Mutex<Option<Control>> = Mutex::new(None);
 static NATIVE_ADDRESS: AtomicU64 = AtomicU64::new(0);
@@ -155,6 +164,87 @@ pub fn windows_audio_suspended(address: u64) -> bool {
         .is_some_and(|control| control.address == address && control.windows_suspended)
 }
 
+pub(crate) fn route_hold(ctx: &Ctx) -> Option<Instant> {
+    ctx.auto_pause.lock().unwrap().phone_return.held_since()
+}
+
+pub(crate) fn companion_acquired(address: u64, intent: u64) {
+    if let Some(control) = CONTROL.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if control.address == address && control.intent == intent && !control.windows_suspended {
+            control.companion_return = Some(Instant::now());
+        }
+    }
+}
+
+struct VolumeWatch<'a> {
+    render: &'a Render,
+    generation: u32,
+    companion: bool,
+    returned: Instant,
+    deadline: Instant,
+}
+
+impl Drop for VolumeWatch<'_> {
+    fn drop(&mut self) {
+        // Stream exit and a second takeover can precede the private GET.
+        if Instant::now() <= self.deadline {
+            self.render.cancel_return_volume(self.generation);
+        }
+    }
+}
+
+fn refresh_return_volume<'a>(
+    ctx: &Ctx,
+    address: u64,
+    intent: u64,
+    render: &'a Render,
+    generation: u32,
+    pending: &mut Option<render::ReturnVolume>,
+) -> Option<VolumeWatch<'a>> {
+    let current = pending.take_if(|p| p.due(Instant::now()))?;
+    let companion = current.companion;
+    let returned = current.returned;
+    let mut next = Some(current);
+    let request = render.return_volume_request(&mut next, generation);
+    let guards = return_volume_guards(ctx, address, intent, companion, returned)?;
+    *pending = next;
+    let accepted = render.submit_return_volume(&request?, guards);
+    let watch = accepted.then(|| VolumeWatch {
+        render, generation, companion, returned, deadline: Instant::now() + Duration::from_millis(250),
+    });
+    crate::log(&format!("playback: phone return volume refresh accepted={accepted}"));
+    watch
+}
+
+fn return_volume_guards(
+    ctx: &Ctx, address: u64, intent: u64, companion: bool, returned: Instant,
+) -> Option<impl Sized + '_> {
+    // These checks run on the audio thread. Contention with a control change
+    // forfeits the refresh rather than delaying playback or guessing ownership.
+    let actions = ctx.companion_actions.try_lock().ok()?;
+    let mic = ctx.mic_preference.try_lock().ok()?;
+    let duck = ctx.conv_duck.try_lock().ok()?;
+    let state = ctx.state.try_lock().ok()?;
+    let route = ctx.auto_pause.try_lock().ok()?;
+    let peer = ctx.companion.try_lock().ok()?;
+    if address != 0 && ctx.mac() == address && active_address() == Some(address)
+        && ctx.connect_requested.audio_requested() && bt::audio_request_is_current(intent)
+        && !ctx.shutting_down.load(Ordering::Acquire) && !ctx.user_disconnected.load(Ordering::Acquire)
+        && state.connected && !state.link_stale && state.playback_native_driver
+        && state.playback_state == "ready" && state.playback_mode != PlaybackMode::Windows
+        && !state.dongle.selected && !state.conversation_ducking && !duck.in_progress()
+        && !ctx.capture_active.load(Ordering::Acquire) && !ctx.mic_on.load(Ordering::Acquire)
+        && ctx.hq_mic_quiet.load(Ordering::Acquire)
+        && !state.mic_capture_active && !state.mic_uplink_active
+        && !matches!(state.mic_state.as_str(), "starting" | "capturing" | "stopping" | "recovering")
+        && route.phone_return.volume_current(returned)
+        && route.allows_return_volume(companion) && peer.allows_windows_audio(address)
+    {
+        return Some((actions, mic, duck, state, route, peer));
+    }
+    None
+}
+
 fn set_windows_suspended(address: u64, intent: u64, suspended: bool) {
     if let Some(control) = CONTROL.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         if control.address == address && control.intent == intent {
@@ -183,7 +273,7 @@ pub fn start(ctx: Ctx) {
         state.playback_aac_bitrate = selected.bitrates[0];
         state.playback_aac_eld_bitrate = selected.bitrates[1];
         state.playback_link = Some(selected.link);
-        state.playback_game_mode = Some(selected.game_mode);
+        selected.game_mode.publish(&mut state);
     }
     thread::spawn(move || {
         manage(&ctx);
@@ -230,7 +320,7 @@ pub fn set_bitrate(
                     state.playback_bitrate_kbps = None;
                     state.playback_state = if selected.cancel.is_some() {
                         "stopping"
-                    } else if state.connected && ctx.connect_requested.explicit() {
+                    } else if state.connected && ctx.connect_requested.audio_requested() {
                         "starting"
                     } else {
                         "disconnected"
@@ -282,7 +372,7 @@ pub fn set_link(
                     state.playback_bitrate_kbps = None;
                     state.playback_state = if selected.cancel.is_some() {
                         "stopping"
-                    } else if state.connected && ctx.connect_requested.explicit() {
+                    } else if state.connected && ctx.connect_requested.audio_requested() {
                         "starting"
                     } else {
                         "disconnected"
@@ -296,7 +386,13 @@ pub fn set_link(
     ctx.push_state();
 }
 
-pub fn set_game_mode(ctx: &Ctx, enabled: bool, expected: (u64, u64, [PlaybackBitrate; 2])) {
+pub fn set_game_mode(
+    ctx: &Ctx,
+    enabled: bool,
+    target_ms: Option<u16>,
+    adaptive: Option<bool>,
+    expected: (u64, u64, [PlaybackBitrate; 2]),
+) {
     {
         let _preference = ctx.mic_preference.lock().unwrap();
         let mut selected = ctx.playback_selection.lock().unwrap();
@@ -318,11 +414,17 @@ pub fn set_game_mode(ctx: &Ctx, enabled: bool, expected: (u64, u64, [PlaybackBit
                 "Restore the buffer trial before changing playback.",
             ))
         } else {
-            selected.change_game_mode(enabled, busy, selection::save_game_mode)
+            selected.change_game_mode(
+                enabled,
+                target_ms,
+                adaptive,
+                busy,
+                selection::save_game_mode,
+            )
         };
         match result {
             Ok(changed) => {
-                state.playback_game_mode = Some(selected.game_mode);
+                selected.game_mode.publish(&mut state);
                 if changed {
                     state.playback_error = None;
                 }
@@ -371,7 +473,7 @@ pub fn set_mode(ctx: &Ctx, mode: Option<PlaybackMode>, expected: (u64, u64, [Pla
                 state.playback_error = None;
                 state.playback_state = if selected.cancel.is_some() {
                     "stopping"
-                } else if state.connected && ctx.connect_requested.explicit() {
+                } else if state.connected && ctx.connect_requested.audio_requested() {
                     "starting"
                 } else {
                     "disconnected"
@@ -433,7 +535,7 @@ fn publish(
             if let Some((mode, _)) = active {
                 state.playback_mode = mode.selection();
             }
-            if name == "ready" && ctx.connect_requested.explicit() {
+            if name == "ready" && ctx.connect_requested.audio_requested() {
                 ctx.case_return.lock().unwrap().record_owned_playback(
                     address,
                     ctx.connect_requested.snapshot(),
@@ -502,6 +604,171 @@ fn connection_poll_due(now: Instant, next_poll: Instant, intent: u64, polled_int
     now >= next_poll || intent != polled_intent
 }
 
+fn playback_link_ready(
+    connected: bool,
+    audio_requested: bool,
+    user_disconnected: bool,
+    release: impl FnOnce(),
+) -> bool {
+    if !audio_requested || user_disconnected {
+        release();
+        return false;
+    }
+    // A failed poll already released the reader. A session retry also waits for
+    // a fresh poll, but keeps the muted reader open for existing WASAPI clients.
+    connected
+}
+
+fn retry_playback(error: &io::Error, release: impl FnOnce()) -> bool {
+    let recovery = playback_recovery(error);
+    if error.kind() != io::ErrorKind::Interrupted && recovery != Some(PlaybackRecovery::Session) {
+        release();
+    }
+    recovery.is_some()
+}
+
+fn local_stall(result: &io::Result<()>) -> bool {
+    matches!(
+        result.as_ref().err().and_then(io::Error::get_ref)
+            .and_then(|error| error.downcast_ref::<PlaybackStall>()),
+        Some(PlaybackStall::PcmOverrun | PlaybackStall::DeadlineMiss)
+    )
+}
+
+impl RestartOwner {
+    fn current(self, ctx: &Ctx, revision: u64) -> bool {
+        self.address == ctx.mac() && self.revision == revision
+            && bt::audio_request_is_current(self.intent)
+            && ctx.connect_requested.is_current(self.connection)
+            && ctx.connect_requested.audio_requested()
+            && !ctx.shutting_down.load(Ordering::Acquire)
+            && !ctx.user_disconnected.load(Ordering::Acquire)
+    }
+}
+
+impl MicRestart {
+    fn request(&mut self, mic: &crate::mic_lifecycle::Lifecycle) -> Option<Receiver<RestartOutcome>> {
+        if !mic.drained_for_playback_reset() || self.ready.is_some() {
+            return None;
+        }
+        let (ready, receipt) = mpsc::sync_channel(1);
+        self.ready = Some(ready);
+        Some(receipt)
+    }
+
+    fn admits(&self, owner: RestartOwner) -> bool {
+        self.owner == owner && self.ready.is_some()
+    }
+
+    fn suspend(ready: &mut Option<SyncSender<RestartOutcome>>) {
+        // The Windows suspend barrier needs the receiver to keep draining.
+        if let Some(ready) = ready.take() {
+            let _ = ready.try_send(RestartOutcome::Suspended);
+        }
+    }
+
+    fn confirm(
+        ready: &mut Option<SyncSender<RestartOutcome>>,
+        streams: u32,
+        active: bool,
+        current: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        // A live producer also needs an accepted START and a successful prime.
+        if streams == 0 || active {
+            if let Some(ready) = ready.take() {
+                current()?;
+                let _ = ready.try_send(RestartOutcome::Ready);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl RestartOutcome {
+    pub(crate) fn apply(self, mic: &mut crate::mic_lifecycle::Lifecycle, now: u64) {
+        match self {
+            Self::Suspended => mic.set_windows_suspended(true),
+            Self::Ready => mic.reset_completed(now, true),
+            Self::Failed => mic.reset_completed(now, false),
+        }
+    }
+}
+
+pub(crate) fn mic_restart_pending(ctx: &Ctx, selected: &Selection) -> bool {
+    selected.mic_restart.as_ref()
+        .is_some_and(|restart| restart.owner.current(ctx, selected.revision))
+}
+
+// Only the next session for this selection may replace the lost reset handler.
+// Wait without holding the playback or microphone locks, just as for an in-place reset.
+pub(crate) fn reset_after_stall(ctx: &Ctx, mic: &crate::mic_lifecycle::Lifecycle) -> Option<RestartOutcome> {
+    let (owner, receipt) = {
+        let mut selected = ctx.playback_selection.lock().unwrap();
+        let revision = selected.revision;
+        let restart = selected.mic_restart.as_mut()?;
+        if !restart.owner.current(ctx, revision) {
+            selected.mic_restart = None;
+            return Some(RestartOutcome::Failed);
+        }
+        let Some(receipt) = restart.request(mic) else {
+            selected.mic_restart = None;
+            return Some(RestartOutcome::Failed);
+        };
+        (restart.owner, receipt)
+    };
+    let outcome = receipt.recv_timeout(Duration::from_secs(8)).unwrap_or(RestartOutcome::Failed);
+    let mut selected = ctx.playback_selection.lock().unwrap();
+    if selected.mic_restart.as_ref().is_some_and(|restart| restart.owner == owner) {
+        selected.mic_restart = None;
+    }
+    Some(if owner.current(ctx, selected.revision)
+        && ctx.state.lock().unwrap().playback_state == "ready"
+    {
+        outcome
+    } else {
+        RestartOutcome::Failed
+    })
+}
+
+#[test]
+fn session_retry_keeps_the_reader_until_the_link_is_rechecked() {
+    let now = Instant::now();
+    let next_poll = now + Duration::from_secs(1);
+    for stall in [
+        PlaybackStall::PcmOverrun,
+        PlaybackStall::DeadlineMiss,
+        PlaybackStall::LinkUnconfirmed,
+    ] {
+        let mut released = false;
+        let mut release = || released = true;
+        assert!(retry_playback(&io::Error::other(stall), &mut release));
+        for tick in 0..20 {
+            let now = now + Duration::from_millis(tick * 50);
+            assert!(!connection_poll_due(now, next_poll, 3, 3));
+            assert!(!playback_link_ready(false, true, false, &mut release));
+        }
+        assert!(connection_poll_due(next_poll, next_poll, 3, 3));
+        assert!(playback_link_ready(true, true, false, release));
+        assert!(!released);
+    }
+}
+
+#[test]
+fn cancellation_during_retry_and_endpoint_loss_release_the_reader() {
+    for (requested, disconnected) in [(false, false), (true, true)] {
+        let mut released = false;
+        assert!(!playback_link_ready(false, requested, disconnected, || {
+            released = true
+        }));
+        assert!(released);
+    }
+    for kind in [io::ErrorKind::NotConnected, io::ErrorKind::ConnectionReset] {
+        let mut released = false;
+        assert!(retry_playback(&io::Error::from(kind), || released = true));
+        assert!(released);
+    }
+}
+
 fn manage(ctx: &Ctx) {
     let mut address = 0;
     let mut render: Option<Render> = None;
@@ -540,11 +807,8 @@ fn manage(ctx: &Ctx) {
             }
             let bound = address != 0 && crate::driver::native_audio_bound(address);
             availability(ctx, address, bound);
-            if !bound {
-                release_render(&mut render);
-            }
             connected = bound
-                && ctx.connect_requested.explicit()
+                && ctx.connect_requested.audio_requested()
                 && !ctx.user_disconnected.load(Ordering::Acquire)
                 && bt::is_connected(address);
             if !connected {
@@ -565,12 +829,20 @@ fn manage(ctx: &Ctx) {
             }
             next_poll = Instant::now() + Duration::from_secs(1);
         }
-        if !connected
-            || !ctx.connect_requested.explicit()
-            || ctx.user_disconnected.load(Ordering::Acquire)
-        {
-            release_render(&mut render);
+        if !playback_link_ready(
+            connected,
+            ctx.connect_requested.audio_requested(),
+            ctx.user_disconnected.load(Ordering::Acquire),
+            || release_render(&mut render),
+        ) {
+            connected = false;
             thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        // A phone can start between passive adoption and the playback worker
+        // opening signaling. Defer without consuming this selection's retry.
+        if !ctx.connect_requested.explicit() && !crate::automatic_route_available(ctx, address) {
+            thread::sleep(Duration::from_millis(100));
             continue;
         }
         let request = {
@@ -578,6 +850,12 @@ fn manage(ctx: &Ctx) {
             let mut selected = ctx.playback_selection.lock().unwrap();
             let mut state = ctx.state.lock().unwrap();
             let intent = bt::playback_intent();
+            let owner = RestartOwner {
+                address, intent, revision: selected.revision,
+                connection: ctx.connect_requested.snapshot(),
+            };
+            let drained_restart = selected.mic_restart.as_ref()
+                .is_some_and(|restart| restart.admits(owner));
             if ctx.mac() != address
                 || startup_repair_pending(address, intent)
                 || ctx
@@ -589,9 +867,9 @@ fn manage(ctx: &Ctx) {
                     selection::attempted_revision(attempted, intent),
                     ctx.shutting_down.load(Ordering::Acquire),
                     &state,
-                    ctx.capture_active.load(Ordering::Acquire),
+                    drained_restart,
                     ctx.mic_on.load(Ordering::Acquire),
-                    ctx.connect_requested.explicit(),
+                    ctx.connect_requested.audio_requested(),
                 )
             {
                 None
@@ -603,20 +881,27 @@ fn manage(ctx: &Ctx) {
                 state.playback_error = None;
                 state.playback_mode = selected.mode;
                 state.playback_bitrate_kbps = None;
+                let mic_ready = if drained_restart {
+                    selected.mic_restart.as_mut().and_then(|restart| restart.ready.take())
+                } else {
+                    selected.mic_restart = None;
+                    None
+                };
                 Some((
-                    selected.revision,
                     selected.mode,
                     selected.bitrates,
                     selected.link,
                     cancel,
-                    intent,
+                    owner,
+                    mic_ready,
                 ))
             }
         };
-        let Some((revision, mode, bitrates, link_settings, cancel, intent)) = request else {
+        let Some((mode, bitrates, link_settings, cancel, owner, mic_ready)) = request else {
             thread::sleep(Duration::from_millis(50));
             continue;
         };
+        let RestartOwner { intent, revision, .. } = owner;
         ctx.push_state();
         let result = (|| {
             if render.is_none() {
@@ -637,6 +922,7 @@ fn manage(ctx: &Ctx) {
                 bitrates,
                 link_settings,
                 intent,
+                mic_ready,
                 |mode, kbps| {
                     publish(
                         ctx,
@@ -649,13 +935,30 @@ fn manage(ctx: &Ctx) {
                     );
                 },
                 |reporting, delay| publish_delay(ctx, address, revision, intent, reporting, delay),
-                || publish(ctx, address, revision, intent, "stopping", None, None),
+                |stalled| {
+                    if stalled {
+                        let mut selected = ctx.playback_selection.lock().unwrap();
+                        let state = ctx.state.lock().unwrap();
+                        if owner.current(ctx, selected.revision)
+                            && (state.mic_uplink_active || state.mic_state == "starting")
+                        {
+                            selected.mic_restart = Some(MicRestart { owner, ready: None });
+                        }
+                    }
+                    publish(ctx, address, revision, intent, "stopping", None, None);
+                },
             )
         })();
         // This single manager owns the publication; a closed stream is no longer an output.
         NATIVE_ADDRESS.store(0, Ordering::Release);
         ctx.push_state();
-        ctx.playback_selection.lock().unwrap().cancel = None;
+        {
+            let mut selected = ctx.playback_selection.lock().unwrap();
+            selected.cancel = None;
+            if !local_stall(&result) {
+                selected.mic_restart = None;
+            }
+        }
         if result
             .as_ref()
             .is_err_and(session::initial_signaling_rejected)
@@ -666,7 +969,7 @@ fn manage(ctx: &Ctx) {
             let current = ctx.mac() == address
                 && bt::audio_request_is_current(intent)
                 && selected.revision == revision
-                && ctx.connect_requested.explicit()
+                && ctx.connect_requested.audio_requested()
                 && !ctx.user_disconnected.load(Ordering::Acquire)
                 && !ctx.shutting_down.load(Ordering::Acquire)
                 && !selection::microphone_busy(
@@ -685,19 +988,10 @@ fn manage(ctx: &Ctx) {
                 );
             }
         }
-        let recovery = result.as_ref().err().and_then(playback_recovery);
         if result
             .as_ref()
-            .is_err_and(|error| error.kind() != io::ErrorKind::Interrupted)
-            && recovery != Some(PlaybackRecovery::Session)
+            .is_err_and(|error| retry_playback(error, || release_render(&mut render)))
         {
-            release_render(&mut render);
-        }
-        if let Some(recovery) = recovery {
-            if recovery == PlaybackRecovery::Endpoint {
-                render.take();
-                NATIVE_ADDRESS.store(0, Ordering::Release);
-            }
             attempted = None;
             connected = false;
             next_poll = Instant::now() + Duration::from_secs(1);
@@ -723,6 +1017,7 @@ fn release_render(render: &mut Option<Render>) {
 enum PlaybackStall {
     PcmOverrun,
     DeadlineMiss,
+    LinkUnconfirmed,
 }
 
 impl std::fmt::Display for PlaybackStall {
@@ -730,6 +1025,7 @@ impl std::fmt::Display for PlaybackStall {
         formatter.write_str(match self {
             Self::PcmOverrun => "Playback reader fell behind the Windows audio clock",
             Self::DeadlineMiss => "Playback processing missed its audio deadline",
+            Self::LinkUnconfirmed => "Windows could not confirm the Bluetooth connection",
         })
     }
 }
@@ -768,6 +1064,17 @@ impl Drop for Registration {
 
 /// Native playback resets its transport without removing the AudioSink devnode.
 pub fn reset_if_active(address: u64, intent: u64, reconnecting: bool) -> Option<(u32, u32)> {
+    reset_if_active_with(address, intent, reconnecting, || {
+        intent & 1 != 0 && bt::audio_request_is_current(intent)
+    })
+}
+
+fn reset_if_active_with(
+    address: u64,
+    intent: u64,
+    reconnecting: bool,
+    current: impl FnOnce() -> bool,
+) -> Option<(u32, u32)> {
     let (sender, stop) = {
         let active = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
         let Some(control) = active.as_ref() else {
@@ -775,11 +1082,19 @@ pub fn reset_if_active(address: u64, intent: u64, reconnecting: bool) -> Option<
                 owns_sink(address),
                 reconnecting,
                 || bt::is_connected(address),
-                || intent & 1 != 0 && bt::audio_request_is_current(intent),
+                current,
             );
         };
-        if control.address != address || control.intent != intent {
+        // A newer connection may have registered since the worker checked its intent.
+        // Keep CONTROL locked across this check and the choice of which owner to stop.
+        if !current() {
+            return Some((1223, 1223));
+        }
+        if control.intent != intent {
             control.stop.store(true, Ordering::Release);
+            return Some((1223, 1223));
+        }
+        if control.address != address {
             return Some((1223, 1223));
         }
         (control.reset.clone(), control.stop.clone())
@@ -830,21 +1145,28 @@ fn run(
     bitrates: [PlaybackBitrate; 2],
     link_settings: PlaybackLinkSettings,
     intent: u64,
+    mic_ready: Option<SyncSender<RestartOutcome>>,
     report_codec: impl Fn(Mode, Option<u32>),
     report_delay: impl Fn(bool, Option<u16>),
-    stopping: impl FnOnce(),
+    stopping: impl FnOnce(bool),
 ) -> io::Result<()> {
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
     let startup = Instant::now();
     let settings = settings::Settings::load()?;
+    let startup_current = || {
+        !stop.load(Ordering::Acquire) && !ctx.shutting_down.load(Ordering::Acquire)
+            && ctx.connect_requested.audio_requested() && !ctx.user_disconnected.load(Ordering::Acquire)
+            && ctx.mac() == address && bt::audio_request_is_current(intent)
+    };
     let generation = {
         let _action = ctx.companion_actions.lock().unwrap();
-        if stop.load(Ordering::Acquire) || ctx.shutting_down.load(Ordering::Acquire) ||
-            !ctx.connect_requested.explicit() || ctx.user_disconnected.load(Ordering::Acquire) ||
-            ctx.mac() != address || !bt::audio_request_is_current(intent) {
+        if !startup_current() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "Playback request superseded"));
+        }
+        if !ctx.connect_requested.explicit() && !crate::automatic_route_available(ctx, address) {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "Automatic playback deferred for another source"));
         }
         driver.listen_playback(address, intent)?;
         session::driver_ready(&driver, address, intent)?
@@ -866,7 +1188,7 @@ fn run(
             shutdown_complete(
                 session_ctx.shutting_down.load(Ordering::Acquire),
                 session_ctx.receiver_done.load(Ordering::Acquire),
-            ) || !session_ctx.connect_requested.explicit()
+            ) || !session_ctx.connect_requested.audio_requested()
                 || session_ctx.user_disconnected.load(Ordering::Acquire)
                 || session_ctx.mac() != address
                 || !bt::audio_request_is_current(intent)
@@ -874,12 +1196,12 @@ fn run(
         |mode| report_codec(mode, None),
         move |closed| crate::companion::native_closed(&close_ctx, address, intent, close_serial, closed),
     )?;
-    let mut buffer = buffer::Stream::new(ctx, address, intent, buffer_driver);
+    let mut buffer = buffer::Stream::new(
+        ctx, address, intent, buffer_driver,
+        settings.fractional && settings.eld_rtp_clock == EldRtpClock::Samples48000,
+    );
     let mode = session.mode;
     let reserve = settings.reserve(mode)?;
-    if !settings.startup_silence.is_zero() {
-        crate::log("playback: 100 ms startup priming retains the source PCM after each START");
-    }
     crate::log(&format!(
         "playback: ELD AUs per packet={}, source reserve={} ms",
         settings.eld_aus,
@@ -894,13 +1216,7 @@ fn run(
     session.suspend()?;
     let handsfree_started = Instant::now();
     let handsfree = crate::hfp_endpoints::connect_control(address, || {
-        if stop.load(Ordering::Acquire)
-            || ctx.shutting_down.load(Ordering::Acquire)
-            || !ctx.connect_requested.explicit()
-            || ctx.user_disconnected.load(Ordering::Acquire)
-            || ctx.mac() != address
-            || !bt::audio_request_is_current(intent)
-        {
+        if !startup_current() {
             Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "Hands-free connection was superseded",
@@ -961,24 +1277,33 @@ fn run(
             reset,
             stop: stop.clone(),
             windows_suspended: !session.coordination_allows_playback(),
+            companion_return: None,
         });
     }
     let _registered = Registration;
+    let link_watch = LinkWatch::start(move || bt::is_connected(address), Duration::from_secs(1))?;
     let provider_started = Instant::now();
-    render.set_ready(true)?;
+    {
+        // A disconnect or a handoff can win while signaling or building the encoder.
+        let _action = ctx.companion_actions.lock().unwrap();
+        if !startup_current() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Playback startup cancelled"));
+        }
+        render.set_ready(true)?;
+    }
     crate::log(&format!(
         "playback startup: provider ready in {} ms",
         provider_started.elapsed().as_millis()
     ));
     report_codec(mode, Some(session.bitrate / 1000));
     report_delay(session.delay_reporting, session.delay_report);
-    let mut next_connection_check = Instant::now();
-    let mut timing = timing::Timing::default();
+    let mut timing = timing::Timing::new(mode, session.eld_aus);
     crate::log(&format!(
         "playback startup: entering PCM loop after {} ms",
         startup.elapsed().as_millis()
     ));
     let result = stream(
+        ctx,
         &mut session,
         &mut buffer,
         render,
@@ -987,6 +1312,7 @@ fn run(
         &stop,
         intent,
         &requests,
+        mic_ready,
         mode,
         reserve,
         settings.startup_silence,
@@ -997,32 +1323,13 @@ fn run(
         &report_delay,
         || crate::microphone_quiet_for_windows(&ctx.mic_preference, &ctx.mic_on, &ctx.hq_mic_quiet),
         || {
-            if shutdown_complete(
-                ctx.shutting_down.load(Ordering::Acquire),
-                ctx.receiver_done.load(Ordering::Acquire),
-            ) || !ctx.connect_requested.explicit()
-                || ctx.user_disconnected.load(Ordering::Acquire)
-                || ctx.mac() != address
-            {
-                return true;
-            }
-            if Instant::now() >= next_connection_check {
-                next_connection_check = Instant::now() + Duration::from_secs(1);
-                let started = Instant::now();
-                let connected = bt::is_connected(address);
-                let elapsed = started.elapsed();
-                if elapsed >= Duration::from_millis(250) {
-                    crate::log(&format!(
-                        "playback: Bluetooth connection check took {} ms",
-                        elapsed.as_millis()
-                    ));
-                }
-                return !connected;
-            }
-            false
+            ctx.state.try_lock().is_ok_and(|state| swipe_idle::enabled(&state))
+                && swipe_idle::hearing_active(crate::hearing::display_mode_state())
+                && crate::media::audio_owned(ctx)
         },
+        &link_watch,
     );
-    stopping();
+    stopping(local_stall(&result));
     let restored = buffer.cleanup(render);
     let muted = render.set_ready(false);
     if let Some(summary) = timing.summary() {
@@ -1059,15 +1366,6 @@ impl Drop for TimerResolution {
     }
 }
 
-fn prepare_encoder(fresh: &mut bool, reset: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
-    // The validated startup encoder has not consumed PCM yet.
-    if !*fresh {
-        reset()?;
-    }
-    *fresh = false;
-    Ok(())
-}
-
 #[derive(Default)]
 struct PcmStartup {
     started: Option<Instant>,
@@ -1092,40 +1390,72 @@ impl PcmStartup {
 }
 
 struct PcmTail {
+    mode: Mode,
     generation: u32,
-    started: Instant,
-    aac_lookahead_padded: bool,
+    deadline: Instant,
+    padding: u8,
 }
 
 impl PcmTail {
-    fn new(generation: u32, started: Instant) -> Self {
+    // FFmpeg buffers one input and emits a priming access unit before the
+    // first source unit. N source frames need N+1 outputs from N+2 inputs.
+    const AAC_PADDING: u8 = 2;
+
+    fn just_stopped(generation: u32, status: [u32; 4]) -> bool {
+        // The driver increments once per Run/Stop. A later stopped generation
+        // can hide a complete intervening producer while a send was blocked.
+        status[0] == 0 && status[3] == generation.wrapping_add(1)
+    }
+
+    fn new(mode: Mode, generation: u32, started: Instant) -> Self {
         Self {
+            mode,
             generation,
-            started,
-            aac_lookahead_padded: false,
+            deadline: started + Duration::from_millis(250),
+            padding: 0,
         }
     }
 
     fn complete(&self, buffered_pcm: bool, outstanding: usize, pending_units: usize) -> bool {
-        !buffered_pcm && pending_units == 0 && outstanding <= usize::from(self.aac_lookahead_padded)
+        !buffered_pcm
+            && pending_units == 0
+            && match self.mode {
+                Mode::Aac => {
+                    outstanding == 0 || (self.padding == Self::AAC_PADDING && outstanding == 1)
+                }
+                Mode::Eld => self.padding != 0 && outstanding == 0,
+            }
     }
 
     fn expired(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.started) >= Duration::from_millis(250)
+        now >= self.deadline
+    }
+
+    fn end_if_late(&mut self, error: &io::Error, now: Instant) -> bool {
+        if matches!(error.get_ref().and_then(|e| e.downcast_ref::<PlaybackStall>()),
+            Some(PlaybackStall::DeadlineMiss))
+        {
+            self.deadline = now;
+            return true;
+        }
+        false
     }
 
     fn interrupted(&self, streams: u32, generation: u32, now: Instant) -> bool {
         streams != 0 || generation != self.generation || self.expired(now)
     }
 
-    fn pad(&mut self, mode: Mode, outstanding: usize, pending_units: usize) -> bool {
-        if mode == Mode::Aac && outstanding != 0 && !self.aac_lookahead_padded {
-            // The AAC worker retains one frame; one zero frame releases the last source AU.
-            self.aac_lookahead_padded = true;
-            true
-        } else {
-            mode == Mode::Eld && outstanding == 0 && pending_units != 0
+    fn pad(&mut self, outstanding: usize, pending_units: usize) -> bool {
+        // Wait for queued output before feeding each zero block. FDK returns
+        // one AU per input but delays 240 samples, even at a packet boundary.
+        let needed = match self.mode {
+            Mode::Aac => outstanding == 1 && self.padding < Self::AAC_PADDING,
+            Mode::Eld => outstanding == 0 && (self.padding == 0 || pending_units != 0),
+        };
+        if needed {
+            self.padding += 1;
         }
+        needed
     }
 }
 
@@ -1146,23 +1476,120 @@ fn prime_output(
 }
 
 fn primed_status(
-    render: &Render,
+    generation: u32,
     clock: &mut FrameClock,
-    driver_clock: bool,
     reserve: Duration,
-) -> io::Result<[u32; 4]> {
-    let status = render.status()?;
-    if driver_clock {
-        let snapshot = render.clock()?;
-        if snapshot.generation != status[3] {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "Playback producer changed while priming",
-            ));
+    status: [u32; 4],
+    read_clock: impl FnOnce() -> io::Result<Option<render::ClockStatus>>,
+) -> io::Result<Option<[u32; 4]>> {
+    // Pause can replace the producer during START or between these two reads.
+    // Keep the original generation so the stream loop suspends the old START.
+    if status[0] == 0 || status[3] != generation {
+        return Ok(None);
+    }
+    if let Some(snapshot) = read_clock()? {
+        if snapshot.generation != generation {
+            return Ok(None);
         }
         clock.use_driver_clock(snapshot.virtual_hns, reserve);
     }
-    Ok(status)
+    Ok(Some(status))
+}
+
+fn pcm_overrun(status: [u32; 4], generation: u32, dropped: u32) -> bool {
+    // Drops are cumulative. A clean Stop has advanced the generation and
+    // flushed the ring. Its final count cannot invalidate already-owned PCM.
+    status[3] == generation && status[2] != dropped
+}
+
+fn parked_onset_current(parked: &mut bool, before: [u32; 4], after: [u32; 4]) -> bool {
+    // A replacement needs a normal start. A gap during the read only invalidates
+    // this block, so stay parked and wait for the next signal from this producer.
+    *parked = after[0] != 0 && after[3] == before[3];
+    *parked && before[2] == after[2]
+}
+
+fn parked_backlog(
+    status: [u32; 4],
+    dropped: u32,
+    reserve: Duration,
+    pcm: &mut FrameAssembler,
+    onset: &mut Option<Vec<u8>>,
+) -> bool {
+    // The retained onset skips one ring read. Leave another ELD frame
+    // of headroom in case the first read runs late.
+    if status[2] == dropped && status[1] + reserve.as_millis() as u32 * 48 + 2 * 480 < 4_800 {
+        return false;
+    }
+    // Never splice a short onset to samples across a negotiation gap.
+    if onset.is_none() {
+        *onset = pcm.finish();
+    }
+    true
+}
+
+fn pcm_read_status(status: [u32; 4], generation: u32, dropped: u32) -> io::Result<pcm::ReadStatus> {
+    if PcmTail::just_stopped(generation, status) {
+        return Ok(pcm::ReadStatus::Stopped);
+    }
+    if status[3] != generation || status[0] == 0 {
+        return Ok(pcm::ReadStatus::Replaced);
+    }
+    // The ring can overrun during a destructive read, including between two
+    // pieces of one AAC frame. Don't splice across a missing block.
+    if pcm_overrun(status, generation, dropped) {
+        return Err(io::Error::other(PlaybackStall::PcmOverrun));
+    }
+    Ok(pcm::ReadStatus::Current)
+}
+
+// BluetoothFindFirstDevice can block behind other profile activity. Keep that
+// work off the media thread. Dropping this session wakes the waiting worker.
+struct LinkWatch {
+    _cancel: mpsc::Sender<()>,
+    worker: thread::JoinHandle<()>,
+}
+
+impl LinkWatch {
+    fn start(
+        mut connected: impl FnMut() -> bool + Send + 'static,
+        interval: Duration,
+    ) -> io::Result<Self> {
+        let (cancel, stopped) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("playback-link".into())
+            .spawn(move || {
+                while matches!(stopped.recv_timeout(interval), Err(mpsc::RecvTimeoutError::Timeout)) {
+                    if !connected() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self { _cancel: cancel, worker })
+    }
+
+    fn check_stream(&self, request: io::Result<()>) -> io::Result<()> {
+        // Cancellation wins if Windows reports a missing link at the same time.
+        request?;
+        if self.worker.is_finished() {
+            return Err(io::Error::other(PlaybackStall::LinkUnconfirmed));
+        }
+        Ok(())
+    }
+}
+
+fn can_reprime(
+    error: &io::Error,
+    attempted: bool,
+    outstanding: usize,
+    status: [u32; 4],
+    generation: u32,
+) -> bool {
+    !attempted
+        && playback_recovery(error) == Some(PlaybackRecovery::Session)
+        && outstanding < timing::ENCODER_INPUT_CAPACITY
+        && status[0] != 0
+        && status[3] == generation
 }
 
 fn playback_wait(
@@ -1179,7 +1606,12 @@ fn playback_wait(
     }
 }
 
+fn short_primer(mode: Mode, units: usize, game: Option<bool>, target: Option<u16>) -> bool {
+    mode == Mode::Eld && units == 1 && game == Some(true) && matches!(target, Some(15 | 30 | 60))
+}
+
 fn stream(
+    ctx: &Ctx,
     session: &mut Session,
     buffer: &mut buffer::Stream,
     render: &Render,
@@ -1188,6 +1620,7 @@ fn stream(
     stop: &AtomicBool,
     intent: u64,
     requests: &Receiver<Reset>,
+    mut mic_ready: Option<SyncSender<RestartOutcome>>,
     mode: Mode,
     reserve: Duration,
     startup_silence: Duration,
@@ -1197,7 +1630,8 @@ fn stream(
     timing: &mut timing::Timing,
     report_delay: impl Fn(bool, Option<u16>),
     microphone_quiet: impl Fn() -> io::Result<bool>,
-    mut disconnected: impl FnMut() -> bool,
+    swipe_enabled: impl Fn() -> bool,
+    link_watch: &LinkWatch,
 ) -> io::Result<()> {
     let setup_started = Instant::now();
     let _timer = TimerResolution::acquire()?;
@@ -1207,11 +1641,36 @@ fn stream(
     let format = render.format()?;
     let read_bytes = format.read_bytes();
     let mut pcm = FrameAssembler::new_with_format(samples, format)?;
+    let mut room = spatial_path::Room::new(ctx, address, format);
     let mut pcm_startup = PcmStartup::default();
     let mut startup_priming = pcm::StartupPriming::new(startup_silence, samples, format)?;
+    // Sample the preference at START only. Changing a live queue would skip or
+    // repeat samples. Microphone resets keep the full primer.
+    let start_primer = |primer: &mut pcm::StartupPriming, units| {
+        let short = {
+            let state = ctx.state.lock().unwrap();
+            short_primer(mode, units, state.playback_game_mode, state.playback_game_target_ms)
+        };
+        if short {
+            primer.start_low_latency_eld(format);
+        } else {
+            primer.start();
+        }
+    };
     let mut active = false;
+    let mut silence = swipe_idle::Silence::default();
+    let mut parked = false;
+    let mut park_declined = false;
+    let mut onset = None;
     let mut draining: Option<PcmTail> = None;
     let mut encoder_fresh = true;
+    let (bitrate, variable) = (session.bitrate, session.variable);
+    let mut prepare_encoder = |encoder: &mut AudioEncoder, reusable| {
+        link.prepare_encoder(mode, bitrate, variable, reusable, wifi::connected_24ghz, |budget| {
+            *encoder = AudioEncoder::new_with_budget(mode, bitrate, variable, format, budget)?;
+            Ok(())
+        })
+    };
     let mut clock = FrameClock::new(samples, Instant::now())?;
     let mut next_poll = Instant::now();
     let initial = render.status()?;
@@ -1223,8 +1682,11 @@ fn stream(
     let mut dropped = initial[2];
     let mut generation = initial[3];
     let mut outstanding = 0usize;
+    let mut continuity = continuity::Continuity::default();
     let mut engine_period = engine_period::Lease::default();
     let mut suspend_barrier = coordination::SuspendBarrier::default();
+    let mut phone: Option<phone_return::Hold> = None;
+    let mut return_volume = None;
     let notifications = match render.notifications(thread::current()) {
         Ok(notifications) => notifications,
         Err(error) => {
@@ -1237,6 +1699,11 @@ fn stream(
         Err(error) if matches!(error.raw_os_error(), Some(1 | 50)) => false,
         Err(error) => return Err(error),
     };
+    let finish_priming = |generation, clock: &mut FrameClock| {
+        primed_status(generation, clock, reserve, render.status()?, || {
+            driver_clock.then(|| render.clock()).transpose()
+        })
+    };
     crate::log(&format!(
         "playback startup: PCM status/notifications/clock ready in {} ms, initial streams={}, generation={}",
         setup_started.elapsed().as_millis(), initial[0], initial[3]
@@ -1244,58 +1711,70 @@ fn stream(
     if !waiting_for_first_producer {
         crate::log("playback startup: first producer active during setup, idle_ms=0, poll_loops=0");
     }
-    while !stop.load(Ordering::Acquire) && bt::audio_request_is_current(intent) && !disconnected() {
+    let mut volume_watch: Option<VolumeWatch<'_>> = None;
+    'stream: loop {
+        link_watch.check_stream(session.check_cancelled())?;
         if waiting_for_first_producer {
             producer_wait_loops = producer_wait_loops.saturating_add(1);
         }
         if let Ok(Reset(reply)) = requests.try_recv() {
+            return_volume = None;
+            volume_watch = None;
+            if phone.is_some() || session.peer_pause.is_some() || route_hold(ctx).is_some() {
+                // The peer has already stopped media. A reset must not page it back.
+                let _ = reply.send(Ok(()));
+                continue;
+            }
+            parked = false;
+            onset = None;
+            silence = swipe_idle::Silence::default();
             let result = buffer.cleanup_before(render, || {
                 session.restore_media_timeout()?;
                 session.suspend()?;
                 packets.clear();
-                active =
-                    active && session.coordination_allows_playback() && render.status()?[0] != 0;
+                let before_reset = render.status()?;
+                active = active && session.coordination_allows_playback() && before_reset[0] != 0;
                 startup_priming.reset();
                 draining = None;
                 clock = prime_output(
                     samples,
                     reserve,
                     || {
-                        let budget = link.refresh(
-                            mode,
-                            session.bitrate,
-                            session.variable,
-                            wifi::connected_24ghz,
-                        );
-                        *encoder = AudioEncoder::new_with_budget(
-                            mode,
-                            session.bitrate,
-                            session.variable,
-                            format,
-                            budget,
-                        )?;
+                        prepare_encoder(encoder, false)?;
+                        if active {
+                            session.poll()?;
+                            active =
+                                session.coordination_allows_playback() && render.status()?[0] != 0;
+                        }
                         encoder_fresh = !active;
                         if active {
                             packets.start(Instant::now());
-                            session.start()?;
+                            timing.start();
+                            continuity.reset();
+                            active = session.start(ctx)?;
+                            if !active {
+                                return Ok(());
+                            }
                             pcm_startup.start(Instant::now());
                             startup_priming.start();
                             render.begin_startup_diagnostics();
                         }
                         Ok(())
                     },
-                    || render.read(read_bytes),
+                    || render.read_current(read_bytes, before_reset[3]),
                 )?;
                 pcm.reset();
+                room.reset();
                 outstanding = 0;
-                let status = primed_status(render, &mut clock, driver_clock, reserve)?;
-                dropped = status[2];
-                generation = status[3];
+                generation = before_reset[3];
+                if let Some(status) = finish_priming(generation, &mut clock)? {
+                    dropped = status[2];
+                }
                 Ok(())
             });
             let failed = result.is_err();
             if !failed && active {
-                buffer.started();
+                buffer.started(render)?;
             }
             let _ = reply.send(result);
             if failed {
@@ -1317,8 +1796,57 @@ fn stream(
                 }
             }
             polled?;
+            if let Some(at) = CONTROL.try_lock().ok().and_then(|mut slot| {
+                slot.as_mut()?.companion_return.take()
+            }) {
+                return_volume = Some(render::ReturnVolume::new(at, true));
+            }
             report_delay(session.delay_reporting, session.delay_report);
             next_poll = now + Duration::from_millis(20);
+        }
+        if volume_watch.as_ref().is_some_and(|watch| {
+            Instant::now() > watch.deadline || !session.peer_started()
+                || !session.coordination_allows_playback()
+                || return_volume_guards(ctx, address, intent, watch.companion, watch.returned).is_none()
+        }) {
+            volume_watch = None;
+        }
+        if let Some(at) = session.peer_start.take() {
+            ctx.auto_pause.lock().unwrap().phone_return.peer_start(at);
+        }
+        if phone.is_none() || session.peer_started() {
+            session.check_route(ctx)?;
+        }
+        if let Some(since) = session.peer_pause.take() {
+            return_volume = None;
+            volume_watch = None;
+            set_windows_suspended(address, intent, true);
+            MicRestart::suspend(&mut mic_ready);
+            ctx.auto_pause.lock().unwrap().cancel_pending();
+            if let Some(wait) = &mut phone {
+                wait.pause_again(route_hold(ctx).unwrap_or(since));
+            } else {
+                // A short alert can finish before its SUSPEND arrives.
+                phone = Some(phone_return::Hold::new(route_hold(ctx).unwrap_or(since)));
+            }
+            engine_period.settled(None);
+            // Cancel clock steering and drop the previous producer's tail. Restoring
+            // the flush timeout here would CLOSE the very channel we're retaining.
+            buffer.cleanup(render)?;
+            active = false;
+            parked = false;
+            onset = None;
+            silence = swipe_idle::Silence::default();
+            packets.clear();
+            pcm.reset();
+            room.reset();
+            startup_priming.reset();
+            draining = None;
+            outstanding = 0;
+            encoder_fresh = false;
+            next_poll = Instant::now();
+            crate::log("playback: yielding to peer, keeping stereo open");
+            continue;
         }
         let started = waiting_for_first_producer.then(Instant::now);
         let queried = render.status();
@@ -1343,15 +1871,24 @@ fn stream(
         if let Some(request) = session.coordination_request() {
             // Windows' Bluetooth suspension applies to the HQ uplink too.
             let complete = if request.suspend {
+                return_volume = None;
+                volume_watch = None;
                 set_windows_suspended(address, intent, true);
+                MicRestart::suspend(&mut mic_ready);
                 if suspend_barrier.begin(request.sequence, Instant::now()) {
-                    buffer.cleanup_before(render, || {
-                        session.restore_media_timeout()?;
-                        session.suspend()
-                    })?;
+                    parked = false;
+                    onset = None;
+                    silence = swipe_idle::Silence::default();
+                    if phone.is_none() {
+                        buffer.cleanup_before(render, || {
+                            session.restore_media_timeout()?;
+                            session.suspend()
+                        })?;
+                    }
                     active = false;
                     packets.clear();
                     pcm.reset();
+                    room.reset();
                     startup_priming.reset();
                     draining = None;
                     outstanding = 0;
@@ -1366,7 +1903,7 @@ fn stream(
                 session.check_cancelled()?;
                 // Resume policy alone never starts audio without a Windows producer.
                 session.report_coordination(request.suspend, status[0] != 0, request.sequence)?;
-                set_windows_suspended(address, intent, !session.coordination_allows_playback());
+                set_windows_suspended(address, intent, phone.is_some() || !session.coordination_allows_playback());
                 crate::log(if request.suspend {
                     "playback: suspended for Windows Bluetooth coordination"
                 } else {
@@ -1378,6 +1915,101 @@ fn stream(
         }
         render.trace_startup_diagnostics(status[3]);
         let playback_allowed = session.coordination_allows_playback();
+        if let Some(wait) = phone.as_mut() {
+            use phone_return::Action;
+            buffer.check_closing()?;
+            // Keep the Windows jack available. Drain PCM during the handoff so
+            // returning to the PC can never replay audio from before the pause.
+            let producer = (status[0] != 0).then_some(status[3]);
+            if let Some(generation) = producer {
+                let (_, data) = render.read_spatial(read_bytes, generation)?;
+                wait.observe(generation, format, &data, Instant::now());
+            }
+            if playback_allowed {
+                let route = ctx.auto_pause.lock().unwrap().phone_return;
+                let demand = producer.filter(|_| !ctx.capture_active.load(Ordering::Acquire));
+                let action = wait.step(Instant::now(), route, demand, session.peer_started());
+                let current_demand = || -> io::Result<Option<u32>> {
+                    if !microphone_quiet()? || ctx.capture_active.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
+                    let fresh = render.status()?;
+                    Ok(demand.filter(|&generation| fresh[0] != 0 && fresh[3] == generation
+                        && fresh[2] == status[2]))
+                };
+                let sent = match action {
+                    Action::Resume => {
+                        // A peer START bypasses prepare(). Finish the deferred timeout
+                        // restore before releasing either playback or the microphone.
+                        if !session.restore_after_phone(ctx)? || route_hold(ctx).is_some() {
+                            continue;
+                        }
+                        buffer.check_closing()?;
+                        crate::log(&format!("playback: peer released stereo after {} ms", wait.since.elapsed().as_millis()));
+                        return_volume = route.volume_return(wait.since)
+                            .map(|at| render::ReturnVolume::new(at, false));
+                        phone = None;
+                        set_windows_suspended(address, intent, false);
+                        continue;
+                    }
+                    Action::Subscribe => session.route_control(&crate::aap::REQUEST_NOTIFS),
+                    Action::Query => {
+                        let sent = session.route_control(&crate::aap::REQUEST_SOURCE);
+                        if sent.is_ok() && session.has_sent_media() {
+                            wait.source_queried(demand, Instant::now());
+                        }
+                        sent
+                    }
+                    Action::Request => {
+                        let Some(generation) = current_demand()? else {
+                            thread::park_timeout(Duration::from_millis(5));
+                            continue;
+                        };
+                        let fresh = ctx.auto_pause.lock().unwrap().phone_return;
+                        if !wait.begin_request(route, fresh, Instant::now(), generation) {
+                            continue;
+                        }
+                        let sent = session.route_control(&crate::aap::control_command(6, 1));
+                        if sent.is_ok() && session.has_sent_media() {
+                            wait.request_sent(generation, Instant::now());
+                        }
+                        sent
+                    }
+                    Action::TryStart => {
+                        let started = session.try_return_start(|| {
+                            let current = current_demand()?;
+                            let fresh = ctx.auto_pause.lock().unwrap().phone_return;
+                            Ok(wait.take_start(fresh, Instant::now(), current))
+                        })?;
+                        if started {
+                            let fresh = render.status()?;
+                            let interrupted = fresh[0] == 0 || Some(fresh[3]) != demand
+                                || ctx.capture_active.load(Ordering::Acquire);
+                            if interrupted || !session.coordination_allows_playback()
+                                || !wait.accept_start(&mut ctx.auto_pause.lock().unwrap().phone_return, Instant::now())
+                            {
+                                session.suspend()?;
+                                if interrupted && session.coordination_allows_playback() {
+                                    let route = ctx.auto_pause.lock().unwrap().phone_return;
+                                    wait.local_preemption(route, Instant::now());
+                                }
+                            } else {
+                                crate::log("playback: retained PC stream accepted START after local idle");
+                            }
+                        }
+                        thread::park_timeout(Duration::from_millis(5));
+                        continue;
+                    }
+                    _ => {
+                        thread::park_timeout(Duration::from_millis(5));
+                        continue;
+                    }
+                };
+                crate::log(&format!("playback: peer pause {action:?} sent={}", sent.is_ok()));
+            }
+            thread::park_timeout(Duration::from_millis(5));
+            continue;
+        }
         if engine_period.update(
             (status[0] != 0 && playback_allowed).then_some(status[3]),
             || {
@@ -1395,57 +2027,111 @@ fn stream(
             // Changing the engine period can replace Windows' producer and its generation.
             status = render.status()?;
             engine_period.settled((status[0] != 0 && playback_allowed).then_some(status[3]));
-            if stop.load(Ordering::Acquire)
-                || !bt::audio_request_is_current(intent)
-                || disconnected()
-            {
-                break;
-            }
+            link_watch.check_stream(session.check_cancelled())?;
             session.report_coordination(session.coordination_suspended(), status[0] != 0, 0)?;
         }
+        let playback_allowed = session.coordination_allows_playback();
+        if active && !playback_allowed {
+            continue;
+        }
+        if parked && (status[0] == 0 || status[3] != generation) {
+            parked = false;
+        }
+        if parked && playback_allowed {
+            // Hold the first real block, even a short read, across a Game Mode reopen.
+            // Normal startup discards negotiation audio, including this onset.
+            let (mask, data) = render.read_spatial(read_bytes, generation)?;
+            if !swipe_idle::signal(format, &data) {
+                if data.is_empty() {
+                    thread::park_timeout(Duration::from_millis(5));
+                }
+                continue;
+            }
+            if !parked_onset_current(&mut parked, status, render.status()?) {
+                continue;
+            }
+            if !session.peer_started() {
+                buffer.prepare(session, render)?;
+            }
+            if !session.coordination_allows_playback() {
+                continue;
+            }
+            prepare_encoder(encoder, true)?;
+            dropped = status[2];
+            let data = room.process(mask, data)?;
+            onset = pcm.push(&data)?;
+            packets.start(Instant::now());
+            timing.start();
+            continuity.reset();
+            if !session.start(ctx)? {
+                continue;
+            }
+            start_primer(&mut startup_priming, session.eld_aus);
+            pcm_startup.start(Instant::now());
+            clock = FrameClock::new(samples, Instant::now() + reserve)?;
+            buffer.started(render)?;
+            parked = false;
+            active = true;
+            // Reopening the Game Mode channel can outlast the entire ring.
+            if let Some(current) = finish_priming(generation, &mut clock)? {
+                if parked_backlog(current, dropped, reserve, &mut pcm, &mut onset) {
+                    clock = prime_output(samples, reserve, || Ok(()), || render.read_current(read_bytes, generation))?;
+                    if let Some(primed) = finish_priming(generation, &mut clock)? {
+                        dropped = primed[2];
+                    }
+                }
+            }
+            continue;
+        }
+        let buffered_pcm = onset.is_some()
+            || startup_priming.has_pending()
+            || pcm.has_partial()
+            || room.has_pending();
         if active
             && draining.is_none()
-            && status[0] == 0
-            && (!startup_silence.is_zero() || (mode == Mode::Eld && session.eld_aus > 1))
-            && (startup_priming.has_pending()
-                || pcm.has_partial()
-                || outstanding != 0
-                || packets.pending_units() != 0)
+            && PcmTail::just_stopped(generation, status)
+            && (buffered_pcm || clock.has_advanced())
         {
             // A stopped producer flushes its ring and clock generation. Finish only
             // already-owned samples; a new producer or generation cancels this tail.
-            draining = Some(PcmTail::new(status[3], Instant::now()));
+            buffer.clear_feedback();
+            draining = Some(PcmTail::new(mode, status[3], Instant::now()));
             clock = FrameClock::new(samples, Instant::now())?;
         }
         let tail_now = Instant::now();
         let tail_expired = draining.as_ref().is_some_and(|tail| tail.expired(tail_now));
         let tail_ended = draining.as_ref().is_some_and(|tail| {
             tail.interrupted(status[0], status[3], tail_now)
-                || tail.complete(
-                    startup_priming.has_pending() || pcm.has_partial(),
-                    outstanding,
-                    packets.pending_units(),
-                )
+                || tail.complete(buffered_pcm, outstanding, packets.pending_units())
         });
         if active
             && (tail_ended || (draining.is_none() && (status[0] == 0 || status[3] != generation)))
         {
             if tail_expired {
-                crate::log("playback: startup PCM tail did not finish within 250 ms");
+                crate::log("playback: stopped PCM tail missed its deadline");
             }
             buffer.cleanup_before(render, || {
                 session.restore_media_timeout()?;
                 session.suspend()
             })?;
             active = false;
+            onset = None;
+            silence = swipe_idle::Silence::default();
             packets.clear();
             pcm.reset();
+            room.reset();
             startup_priming.reset();
             draining = None;
             outstanding = 0;
         }
+        let overrun = active && pcm_overrun(status, generation, dropped);
         if status[0] != 0 && !active && playback_allowed {
-            buffer.prepare(session, render)?;
+            if route_hold(ctx).is_some() {
+                continue;
+            }
+            if !session.peer_started() {
+                buffer.prepare(session, render)?;
+            }
             if !session.coordination_allows_playback() {
                 continue;
             }
@@ -1453,48 +2139,129 @@ fn stream(
                 samples,
                 reserve,
                 || {
-                    let previous_budget = link.current();
-                    let budget = link.refresh(
-                        mode,
-                        session.bitrate,
-                        session.variable,
-                        wifi::connected_24ghz,
-                    );
-                    if budget != previous_budget {
-                        encoder_fresh = false;
-                    }
-                    prepare_encoder(&mut encoder_fresh, || {
-                        *encoder = AudioEncoder::new_with_budget(
-                            mode,
-                            session.bitrate,
-                            session.variable,
-                            format,
-                            budget,
-                        )?;
-                        Ok(())
-                    })?;
+                    prepare_encoder(encoder, std::mem::take(&mut encoder_fresh))?;
                     packets.start(Instant::now());
-                    session.start()?;
+                    timing.start();
+                    continuity.reset();
+                    active = session.start(ctx)?;
+                    if !active {
+                        return Ok(());
+                    }
                     pcm_startup.start(Instant::now());
-                    startup_priming.start();
+                    start_primer(&mut startup_priming, session.eld_aus);
                     render.begin_startup_diagnostics();
                     Ok(())
                 },
-                || render.read(read_bytes),
+                || render.read_current(read_bytes, status[3]),
             )?;
-            let primed = primed_status(render, &mut clock, driver_clock, reserve)?;
-            dropped = primed[2];
-            generation = primed[3];
-            buffer.started();
-            active = true;
-        } else if active && status[2] != dropped {
-            return Err(io::Error::other(PlaybackStall::PcmOverrun));
+            if !active {
+                continue;
+            }
+            generation = status[3];
+            let primed = finish_priming(generation, &mut clock)?;
+            buffer.started(render)?;
+            let Some(current) = primed else { continue };
+            status = current;
+            dropped = status[2];
         }
-        if playback_allowed && draining.is_none() && buffer.poll(session, render)? {
+        if mic_ready.is_some() && session.coordination_allows_playback() {
+            MicRestart::confirm(&mut mic_ready, status[0], active, || session.check_cancelled())?;
+        }
+        let reopened = if !overrun && playback_allowed && draining.is_none() {
+            let Some(reopened) = buffer.poll_for_playback(session, render)? else {
+                continue;
+            };
+            reopened
+        } else {
+            false
+        };
+        let observed_at = Instant::now();
+        let mut adjusting = false;
+        let mut offset_hns = 0;
+        let mut clock_reading = None;
+        let host_time = if active && !reopened && driver_clock && draining.is_none() {
+            let snapshot = render.clock()?;
+            if snapshot.generation != generation {
+                buffer.clear_feedback();
+                continue;
+            }
+            adjusting = matches!(snapshot.phase, 1 | 2);
+            offset_hns = snapshot.offset_hns();
+            if !adjusting {
+                clock_reading = Some((snapshot.real_hns, offset_hns));
+            }
+            Some(snapshot.virtual_hns)
+        } else {
+            None
+        };
+        let due = if active && !reopened {
+            clock.lateness(Instant::now(), host_time)?
+        } else {
+            None
+        };
+        let admitted = if overrun {
+            Err(io::Error::other(PlaybackStall::PcmOverrun))
+        } else {
+            timing.admit(due, outstanding)
+        };
+        let (lateness, restart) = match admitted {
+            Ok(lateness) => (lateness, None),
+            // A stopped producer has nothing to re-prime. Take the normal
+            // suspend path on the next pass, after checking for a successor.
+            Err(stall) if draining.as_mut().is_some_and(|tail| tail.end_if_late(&stall, Instant::now())) => continue,
+            // Only a local discontinuity on a settled stream can use the
+            // existing channels. Never replay a failed media submission.
+            Err(stall) => {
+                if !can_reprime(
+                    &stall,
+                    !continuity.can_reprime(Instant::now()),
+                    outstanding,
+                    status,
+                    generation,
+                )
+                    || host_time.is_none()
+                    || adjusting
+                    || !microphone_quiet()?
+                    || !buffer.ready_for_reprime(session, generation, protocol::StreamState::Streaming)?
+                {
+                    if !session.coordination_allows_playback() {
+                        continue;
+                    }
+                    return Err(stall);
+                }
+                continuity.reprimed(Instant::now());
+                crate::log(&format!(
+                    "playback: {stall}, re-priming in place, dropped_frames={}, queued_frames={}, buffered_samples={}, encoder_frames={outstanding}, pending_units={}",
+                    status[2].wrapping_sub(dropped), status[1],
+                    pcm.buffered_samples() + startup_priming.buffered_samples(), packets.pending_units()
+                ));
+                buffer.reset_rate(render)?;
+                session.suspend()?;
+                (None, Some(stall))
+            }
+        };
+        // Check explicit empty reports even while queued media catches up.
+        let fixed_eld = if !adjusting && draining.is_none() && host_time.is_some() {
+            buffer.fixed_eld_pacing(session, generation, observed_at)
+        } else {
+            None
+        };
+        let catch_up = fixed_eld == Some(30) && (due.is_some() || outstanding != 0);
+        let delayed = continuity.take_refill(Instant::now(), catch_up);
+        if active && !reopened && restart.is_none() && !adjusting && host_time.is_some()
+            && buffer.refill_if_needed(session, render, generation, delayed, &microphone_quiet)?
+        {
+            continuity.reset();
+            continue;
+        }
+        if reopened || restart.is_some() {
+            onset = None;
+            silence = swipe_idle::Silence::default();
             if !session.coordination_allows_playback() {
                 active = false;
                 packets.clear();
                 pcm.reset();
+                room.reset();
                 startup_priming.reset();
                 draining = None;
                 outstanding = 0;
@@ -1506,99 +2273,137 @@ fn stream(
                     "Playback stopped during the buffer trial",
                 ));
             }
+            let mut discarded = 0;
             clock = prime_output(
                 samples,
                 reserve,
                 || {
-                    let budget = link.refresh(
-                        mode,
-                        session.bitrate,
-                        session.variable,
-                        wifi::connected_24ghz,
-                    );
-                    *encoder = AudioEncoder::new_with_budget(
-                        mode,
-                        session.bitrate,
-                        session.variable,
-                        format,
-                        budget,
-                    )?;
+                    prepare_encoder(encoder, false)?;
+                    if let Some(stall) = restart {
+                        if !microphone_quiet()?
+                            || !buffer.ready_for_reprime(session, generation, protocol::StreamState::Open)?
+                        {
+                            return Err(stall);
+                        }
+                        let current = render.status()?;
+                        let snapshot = render.clock()?;
+                        if current[0] == 0
+                            || current[3] != generation
+                            || snapshot.generation != generation
+                            || matches!(snapshot.phase, 1 | 2)
+                        {
+                            return Err(stall);
+                        }
+                    }
                     packets.start(Instant::now());
-                    session.start()?;
+                    timing.start();
+                    continuity.reset();
+                    active = session.start(ctx)?;
+                    if !active {
+                        return Ok(());
+                    }
                     pcm_startup.start(Instant::now());
-                    startup_priming.start();
+                    // A full primer here would leave 80 ms of extra PCM
+                    // queued for the rest of a recovered low-latency stream.
+                    if (reopened && buffer.entering_game_with_short_primer(session))
+                        || (!reopened && buffer.fixed_eld_pacing(session, generation, Instant::now()).is_some())
+                    {
+                        startup_priming.start_low_latency_eld(format);
+                    } else {
+                        startup_priming.start();
+                    }
                     render.begin_startup_diagnostics();
                     Ok(())
                 },
-                || render.read(read_bytes),
+                || {
+                    let data = render.read_current(read_bytes, status[3])?;
+                    discarded += data.len() / format.frame_bytes();
+                    Ok(data)
+                },
             )?;
             pcm.reset();
+            room.reset();
             outstanding = 0;
-            let primed = primed_status(render, &mut clock, driver_clock, reserve)?;
-            dropped = primed[2];
-            generation = primed[3];
-            buffer.started();
-            continue;
-        }
-        let observed_at = Instant::now();
-        let mut adjusting = false;
-        let host_time = if active && driver_clock && draining.is_none() {
-            let snapshot = render.clock()?;
-            if snapshot.generation != generation {
+            if !active {
                 continue;
             }
-            adjusting = matches!(snapshot.phase, 1 | 2);
-            Some(snapshot.virtual_hns)
+            let primed = finish_priming(generation, &mut clock)?;
+            if !reopened && primed.is_some() {
+                buffer.after_reprime(session, generation);
+            }
+            buffer.started(render)?;
+            next_poll = Instant::now();
+            let Some(primed) = primed else { continue };
+            if !reopened {
+                crate::log(&format!(
+                    "playback: re-primed, discarded_samples={discarded}, additional_dropped_frames={}",
+                    primed[2].wrapping_sub(status[2])
+                ));
+            }
+            dropped = primed[2];
+            continue;
+        }
+        // A delayed encoder may have published the previous unit while we
+        // were checking control. Send it before processing the next due PCM
+        // block, then recheck generation and ownership on the next pass.
+        let ready = if fixed_eld.is_some() && lateness.is_some() && outstanding == 1 {
+            encoder.read()?
         } else {
             None
         };
         let mut waiting_for_pcm = false;
-        if let Some(lateness) = if active {
-            clock.lateness(Instant::now(), host_time)?
-        } else {
-            None
-        } {
-            if lateness > Duration::from_millis(100) || outstanding * samples >= 4800 {
-                return Err(io::Error::other(PlaybackStall::DeadlineMiss));
-            }
-            let mut replaced = false;
-            let frame = if draining.is_some() {
-                pcm.finish()
+        if let Some(lateness) = lateness.filter(|_| ready.is_none()) {
+            let mut producer_changed = false;
+            let frame = if onset.is_some() {
+                onset.take()
+            } else if draining.is_some() {
+                room.drain_frame(&mut pcm)?
             } else {
-                pcm.read_available(
-                    |limit| render.read(limit),
+                match pcm.read_processed(
+                    |limit| render.read_spatial(limit, generation),
                     || {
-                        replaced = render.status()?[3] != generation;
-                        Ok(!replaced)
+                        let state = pcm_read_status(render.status()?, generation, dropped)?;
+                        producer_changed = state != pcm::ReadStatus::Current;
+                        Ok(state)
                     },
-                )?
+                    |(mask, data)| room.process(mask, data),
+                ) {
+                    // This destructive read crossed a drop. The unchanged counter
+                    // routes the next pass through the same guarded overrun policy.
+                    Err(error) if playback_recovery(&error) == Some(PlaybackRecovery::Session) => continue,
+                    result => result?,
+                }
             };
-            if replaced {
+            if producer_changed {
                 continue;
             }
-            let frame = match frame {
-                Some(frame) => Some(startup_priming.process(frame)?),
-                None => startup_priming.drain().or_else(|| {
+            let frame = startup_priming
+                .next_frame(&mut pcm, frame, draining.is_some())?
+                .or_else(|| {
                     draining
                         .as_mut()
-                        .is_some_and(|tail| tail.pad(mode, outstanding, packets.pending_units()))
+                        .is_some_and(|tail| tail.pad(outstanding, packets.pending_units()))
                         .then(|| vec![0; samples * format.frame_bytes()])
-                }),
-            };
+                });
             if let Some(frame) = frame {
-                let nonzero = pcm_startup.started.is_some()
-                    && match format {
-                        pcm::SampleFormat::S16 => frame.iter().any(|byte| *byte != 0),
-                        pcm::SampleFormat::Float32 => frame
-                            .chunks_exact(4)
-                            .any(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()) != 0.0),
-                    };
+                let nonzero = timing.observe_pcm(format, &frame);
                 encoder.write(frame)?;
+                if nonzero && return_volume.is_some() && session.has_sent_media() {
+                    if draining.is_none() && session.peer_started()
+                        && session.coordination_allows_playback() && session.check_cancelled().is_ok()
+                    {
+                        volume_watch = refresh_return_volume(
+                            ctx, address, intent, render, generation, &mut return_volume,
+                        );
+                    } else {
+                        return_volume = None;
+                    }
+                }
                 if let Some((elapsed, zero_frames)) = pcm_startup.written(nonzero, Instant::now()) {
                     render.finish_startup_diagnostics();
                     crate::log(&format!(
-                        "playback PCM: first nonzero frame {} ms after START, {zero_frames} preceding zero frames (source silence included)",
-                        elapsed.as_millis()
+                        "playback PCM: first nonzero frame {} ms after START, {zero_frames} preceding zero frames (source silence included), primer_queued_samples={}",
+                        elapsed.as_millis(), startup_priming.buffered_samples()
                     ));
                 }
                 timing.frame(samples, status[1], lateness);
@@ -1608,25 +2413,101 @@ fn stream(
                 waiting_for_pcm = true;
             }
         }
-        while active {
-            let Some(unit) = encoder.read()? else {
-                break;
+        if active {
+            let deferred_pcm = ready.is_some();
+            let unit = match ready {
+                Some(unit) => Some(unit),
+                None => encoder.read()?,
             };
-            outstanding = outstanding.saturating_sub(1);
-            for mut packet in packets.push(unit, session.mtu)? {
-                packets.stamp(&mut packet, Instant::now())?;
-                let started = Instant::now();
-                let sent = session.media(&packet);
-                timing.send(started.elapsed());
-                sent?;
+            if let Some(unit) = unit {
+                outstanding = outstanding.saturating_sub(1);
+                for mut packet in packets.push(unit, session.mtu)? {
+                    if !session.check_route(ctx)? {
+                        continue 'stream;
+                    }
+                    packets.stamp(&mut packet, Instant::now())?;
+                    let packet_samples = timing.packet_samples(&packet);
+                    let started = Instant::now();
+                    let sent = session.media(&packet);
+                    let finished = Instant::now();
+                    let steady = !adjusting && draining.is_none()
+                        && !ctx.capture_active.load(Ordering::Acquire)
+                        && !ctx.mic_on.load(Ordering::Acquire);
+                    if let Err(error) = sent {
+                        timing.send(started, finished, false, packet_samples);
+                        return Err(error);
+                    }
+                    timing.sample_render(finished, generation, || render.packet_counts(generation));
+                    let debt = if let Some(target) = buffer.continuity_target(generation).filter(|_| steady) {
+                        let exhausted = continuity.accepted(
+                            finished,
+                            packet_samples,
+                            Duration::from_millis(target.into()),
+                            offset_hns,
+                        );
+                        if mode == Mode::Eld && session.eld_aus == 1 && packet_samples == samples {
+                            timing.sample_debt(continuity.debt_us());
+                            buffer.accepted(session, generation, finished);
+                        }
+                        exhausted
+                    } else {
+                        continuity.reset();
+                        buffer.reset_adaptive();
+                        false
+                    };
+                    if mode == Mode::Eld {
+                        let receiver = buffer.sample_receiver(
+                            session, render, generation,
+                            steady && host_time.is_some() && packet_samples == samples && !debt,
+                        );
+                        timing.sample_receiver(receiver, clock_reading);
+                    }
+                    timing.send(started, finished, true, packet_samples);
+                }
+                if mode == Mode::Eld && !deferred_pcm && !park_declined
+                    && draining.is_none() && silence.due(Instant::now())
+                {
+                    let counts = if swipe_enabled() && microphone_quiet()? && buffer.can_park(generation) {
+                        render.swipe_counts(generation)
+                    } else {
+                        None
+                    };
+                    let quiet = if silence.observe(Instant::now(), counts) && outstanding == 0
+                        && packets.pending_units() == 0 && !pcm.has_partial() && !room.has_pending()
+                    {
+                        counts
+                    } else {
+                        None
+                    };
+                    if buffer.ready_for_park(session, render, generation, quiet)? {
+                        match session.suspend() {
+                            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                                park_declined = true;
+                                continue;
+                            }
+                            result => result?,
+                        }
+                        buffer.cleanup_before(render, || session.restore_media_timeout())?;
+                        active = false;
+                        parked = true;
+                        room.reset();
+                        silence = swipe_idle::Silence::default();
+                        startup_priming.reset();
+                        packets.clear();
+                    }
+                }
+                // A send may have blocked past a generation change or an
+                // overrun. Recheck control and PCM before the next unit.
+                continue;
             }
         }
         let frame_wait = if active && !waiting_for_pcm {
-            Some(
+            Some(timing::encoder_wait(
                 clock
                     .until_due(observed_at, host_time)?
                     .saturating_sub(observed_at.elapsed()),
-            )
+                outstanding,
+            ))
         } else {
             None
         };
@@ -1639,17 +2520,273 @@ fn stream(
             frame_wait,
         ));
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn wait_for_failed_link_check(watch: &LinkWatch) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !watch.worker.is_finished() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn failed_link_check_retries_the_current_request_but_not_a_cancelled_one() {
+        let watch = LinkWatch::start(|| false, Duration::ZERO).unwrap();
+        wait_for_failed_link_check(&watch);
+        let live = finish_stream(watch.check_stream(Ok(())), Ok(())).unwrap_err();
+        assert!(retry_playback(&live, || panic!("reader closed before recheck")));
+
+        let cancelled = Err(io::Error::from(io::ErrorKind::Interrupted));
+        let stopped = finish_stream(watch.check_stream(cancelled), Ok(())).unwrap_err();
+        assert_eq!(stopped.kind(), io::ErrorKind::Interrupted);
+        assert!(!retry_playback(&stopped, || {}));
+    }
+
+    #[test]
+    fn blocked_windows_enumeration_cannot_hold_up_a_media_send_or_outlive_the_next_session() {
+        let (entered, observed) = mpsc::channel();
+        let (proceed, waiting) = mpsc::channel();
+        let watch = LinkWatch::start(
+            move || {
+                entered.send(()).unwrap();
+                waiting.recv_timeout(Duration::from_secs(3)).unwrap()
+            },
+            Duration::from_millis(1),
+        ).unwrap();
+        observed.recv_timeout(Duration::from_secs(3)).unwrap();
+        watch.check_stream(Ok(())).unwrap();
+        // A stale negative from the old worker cannot retire another connection.
+        let replacement = LinkWatch::start(|| true, Duration::from_secs(10)).unwrap();
+        proceed.send(false).unwrap();
+        wait_for_failed_link_check(&watch);
+        replacement.check_stream(Ok(())).unwrap();
+        let LinkWatch { _cancel, worker } = replacement;
+        drop(_cancel);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn a_local_stall_can_reprime_only_with_budget_on_the_same_running_producer() {
+        let running = [1, 960, 12, 9];
+        for stall in [PlaybackStall::PcmOverrun, PlaybackStall::DeadlineMiss] {
+            let error = io::Error::other(stall);
+            assert!(can_reprime(&error, false, 1, running, 9));
+            assert!(!can_reprime(&error, true, 1, running, 9));
+            assert!(!can_reprime(&error, false, 1, running, 10));
+            assert!(!can_reprime(&error, false, 0, [0, 0, 12, 9], 9));
+            assert!(!can_reprime(
+                &error,
+                false,
+                timing::ENCODER_INPUT_CAPACITY,
+                running,
+                9
+            ));
+        }
+        for kind in [
+            io::ErrorKind::NotConnected,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::Other,
+        ] {
+            assert!(!can_reprime(&io::Error::from(kind), false, 0, running, 9));
+        }
+    }
+
+    #[test]
+    fn short_primer_requires_single_unit_eld_at_a_game_target() {
+        for target in [Some(15), Some(30), Some(60)] {
+            assert!(short_primer(Mode::Eld, 1, Some(true), target));
+            for (mode, units) in [(Mode::Aac, 1), (Mode::Eld, 2), (Mode::Eld, 3)] {
+                assert!(!short_primer(mode, units, Some(true), target));
+            }
+        }
+        for target in [None, Some(0), Some(20), Some(80)] {
+            assert!(!short_primer(Mode::Eld, 1, Some(true), target));
+        }
+    }
+
+    #[test]
+    fn short_primer_requires_game_mode_even_with_a_saved_low_target() {
+        for target in [Some(15), Some(30), Some(60)] {
+            for enabled in [None, Some(false)] {
+                assert!(!short_primer(Mode::Eld, 1, enabled, target));
+            }
+        }
+    }
+
+    #[test]
+    fn a_slow_game_resume_keeps_the_first_sound_separate_from_the_new_backlog() {
+        let reserve = Duration::from_millis(20);
+        let start = Instant::now();
+        let mut clock = FrameClock::new(480, start + reserve).unwrap();
+        clock.advance(); // The retained onset takes the first deadline.
+        let late_read = clock.deadline() + Duration::from_millis(10);
+        let produced = late_read.duration_since(start).as_millis() as u32 * 48;
+        for format in [pcm::SampleFormat::S16, pcm::SampleFormat::Float32] {
+            for frames in [192, 480] {
+                for (queued, drops) in [
+                    (0, 0), (2_879, 0), (2_880, 0), (3_120, 0), (3_360, 0), (480, 1), (4_800, 12),
+                ] {
+                    let mut pcm = FrameAssembler::new_with_format(480, format).unwrap();
+                    let mut signal = vec![0; frames * format.frame_bytes()];
+                    signal[0] = 1;
+                    assert!(swipe_idle::signal(format, &signal));
+                    let mut onset = pcm.push(&signal).unwrap();
+                    let clear = parked_backlog([1, queued, drops, 7], 0, reserve, &mut pcm, &mut onset);
+                    let retained = if clear { 0 } else { queued };
+                    assert!(retained + produced < 4_800, "queued={queued}, produced={produced}");
+                    assert_eq!(clear, queued >= 2_880 || drops != 0);
+                    if !clear && frames != 480 {
+                        assert!(onset.is_none());
+                        onset = pcm.push(&vec![2; (480 - frames) * format.frame_bytes()]).unwrap();
+                    }
+                    let frame = onset.unwrap();
+                    assert_eq!(&frame[..signal.len()], signal.as_slice());
+                    assert!(frame[signal.len()..].iter().all(|&b| b == if clear { 0 } else { 2 }));
+                    assert!(!pcm.has_partial());
+                    let mut primer = pcm::StartupPriming::new(Duration::from_millis(100), 480, format).unwrap();
+                    primer.start_low_latency_eld(format);
+                    for input in [Some(frame.clone()), None] {
+                        let prefix = primer.next_frame(&mut pcm, input, false).unwrap().unwrap();
+                        assert!(!swipe_idle::signal(format, &prefix));
+                    }
+                    assert_eq!(primer.next_frame(&mut pcm, None, false).unwrap(), Some(frame));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parked_onset_retries_drops_but_leaves_park_on_producer_change() {
+        for (prior, next) in [(0, 240), (u32::MAX, 0)] {
+            let mut parked = true;
+            let before = [1, 240, prior, 8];
+            let after = [1, 4800, next, 8];
+            assert!(!parked_onset_current(&mut parked, before, after));
+            assert!(parked);
+            assert!(parked_onset_current(&mut parked, after, [1, 4320, next, 8]));
+        }
+        for changed in [[0, 0, 0, 8], [0, 0, 0, 9], [1, 480, 0, 10], [1, 480, 240, 10]] {
+            let mut parked = true;
+            assert!(!parked_onset_current(&mut parked, [1, 240, 0, 8], changed));
+            assert!(!parked);
+        }
+    }
+
+    #[test]
+    fn a_drop_during_aac_assembly_cannot_splice_or_consume_the_final_piece() {
+        let mut pcm = FrameAssembler::new(1024).unwrap();
+        let mut statuses = [[1, 544, 0, 8], [1, 64, 240, 8]].into_iter();
+        let error = pcm
+            .read_available(
+                |limit| Ok(vec![1; limit]),
+                || pcm_read_status(statuses.next().unwrap(), 8, 0),
+            )
+            .unwrap_err();
+        assert_eq!(playback_recovery(&error), Some(PlaybackRecovery::Session));
+        assert_eq!(pcm.buffered_samples(), 480);
+        assert!(pcm_read_status([1, 240, 0, 8], 8, u32::MAX).is_err());
+    }
+
+    #[test]
+    fn stop_between_reads_drains_only_verified_pcm_even_if_drop_count_changed() {
+        for format in [pcm::SampleFormat::S16, pcm::SampleFormat::Float32] {
+            for (generation, final_drops) in [(7u32, 0), (u32::MAX, 240)] {
+                let stopped = [0, 0, final_drops, generation.wrapping_add(1)];
+                assert!(PcmTail::just_stopped(generation, stopped));
+                assert!(!pcm_overrun(stopped, generation, 0));
+                assert!(pcm_overrun([1, 0, 240, generation], generation, 0));
+                // New drivers return empty on mismatch. Legacy drivers can
+                // return bytes which the caller must never add to the tail.
+                for second in [Vec::new(), vec![2; format.read_bytes()]] {
+                    let mut pcm = FrameAssembler::new_with_format(1024, format).unwrap();
+                    let verified = vec![1; format.read_bytes()];
+                    let mut reads = [verified.clone(), second].into_iter();
+                    let mut statuses = [[1, 0, 0, generation], stopped].into_iter();
+                    assert!(pcm
+                        .read_available(
+                            |_| Ok(reads.next().unwrap()),
+                            || pcm_read_status(statuses.next().unwrap(), generation, 0),
+                        )
+                        .unwrap()
+                        .is_none());
+                    assert_eq!(pcm.buffered_samples(), 480);
+                    let tail = pcm.finish().unwrap();
+                    assert_eq!(&tail[..verified.len()], verified.as_slice());
+                    assert!(tail[verified.len()..].iter().all(|byte| *byte == 0));
+                    assert!(pcm.finish().is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_replacement_during_read_discards_old_pcm_before_checking_drop_counters() {
+        for changed in [[1, 480, 0, 10], [0, 0, 240, 9], [0, 0, 480, 12]] {
+            let mut pcm = FrameAssembler::new(1024).unwrap();
+            let mut statuses = [[1, 480, 240, 9], changed].into_iter();
+            let frame = pcm
+                .read_available(
+                    |limit| Ok(vec![1; limit]),
+                    || pcm_read_status(statuses.next().unwrap(), 9, 240),
+                )
+                .unwrap();
+            assert!(frame.is_none());
+            assert_eq!(pcm.buffered_samples(), 0);
+        }
+    }
+
+    #[test]
+    fn stop_flushes_partial_pcm_even_without_a_startup_primer() {
+        for samples in [480, 1024] {
+            let mut pcm = FrameAssembler::new(samples).unwrap();
+            let mut primer =
+                pcm::StartupPriming::new(Duration::ZERO, samples, pcm::SampleFormat::S16).unwrap();
+            let partial = vec![3; 240 * 4];
+            assert!(pcm.push(&partial).unwrap().is_none());
+            let frame = primer.next_frame(&mut pcm, None, true).unwrap().unwrap();
+            assert_eq!(&frame[..partial.len()], partial.as_slice());
+            assert_eq!(frame.len(), samples * 4);
+            assert!(frame[partial.len()..].iter().all(|byte| *byte == 0));
+            assert!(primer.next_frame(&mut pcm, None, true).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn a_late_tail_ends_normally_without_masking_send_errors_or_live_stalls() {
+        let start = Instant::now();
+        let mut clock = FrameClock::new(480, start).unwrap();
+        clock.advance();
+        let sent = start + Duration::from_millis(120);
+        let due = clock.lateness(sent, None).unwrap();
+        assert_eq!(due, Some(Duration::from_millis(110)));
+        let mut timing = timing::Timing::new(Mode::Eld, 1);
+        let error = timing.admit(due, 1).unwrap_err();
+        assert!(can_reprime(&error, false, 1, [1, 960, 0, 7], 7));
+        let mut tail = PcmTail::new(Mode::Eld, 8, start);
+        assert!(!tail.complete(true, 1, 0));
+        assert!(!tail.end_if_late(&io::Error::from(io::ErrorKind::TimedOut), sent));
+        assert!(!tail.end_if_late(&io::Error::other(PlaybackStall::PcmOverrun), sent));
+        assert!(!tail.interrupted(0, 8, sent));
+        assert!(tail.end_if_late(&error, sent));
+        assert!(tail.interrupted(0, 8, sent));
+    }
+
     #[test]
     fn pcm_tail_cannot_survive_a_new_producer_generation_or_timeout() {
+        assert!(PcmTail::just_stopped(7, [0, 0, 0, 8]));
+        assert!(PcmTail::just_stopped(u32::MAX, [0, 0, 0, 0]));
+        assert!(!PcmTail::just_stopped(7, [1, 0, 0, 8]));
+        assert!(!PcmTail::just_stopped(7, [0, 0, 0, 10]));
         let started = Instant::now();
-        let tail = PcmTail::new(8, started);
+        let tail = PcmTail::new(Mode::Eld, 8, started);
         assert!(!tail.interrupted(0, 8, started));
         assert!(!tail.interrupted(0, 8, started + Duration::from_millis(249)));
         assert!(tail.interrupted(1, 8, started));
@@ -1791,6 +2928,7 @@ mod tests {
         for stream_error in [
             io::Error::other(PlaybackStall::PcmOverrun),
             io::Error::other(PlaybackStall::DeadlineMiss),
+            io::Error::other(PlaybackStall::LinkUnconfirmed),
             io::Error::from(io::ErrorKind::ConnectionReset),
         ] {
             let error = finish_stream(
@@ -1896,34 +3034,47 @@ mod tests {
     }
 
     #[test]
-    fn pcm_tail_releases_aac_lookahead_once_without_skipping_buffered_source() {
-        let mut tail = PcmTail::new(7, Instant::now());
+    fn pcm_tail_collects_both_delayed_aac_outputs_before_suspending() {
+        let mut tail = PcmTail::new(Mode::Aac, 7, Instant::now());
         assert!(!tail.complete(true, 0, 0));
+        assert!(!tail.pad(2, 0));
+        assert!(!tail.complete(false, 2, 0));
         assert!(!tail.complete(false, 1, 0));
-        assert!(tail.pad(Mode::Aac, 1, 0));
-        // Writing the padding takes outstanding from one to two. Its source AU
-        // must return before the one remaining lookahead frame can be discarded.
+        assert!(tail.pad(1, 0));
+        // The worker has not published the first output yet.
+        assert!(!tail.complete(false, 2, 0));
+        assert!(!tail.pad(2, 0));
+        // One lookahead remains. Feed the second pad and wait for the final AU.
+        assert!(!tail.complete(false, 1, 0));
+        assert!(tail.pad(1, 0));
         assert!(!tail.complete(false, 2, 0));
         assert!(!tail.complete(true, 1, 0));
         assert!(!tail.complete(false, 1, 1));
         assert!(tail.complete(false, 1, 0));
-        assert!(!tail.pad(Mode::Aac, 1, 0));
-        let mut empty = PcmTail::new(8, Instant::now());
+        assert!(!tail.pad(1, 0));
+        let mut empty = PcmTail::new(Mode::Aac, 8, Instant::now());
         assert!(empty.complete(false, 0, 0));
-        assert!(!empty.pad(Mode::Aac, 0, 0));
+        assert!(!empty.pad(0, 0));
     }
 
     #[test]
-    fn pcm_tail_waits_for_encoded_source_before_padding_an_eld_group() {
-        for units in [1, 2] {
-            let mut tail = PcmTail::new(7, Instant::now());
-            assert!(!tail.pad(Mode::Eld, 1, units));
-            assert!(!tail.complete(false, 1, units));
-            assert!(tail.pad(Mode::Eld, 0, units));
-            assert!(!tail.complete(true, 0, units));
-            assert!(!tail.complete(false, 0, units));
-            assert!(tail.complete(false, 0, 0));
-            assert!(!tail.pad(Mode::Eld, 0, 0));
+    fn pcm_tail_flushes_eld_then_finishes_each_packet_group() {
+        for aus in 1..=3 {
+            for pending in 0..aus {
+                let mut tail = PcmTail::new(Mode::Eld, 7, Instant::now());
+                assert!(!tail.pad(1, pending));
+                assert!(!tail.complete(false, 1, pending));
+                // A full packet still needs a new group for the delayed audio.
+                for units in pending..aus {
+                    assert!(!tail.complete(false, 0, units));
+                    assert!(tail.pad(0, units));
+                    assert!(!tail.pad(1, units));
+                    assert!(!tail.complete(false, 1, units));
+                }
+                assert!(!tail.complete(true, 0, 0));
+                assert!(tail.complete(false, 0, 0));
+                assert!(!tail.pad(0, 0));
+            }
         }
     }
 
@@ -1931,16 +3082,24 @@ mod tests {
     fn initial_activation_reuses_the_encoder_but_resumes_reinitialize_it() {
         use std::cell::Cell;
         let initializations = Cell::new(1);
+        let mut link = LinkBudget::new(false, None);
         let mut fresh = true;
         for expected in [1, 2, 3] {
             prime_output(
                 480,
                 Duration::from_millis(20),
                 || {
-                    prepare_encoder(&mut fresh, || {
-                        initializations.set(initializations.get() + 1);
-                        Ok(())
-                    })
+                    link.prepare_encoder(
+                        Mode::Eld,
+                        256_000,
+                        false,
+                        std::mem::take(&mut fresh),
+                        || panic!("fixed bitrate queried Wi-Fi"),
+                        |_| {
+                            initializations.set(initializations.get() + 1);
+                            Ok(())
+                        },
+                    )
                 },
                 || Ok(Vec::new()),
             )
@@ -1952,18 +3111,73 @@ mod tests {
 
     #[test]
     fn encoder_restart_failure_prevents_start_and_pcm_consumption() {
-        let mut fresh = false;
+        let mut link = LinkBudget::new(true, None);
         let error = prime_output(
             480,
             Duration::from_millis(20),
             || {
-                prepare_encoder(&mut fresh, || Err(io::Error::other("encoder failed")))?;
+                link.prepare_encoder(
+                    Mode::Eld,
+                    256_000,
+                    true,
+                    true,
+                    || Ok(true),
+                    |budget| {
+                        assert_eq!(budget, Some(174));
+                        Err(io::Error::other("encoder failed"))
+                    },
+                )?;
                 panic!("failed encoder must not start playback");
             },
             || panic!("failed encoder must not consume PCM"),
         );
         assert_eq!(error.err().unwrap().to_string(), "encoder failed");
-        assert!(!fresh);
+    }
+
+    #[test]
+    fn pause_while_priming_never_binds_the_successors_clock() {
+        let now = Instant::now();
+        let reserve = Duration::from_millis(20);
+        let mut clock = FrameClock::new(480, now + reserve).unwrap();
+        let running = [1, 0, 7, u32::MAX];
+        let snapshot = |generation| render::ClockStatus {
+            generation,
+            phase: 0,
+            real_hns: 50_000,
+            virtual_hns: 50_000,
+        };
+        let result = primed_status(u32::MAX, &mut clock, reserve, running, || {
+            Ok(Some(snapshot(0)))
+        });
+        assert_eq!(result.unwrap(), None);
+        assert_eq!(clock.until_due(now, None).unwrap(), reserve);
+
+        for changed in [[0, 0, 7, 0], [1, 480, 7, 1]] {
+            let result = primed_status(u32::MAX, &mut clock, reserve, changed, || {
+                panic!("a stopped or replaced producer needs no clock")
+            });
+            assert_eq!(result.unwrap(), None);
+        }
+
+        let resumed = [1, 480, 7, 1];
+        let result = primed_status(1, &mut clock, reserve, resumed, || Ok(Some(snapshot(1))));
+        assert_eq!(result.unwrap(), Some(resumed));
+        assert_eq!(clock.until_due(now, Some(50_000)).unwrap(), reserve);
+    }
+
+    #[test]
+    fn priming_preserves_clock_failures_and_legacy_timing() {
+        let now = Instant::now();
+        let mut clock = FrameClock::new(480, now).unwrap();
+        let running = [1, 0, 0, 9];
+        let error = primed_status(9, &mut clock, Duration::ZERO, running, || {
+            Err(io::Error::from(io::ErrorKind::ConnectionReset))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        let legacy = primed_status(9, &mut clock, Duration::ZERO, running, || Ok(None));
+        assert_eq!(legacy.unwrap(), Some(running));
+        assert_eq!(clock.until_due(now, None).unwrap(), Duration::ZERO);
     }
 
     #[test]
@@ -2011,6 +3225,147 @@ mod tests {
     }
 
     #[test]
+    fn local_overrun_during_capture_waits_for_quiet_then_one_fresh_session() {
+        use crate::mic_lifecycle::{playback_allows_microphone, Action, Lifecycle, Phase};
+        let owner = RestartOwner { address: 1, intent: 3, connection: 7, revision: 0 };
+        let selected = Selection::new(PlaybackMode::AacEld);
+        let mut state = ntpods_ipc::Snapshot {
+            connected: true,
+            playback_native_driver: true,
+            playback_state: "ready".into(),
+            mic_capture_active: true,
+            ..Default::default()
+        };
+        let mut mic = Lifecycle::default();
+        assert_eq!(mic.tick(0, playback_allows_microphone(&state), true), Action::Start);
+        mic.start_attempted();
+        mic.pcm_received(10);
+        let stall = Err(io::Error::other(PlaybackStall::PcmOverrun));
+        assert!(local_stall(&stall));
+        assert!(retry_playback(&stall.unwrap_err(), || panic!("reader released")));
+        let mut restart = MicRestart { owner, ready: None };
+        state.playback_state = "error".into();
+        assert_eq!(mic.tick(20, playback_allows_microphone(&state), true), Action::Stop);
+        mic.stop_completed(30, true);
+        mic.observe_read(30, true);
+        assert!(restart.request(&mic).is_none());
+        assert_eq!(mic.tick(530, false, true), Action::ResetAudio);
+        state.mic_state = "recovering".into();
+        state.mic_uplink_active = mic.uplink_active;
+        let admitted = |restart: &MicRestart, candidate| selected.should_attempt(
+            None, false, &state, restart.admits(candidate), false, true,
+        );
+        assert!(!admitted(&restart, owner));
+        let receipt = restart.request(&mic).unwrap();
+        assert!(restart.request(&mic).is_none());
+        for stale in [
+            RestartOwner { address: 2, ..owner }, RestartOwner { intent: 5, ..owner },
+            RestartOwner { connection: 11, ..owner }, RestartOwner { revision: 1, ..owner },
+        ] {
+            assert!(!admitted(&restart, stale));
+        }
+        assert!(admitted(&restart, owner));
+        let mut ready = restart.ready.take();
+        assert!(!admitted(&restart, owner));
+        MicRestart::confirm(&mut ready, 1, false, || panic!("START pending")).unwrap();
+        assert_eq!(receipt.try_recv(), Err(mpsc::TryRecvError::Empty));
+        state.playback_state = "ready".into();
+        MicRestart::confirm(&mut ready, 1, true, || Ok(())).unwrap();
+        receipt.try_recv().unwrap().apply(&mut mic, 1_100);
+        assert_eq!(mic.tick(1_600, true, true), Action::None);
+        assert_eq!(mic.phase, Phase::Idle);
+        assert_eq!(mic.tick(1_601, playback_allows_microphone(&state), true), Action::Start);
+    }
+
+    #[test]
+    fn suspension_during_replacement_returns_the_receiver_to_the_quiet_barrier() {
+        use crate::mic_lifecycle::{Action, Lifecycle, Phase};
+        let owner = RestartOwner { address: 1, intent: 3, connection: 7, revision: 0 };
+        let mut restart = MicRestart { owner, ready: None };
+        let mut mic = Lifecycle::default();
+        mic.tick(0, true, true);
+        mic.start_attempted();
+        assert_eq!(mic.tick(1, false, true), Action::Stop);
+        mic.stop_completed(1, true);
+        mic.observe_read(1, true);
+        assert_eq!(mic.tick(501, false, true), Action::ResetAudio);
+        let receipt = restart.request(&mic).unwrap();
+        let mut barrier = coordination::SuspendBarrier::default();
+        let now = Instant::now();
+        assert!(barrier.begin(1, now));
+        assert_eq!(mic.quiet_for_windows(), Some(false));
+        MicRestart::suspend(&mut restart.ready);
+        let outcome = receipt.try_recv().unwrap();
+        assert_eq!(outcome, RestartOutcome::Suspended);
+        outcome.apply(&mut mic, 1_100);
+        assert_eq!(mic.phase, Phase::Stopping);
+        assert_eq!(mic.quiet_for_windows(), Some(false));
+        mic.observe_read(1_100, true);
+        mic.audio_packet(1_110);
+        assert_eq!(mic.tick(1_609, true, true), Action::None);
+        assert!(!barrier.ready(1, now, mic.quiet_for_windows().unwrap()).unwrap());
+        assert_eq!(mic.tick(1_610, true, true), Action::None);
+        assert!(barrier.ready(1, now + Duration::from_millis(510),
+            mic.quiet_for_windows().unwrap()).unwrap());
+        assert_eq!(mic.phase, Phase::Idle);
+        mic.set_windows_suspended(false);
+        assert_eq!(mic.tick(1_611, true, true), Action::Start);
+    }
+
+    #[test]
+    fn failed_stop_or_replacement_cannot_confirm_mic_recovery() {
+        use crate::mic_lifecycle::{Action, Lifecycle};
+        let owner = RestartOwner { address: 1, intent: 3, connection: 7, revision: 0 };
+        assert!(!local_stall(&Err(io::Error::other(PlaybackStall::LinkUnconfirmed))));
+        assert!(!local_stall(&finish_stream(
+            Err(io::Error::other(PlaybackStall::PcmOverrun)), Err(io::Error::other("cleanup"))
+        )));
+        for stopped in [false, true] {
+            let mut restart = MicRestart { owner, ready: None };
+            let mut mic = Lifecycle::default();
+            mic.tick(0, true, true);
+            mic.start_attempted();
+            assert_eq!(mic.tick(10, false, true), Action::Stop);
+            mic.stop_completed(10, stopped);
+            mic.observe_read(10, true);
+            if !stopped {
+                assert_eq!(mic.tick(2_010, false, true), Action::RetryStop);
+                mic.stop_completed(2_010, false);
+                mic.observe_read(2_010, true);
+            }
+            assert_eq!(mic.tick(4_010, false, true), Action::ResetAudio);
+            let receipt = restart.request(&mic);
+            assert_eq!(receipt.is_some(), stopped);
+            if let Some(receipt) = receipt {
+                assert!(MicRestart::confirm(&mut restart.ready, 0, false,
+                    || Err(io::ErrorKind::Interrupted.into())).is_err());
+                assert_eq!(receipt.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+            }
+            mic.reset_completed(4_010, false);
+            assert_eq!(mic.tick(4_510, true, true), Action::Reconnect);
+        }
+    }
+
+    #[test]
+    fn capture_and_session_reset_revoke_even_a_quick_volume_return() {
+        let ctx = Ctx::for_test();
+        let route = || ctx.auto_pause.lock().unwrap().phone_return;
+        let source = |radio, activity| {
+            crate::media::observe_route(&ctx, &[4, 0, 4, 0, 14, 0, radio, 0, 0, 0, 0, 0, activity], &[17])
+        };
+        source(18, 2);
+        let hold = route().held_since().unwrap();
+        source(18, 0);
+        source(17, 2);
+        let returned = route().volume_return(hold).unwrap();
+        crate::companion::microphone_started(&ctx);
+        assert!(!route().volume_current(returned));
+        let manual = Instant::now();
+        crate::media::reset_route(&ctx);
+        assert!(!route().volume_current(manual));
+    }
+
+    #[test]
     fn reset_reaches_worker_and_new_intent_cancels_ownership() {
         let (sender, requests) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
@@ -2020,29 +3375,49 @@ mod tests {
             reset: sender,
             stop: stop.clone(),
             windows_suspended: false,
+            companion_return: None,
         });
         let _registration = Registration;
+        let take_return = || CONTROL.lock().unwrap().as_mut().unwrap().companion_return.take();
+        companion_acquired(2, 3);
+        companion_acquired(1, 5);
+        assert!(take_return().is_none());
+        companion_acquired(1, 3);
+        assert!(take_return().is_some());
         assert!(!windows_audio_suspended(1));
         set_windows_suspended(2, 3, true);
         set_windows_suspended(1, 5, true);
         assert!(!windows_audio_suspended(1));
         set_windows_suspended(1, 3, true);
         assert!(windows_audio_suspended(1));
+        companion_acquired(1, 3);
+        assert!(take_return().is_none());
         assert!(!windows_audio_suspended(2));
         set_windows_suspended(1, 3, false);
         assert!(!windows_audio_suspended(1));
+        // A delayed reset for intent 1 observes the replacement owner for intent 3.
+        // A stale request for the registered owner must also leave its queue alone.
+        for (address, intent, latest) in [(1, 1, 3), (2, 1, 3), (1, 3, 5), (2, 3, 3)] {
+            let result = reset_if_active_with(address, intent, false, || {
+                assert!(CONTROL.try_lock().is_err());
+                intent == latest
+            });
+            assert_eq!(result, Some((1223, 1223)));
+            assert!(!stop.load(Ordering::Acquire));
+            assert!(matches!(requests.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        }
         let worker = thread::spawn(move || {
             let Reset(reply) = requests.recv_timeout(Duration::from_secs(1)).unwrap();
             reply.send(Ok(())).unwrap();
             let Reset(reply) = requests.recv_timeout(Duration::from_secs(1)).unwrap();
             reply.send(Err(io::Error::other("reset failed"))).unwrap();
         });
-        assert_eq!(reset_if_active(1, 3, false), Some((0, 0)));
-        assert_eq!(reset_if_active(1, 3, true), Some((1460, 1460)));
+        assert_eq!(reset_if_active_with(1, 3, false, || true), Some((0, 0)));
+        assert_eq!(reset_if_active_with(1, 3, true, || true), Some((1460, 1460)));
         assert!(stop.load(Ordering::Acquire));
         worker.join().unwrap();
         stop.store(false, Ordering::Release);
-        assert_eq!(reset_if_active(1, 5, true), Some((1223, 1223)));
+        assert_eq!(reset_if_active_with(1, 5, true, || true), Some((1223, 1223)));
         assert!(stop.load(Ordering::Acquire));
         drop(_registration);
         assert!(!windows_audio_suspended(1));

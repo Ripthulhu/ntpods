@@ -3,24 +3,49 @@ namespace NTPods.WinUI.Controls;
 internal sealed class VolumeEditState
 {
     private byte _reported;
+    private bool _waitForRelease;
+    private bool? _owned;
     public byte? Requested { get; private set; }
     public bool Interacting { get; private set; }
     public byte Displayed => Requested ?? _reported;
 
-    public void Update(byte reported, bool connected)
+    public void Update(byte reported, bool connected, bool? owned = null)
     {
+        bool changed = reported != _reported;
         _reported = reported;
-        if (!connected) Cancel();
-        else if (!Interacting && Requested == reported) Requested = null;
+        // The same endpoint can survive a handoff. An unanswered ownership
+        // read is neither a handoff nor evidence that an earlier one ended.
+        if (!connected || (_owned.HasValue && owned.HasValue && _owned != owned)) RetireRoute();
+        // Core Audio can quantize a requested percentage. A newer physical
+        // level wins once the pointer is up, even without an exact echo.
+        else if (!Interacting && (changed || MatchesReport)) Requested = null;
+        if (connected && owned.HasValue) _owned = owned;
     }
 
+    private bool MatchesReport => Requested is byte value && System.Math.Abs(value - _reported) <= 1;
+
     public void BeginInteraction() => Interacting = true;
-    public void Request(byte value) => Requested = value;
+
+    public bool Request(byte value)
+    {
+        if (_waitForRelease) return false;
+        Requested = value;
+        return true;
+    }
+
+    // Do not let the remainder of an interrupted drag adjust a different endpoint.
+    public void RetireRoute()
+    {
+        _owned = null;
+        _waitForRelease |= Interacting;
+        Cancel();
+    }
 
     public void EndInteraction()
     {
+        _waitForRelease = false;
         Interacting = false;
-        if (Requested == _reported) Requested = null;
+        if (MatchesReport) Requested = null;
     }
 
     public void Cancel()

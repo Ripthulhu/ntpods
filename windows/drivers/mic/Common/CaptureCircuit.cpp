@@ -433,7 +433,7 @@ Return Value:
         PJACK_CONTEXT                   jackCtx;
 
         ACX_JACK_CONFIG_INIT(&jackCfg);
-        jackCfg.Description.ChannelMapping = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
+        jackCfg.Description.ChannelMapping = Pcm48000c1.WaveFormatExt.dwChannelMask;
         jackCfg.Description.Color = RGB(0, 0, 0);
         jackCfg.Description.ConnectionType = AcxConnTypeAtapiInternal;
         jackCfg.Description.GeoLocation = AcxGeoLocFront;

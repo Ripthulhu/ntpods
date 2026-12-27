@@ -77,6 +77,7 @@ if ($missing) {
 }
 
 # Validate protected destinations before driver changes.
+Assert-NTPodsSpatialDirectory (Join-Path $here 'spatial')
 if (Test-Path -LiteralPath $dest) { Assert-ProtectedInstallPath $dest }
 Stop-NTPods
 $setupDir = Initialize-SetupDirectory
@@ -85,6 +86,8 @@ Remove-SetupLeftovers $env:LOCALAPPDATA
 $work = Join-Path $setupDir "drivers-$([guid]::NewGuid())"
 $transactionId = [guid]::NewGuid().ToString()
 try {
+$registryBackup = @()
+$taskBackup = @{}
 Prepare-NTPodsAppTransaction $here $transactionId
 if ($Drivers) {
 try { Install-NTPodsDrivers $here $work $MicDriver $sid $transactionId }
@@ -98,24 +101,34 @@ finally {
 Write-Host "==> Installing the apps in $dest"
 Install-NTPodsAppTransaction $transactionId
 
-if ($Drivers) { Register-NTPodsTasks $dest $sid }
-New-Item -Path 'HKLM:\SOFTWARE\NTPods' -Force | Out-Null
-Set-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\NTPods' -Name InstalledUserSid -Value $sid
-Set-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\NTPods' -Name InstallKind -Value 'zip'
-Set-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\NTPods' -Name DirectBluetoothDrivers -Value ([int]$ownsDrivers) -Type DWord
+if ($Drivers) { Register-NTPodsTasks $dest $sid $taskBackup }
+$metadata = 'HKLM:\SOFTWARE\NTPods'
+$metadataBackup = Save-NTPodsZipRegistry $metadata @('InstalledUserSid', 'InstallKind', 'DirectBluetoothDrivers')
+$registryBackup += $metadataBackup
+if (-not $metadataBackup.Existed) { New-Item -Path $metadata | Out-Null }
+Set-ItemProperty -LiteralPath $metadata -Name InstalledUserSid -Value $sid
+Set-ItemProperty -LiteralPath $metadata -Name InstallKind -Value 'zip'
+Set-ItemProperty -LiteralPath $metadata -Name DirectBluetoothDrivers -Value ([int]$ownsDrivers) -Type DWord
 
-# The daemon needs the user's audio session. These Run values also back the
-# app's Start with Windows setting; --tray keeps the window hidden at login.
-Write-Host '==> Adding the daemon + WinUI app to startup...'
 $startup = Get-StartupDir $env:APPDATA
-foreach ($l in 'NTPods Daemon.lnk', 'NTPods.lnk') {   # older installs used shortcuts
-    Remove-Item (Join-Path $startup $l) -Force -ErrorAction SilentlyContinue
+$runBackup = Save-NTPodsZipRegistry "Registry::HKEY_USERS\$sid\$script:RunKeyPath" @('NTPods Daemon', 'NTPods')
+$registryBackup += $runBackup
+# Fresh ZIP installs enable startup. Upgrades keep the app's paired commands or migrate both legacy shortcuts.
+$startupMode = 'on'
+if ($metadataBackup.Values.InstallKind.Value -eq 'zip') {
+    $pairedCommands = $runBackup.Values.NTPods.Value -ieq ('"{0}\winui\ntpods-winui.exe" --tray' -f $dest) -and
+                      $runBackup.Values.'NTPods Daemon'.Value -ieq ('"{0}\ntpodsd.exe"' -f $dest)
+    $legacyShortcuts = (Test-Path -LiteralPath (Join-Path $startup 'NTPods.lnk') -PathType Leaf) -and
+                       (Test-Path -LiteralPath (Join-Path $startup 'NTPods Daemon.lnk') -PathType Leaf)
+    if (-not ($pairedCommands -or $legacyShortcuts)) { $startupMode = 'off' }
 }
-Set-RunValues $sid (Join-Path $dest 'ntpodsd.exe') (Join-Path $dest 'winui\ntpods-winui.exe')
+Set-StartupMode $sid $startupMode $dest
 if ($Drivers) { & (Join-Path $dest 'bluetooth-host-identity.ps1') -Action Install -TransactionId $transactionId }
 } catch {
     $failure = $_
     $recoveryErrors = @()
+    try { Restore-NTPodsZipRegistrations $registryBackup $taskBackup }
+    catch { $recoveryErrors += "Registration recovery failed: $_" }
     if ($Drivers) {
     try { & (Join-Path $here 'bluetooth-host-identity.ps1') -Action Rollback -TransactionId $transactionId }
     catch { Write-Warning "Bluetooth identity recovery failed: $_ The original backup was retained." }
@@ -126,6 +139,10 @@ if ($Drivers) { & (Join-Path $dest 'bluetooth-host-identity.ps1') -Action Instal
     catch { $recoveryErrors += "App recovery failed: $_ Backup retained at $(Get-NTPodsAppTransactionPath)." }
     if ($recoveryErrors.Count) { throw "Installation failed: $failure $($recoveryErrors -join ' ')" }
     throw $failure
+}
+# Keep legacy startup shortcuts intact until all replacement steps succeed.
+foreach ($l in 'NTPods Daemon.lnk', 'NTPods.lnk') {
+    Remove-Item -LiteralPath (Join-Path $startup $l) -Force -ErrorAction SilentlyContinue
 }
 if ($Drivers) {
 try { & (Join-Path $dest 'bluetooth-host-identity.ps1') -Action Commit -TransactionId $transactionId }

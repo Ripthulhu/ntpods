@@ -1,3 +1,26 @@
+function Get-NTPodsSpatialFiles {
+    'ntpods_spatial.dll', 'phonon.dll', 'H3.sofa', 'H20.sofa',
+    'HRTF-CREDITS.md', 'LICENSE-Apache-2.0.txt', 'STEAM-AUDIO-NOTICES.md'
+}
+
+function Assert-NTPodsSpatialDirectory([string]$path) {
+    $folder = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+    if (-not $folder.PSIsContainer -or ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "The spatial runtime must be a directory without a reparse point: $path"
+    }
+    $required = @(Get-NTPodsSpatialFiles)
+    $entries = @(Get-ChildItem -LiteralPath $path -Force -ErrorAction Stop)
+    foreach ($entry in $entries) {
+        if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Spatial runtime contains a reparse point: $($entry.FullName)" }
+        if ($entry.PSIsContainer -or $entry.Length -eq 0 -or $entry.Name -cnotin $required) {
+            throw "Unexpected or empty spatial file: $($entry.FullName)"
+        }
+    }
+    foreach ($name in $required) {
+        if ($name -cnotin $entries.Name) { throw "Missing spatial file: $name" }
+    }
+}
+
 # ZIP upgrades keep the old app until driver and system setup have both succeeded.
 function Get-NTPodsAppTransactionPath {
     $parent = [IO.Path]::GetFullPath($env:ProgramFiles).TrimEnd('\')
@@ -20,12 +43,13 @@ function Read-NTPodsAppTransaction([string]$transactionId) {
     $saved
 }
 
-function Copy-NTPodsAppEntry([string]$source, [string]$destination) {
+function Copy-NTPodsAppEntry([string]$source, [string]$destination, [switch]$SkipSpatial) {
     $entry = Get-Item -LiteralPath $source -Force -ErrorAction Stop
     if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "App source contains a reparse point: $source" }
     if ($entry.PSIsContainer) {
         [IO.Directory]::CreateDirectory($destination) | Out-Null
         foreach ($child in Get-ChildItem -LiteralPath $source -Force) {
+            if ($SkipSpatial -and $child.Name -ieq 'spatial') { continue }
             Copy-NTPodsAppEntry $child.FullName (Join-Path $destination $child.Name)
         }
     } else { Copy-Item -LiteralPath $source -Destination $destination -Force -ErrorAction Stop }
@@ -49,7 +73,11 @@ function Prepare-NTPodsAppTransaction([string]$root, [string]$transactionId) {
         # Directory renames stay on one volume and retain this readable, protected ACL.
         $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)')
         New-DirectoryWithSecurity $staged $acl
-        if ($hadInstall) { Copy-NTPodsAppEntry $dest $staged }
+        # Replace the spatial runtime as a unit. An old DLL must never fill a
+        # missing dependency in the new package or survive beside its replacement.
+        if ($hadInstall) { Copy-NTPodsAppEntry $dest $staged -SkipSpatial }
+        Copy-NTPodsAppEntry (Join-Path $root 'spatial') (Join-Path $staged 'spatial')
+        Assert-NTPodsSpatialDirectory (Join-Path $staged 'spatial')
         foreach ($name in 'ntpodsd.exe', 'avcodec-61.dll', 'avutil-59.dll', 'swresample-5.dll', 'ntpods-aac-encoder.exe', 'ntpods-eld-encoder.exe', 'ntpods-fdk-q31.dll', 'fix-driver.ps1', 'rename-mic.ps1', 'setup-common.ps1', 'audio-driver.ps1', 'restore-playback.ps1', 'stop-ntpods.ps1', 'msi-setup.ps1', 'uninstall.ps1', 'bluetooth-host-identity.ps1', 'winui', 'tools', 'licenses') {
             Copy-NTPodsAppEntry (Join-Path $root $name) (Join-Path $staged $name)
         }
@@ -101,4 +129,60 @@ function Complete-NTPodsAppTransaction([string]$transactionId) {
     if (-not (Read-NTPodsAppTransaction $transactionId)) { return }
     $path = Get-NTPodsAppTransactionPath
     Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Stop
+}
+
+function Save-NTPodsZipRegistry([string]$path, [string[]]$names) {
+    $values = @{}
+    $exists = Test-Path -LiteralPath $path -ErrorAction Stop
+    if ($exists) {
+        $key = Get-Item -LiteralPath $path -ErrorAction Stop
+        try {
+            # Run may contain expandable paths. Keep the original text and type.
+            foreach ($name in $names) {
+                if ($name -in $key.GetValueNames()) {
+                    $values[$name] = @{
+                        Value = $key.GetValue($name, $null, 'DoNotExpandEnvironmentNames')
+                        Type = $key.GetValueKind($name)
+                    }
+                }
+            }
+        } finally { $key.Close() }
+    }
+    [pscustomobject]@{ Path = $path; Existed = $exists; Names = $names; Values = $values }
+}
+
+function Restore-NTPodsZipRegistrations($registryBackup, $taskBackup) {
+    $failures = @()
+    foreach ($saved in $registryBackup) {
+        $path = $saved.Path
+        $key = $null
+        try {
+            if (-not $saved.Existed -and -not (Test-Path -LiteralPath $path -ErrorAction Stop)) { continue }
+            $key = Get-Item -LiteralPath $path -ErrorAction Stop
+            foreach ($name in $saved.Names) {
+                try {
+                    $old = $saved.Values[$name]
+                    if ($old) {
+                        Set-ItemProperty -LiteralPath $path -Name $name -Type $old.Type -Value $old.Value -ErrorAction Stop
+                    } elseif ($name -in $key.GetValueNames()) {
+                        Remove-ItemProperty -LiteralPath $path -Name $name -ErrorAction Stop
+                    }
+                } catch { $failures += "Registry value $path\$name failed: $_" }
+            }
+            if (-not $saved.Existed -and $key.ValueCount -eq 0 -and $key.SubKeyCount -eq 0) {
+                Remove-Item -LiteralPath $path -Force -ErrorAction Stop
+            }
+        } catch { $failures += "Registry key $path failed: $_" }
+        finally { if ($key) { $key.Close() } }
+    }
+    foreach ($name in $taskBackup.Keys) {
+        try {
+            if ($taskBackup[$name]) {
+                Register-ScheduledTask -TaskPath '\' -TaskName $name -Xml $taskBackup[$name] -Force -ErrorAction Stop | Out-Null
+            } elseif (Get-NTPodsHelperTask $name) {
+                Unregister-ScheduledTask -TaskPath '\' -TaskName $name -Confirm:$false -ErrorAction Stop
+            }
+        } catch { $failures += "Task $name failed: $_" }
+    }
+    if ($failures.Count) { throw ($failures -join ' ') }
 }

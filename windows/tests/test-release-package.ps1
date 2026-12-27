@@ -53,6 +53,10 @@ try {
     Remove-Item -LiteralPath (Join-Path $fixture 'dist/extra.txt')
     & (Join-Path $repo 'windows/package-release.ps1') -BuildOutput $fixture
     $downloads = Join-Path $fixture 'downloads'
+    $notes = Get-Content -LiteralPath (Join-Path $downloads 'RELEASE-NOTES.md') -Raw
+    if (!$notes.Contains("/Ripthulhu/ntpods/blob/$($manifest.commit)/") -or $notes.Contains('/Ripthulhu/ntpods/blob/main/')) {
+        throw 'Release notes must link to the packaged revision.'
+    }
     foreach ($line in Get-Content -LiteralPath (Join-Path $downloads 'SHA256SUMS.txt')) {
         $hash, $name = $line -split '  ', 2
         if ((Get-FileHash -LiteralPath (Join-Path $downloads $name)).Hash -ne $hash) { throw "Wrong asset checksum: $name" }

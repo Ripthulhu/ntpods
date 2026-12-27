@@ -75,6 +75,12 @@ impl Invitations {
     }
 }
 
+// Queued callbacks must not give an old sample another 90 seconds of life.
+pub fn observation_time(stamp: Option<u64>, now_ms: u64) -> Option<u64> {
+    let stamp = stamp?;
+    (now_ms.checked_sub(stamp)? < FRESH_MS).then_some(stamp)
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct Cache(Option<(u64, Battery, BatteryFreshness)>);
 
@@ -113,6 +119,34 @@ impl Cache {
         let Some((at, battery, observations)) = self.0 else {
             return false;
         };
+        // A control connection can report only the buds. Retain the case sample
+        // from this pair's cache without carrying nearby presence or charging forward.
+        let mut retained_case = false;
+        if let (Some(level), Some(stamp)) = (battery.case, observations.case.timestamp_ms) {
+            let age = &mut state
+                .battery_freshness
+                .get_or_insert_with(Default::default)
+                .case;
+            let live_aap_case = state.connected
+                && !state.link_stale
+                && state.battery_source == "aap"
+                && state.battery.case.is_some()
+                && age.live
+                && age.present != Some(false)
+                && age
+                    .timestamp_ms
+                    .is_some_and(|old| old <= now_ms && now_ms - old < FRESH_MS);
+            if !live_aap_case
+                && stamp <= now_ms
+                && (state.battery.case.is_none() || age.timestamp_ms.is_none_or(|old| stamp > old))
+            {
+                state.battery.case = Some(level);
+                state.battery.case_charging = false;
+                age.timestamp_ms = Some(stamp);
+                age.live = false;
+                retained_case = true;
+            }
+        }
         let invalidated = state.battery_freshness.is_some_and(|freshness| {
             [
                 freshness.left,
@@ -133,7 +167,7 @@ impl Cache {
                             || (source == "ble_case" && state.battery_source != source)))
             })
         {
-            return false;
+            return retained_case;
         }
         merge_report(
             &mut state.battery,
@@ -292,6 +326,7 @@ fn merge_report(
         // A newer complete BLE report may mark a part absent while its cached
         // percentage still belongs to an earlier report.
         age.present = observation.present;
+        age.connected_bud = false;
         age.live = newer && observation.live;
         *dest_charging = age.live && charging;
     }
@@ -310,6 +345,7 @@ pub fn invalidate(state: &mut Snapshot) {
         ),
     ] {
         age.live = false;
+        age.connected_bud = false;
         age.present = None;
         *charging = false;
     }
@@ -318,6 +354,7 @@ pub fn invalidate(state: &mut Snapshot) {
 fn observation(value: Option<u8>, at_ms: u64) -> BatteryObservation {
     BatteryObservation {
         timestamp_ms: value.map(|_| at_ms),
+        connected_bud: false,
         live: value.is_some(),
         present: Some(value.is_some()),
     }
@@ -340,13 +377,40 @@ pub struct Report {
     pub battery: Battery,
     pub both_in_case: bool,
     pub lid_closed: Option<bool>,
-    headset: bool,
+    pub(crate) headset: bool,
+    position: Option<BudPosition>,
+    connection: u8,
+    // Two unnamed host slots in the Pro 3 proximity block. Diagnostic only.
+    pub(crate) routing_slots: Option<[u8; 2]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BudPosition {
+    Docked,
+    Removed,
+    Worn,
+}
+
+impl Report {
+    pub fn removed(&self) -> Option<bool> {
+        self.position.map(|p| p != BudPosition::Docked)
+    }
+
+    pub fn worn(&self) -> bool {
+        self.position == Some(BudPosition::Worn)
+    }
+
+    pub fn audio_idle(&self) -> bool {
+        // LibrePods ConnectionState: disconnected or idle. Unknown states may be busy.
+        matches!(self.connection, 0x00 | 0x04)
+    }
 }
 
 #[derive(Default)]
 pub struct PairedLidTransitions {
     mac: u64,
     lid_open: Option<bool>,
+    last_seen_ms: Option<u64>,
     sequence: u64,
 }
 
@@ -356,13 +420,23 @@ impl PairedLidTransitions {
         mac: u64,
         lid_closed: Option<bool>,
         bonded: bool,
+        at_ms: u64,
     ) -> Option<(bool, u64)> {
-        if self.mac != mac || !bonded {
+        let lid_open = !lid_closed?;
+        if self.mac != mac {
             self.mac = mac;
             self.lid_open = None;
+            self.last_seen_ms = None;
         }
-        let lid_open = !lid_closed?;
-        if !bonded || self.lid_open == Some(lid_open) {
+        if self.last_seen_ms.is_some_and(|last| at_ms <= last) {
+            return None;
+        }
+        self.last_seen_ms = Some(at_ms);
+        if !bonded {
+            self.lid_open = None;
+            return None;
+        }
+        if self.lid_open == Some(lid_open) {
             return None;
         }
         self.lid_open = Some(lid_open);
@@ -468,6 +542,27 @@ fn aes_block(key: &[u8; 16], input: &[u8; 16], decrypt: bool) -> Option<[u8; 16]
 }
 
 impl Keys {
+    // A replacement of either key invalidates the PC's previous case search.
+    pub(crate) fn case_binding(&self) -> Option<[u8; 32]> {
+        let mut data = b"NTPods case search v1".to_vec();
+        data.extend_from_slice(&self.mac.to_le_bytes());
+        data.extend_from_slice(&self.encryption);
+        let mut binding = [0; 32];
+        let status = unsafe {
+            BCryptHash(
+                BCRYPT_HMAC_SHA256_ALG_HANDLE,
+                self.irk.as_ptr(),
+                self.irk.len() as u32,
+                data.as_ptr(),
+                data.len() as u32,
+                binding.as_mut_ptr(),
+                binding.len() as u32,
+            )
+        };
+        wipe(&mut data);
+        (status >= 0).then_some(binding)
+    }
+
     pub fn decode_case(&self, mac: u64, model: &str, manufacturer: &[u8]) -> Option<CaseReport> {
         if mac != self.mac || !case_model(model) {
             return None;
@@ -550,6 +645,9 @@ impl Keys {
                 both_in_case: false,
                 lid_closed: None,
                 headset: true,
+                position: None,
+                connection: data[10],
+                routing_slots: None,
             });
         }
         let (left, left_charging) = component(plain[if primary_left { 1 } else { 2 }])?;
@@ -557,6 +655,26 @@ impl Keys {
         let (case, case_charging) = component(plain[3])?;
         let both_in_case = data[5] & 4 != 0;
         let lid_closed = (data[5] & 0x44 != 0).then_some(data[8] & 8 != 0);
+        let position = if both_in_case {
+            (left.is_some() || right.is_some()).then_some(BudPosition::Docked)
+        } else if lid_closed == Some(true) {
+            None
+        } else {
+            // Work in advertising order. Only a live, noncharging slot can confirm
+            // removal. The remaining bud may still advertise after its partner vanishes.
+            let primary_docked = data[5] & 0x40 != 0;
+            let one_docked = data[5] & 0x10 != 0;
+            let other_docked = primary_docked ^ one_docked;
+            let primary_out = !primary_docked && matches!(plain[1], 1..=100);
+            let other_out = !other_docked && matches!(plain[2], 1..=100);
+            // LibrePods Linux swaps the in-ear bits when the advertiser is in the case.
+            let other_ear = if primary_docked { 0x02 } else { 0x08 };
+            if (primary_out && data[5] & 0x02 != 0) || (other_out && data[5] & other_ear != 0) {
+                Some(BudPosition::Worn)
+            } else {
+                (primary_out || other_out).then_some(BudPosition::Removed)
+            }
+        };
         Some(Report {
             battery: Battery {
                 left,
@@ -570,6 +688,9 @@ impl Keys {
             both_in_case,
             lid_closed,
             headset: false,
+            position,
+            connection: data[10],
+            routing_slots: (model == 0x2720).then_some([plain[10] & 15, plain[10] >> 4]),
         })
     }
 
@@ -664,7 +785,7 @@ fn wipe(bytes: &mut [u8]) {
     }
 }
 
-fn dpapi(data: &[u8], protect: bool) -> io::Result<Vec<u8>> {
+pub(crate) fn dpapi(data: &[u8], protect: bool) -> io::Result<Vec<u8>> {
     if data.is_empty() || data.len() > 4096 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -776,6 +897,14 @@ pub fn refresh_live(state: &mut Snapshot, now: u64) -> bool {
                     .is_some_and(|at| now >= at && now - at < FRESH_MS);
             changed |= age.live != live;
             age.live = live;
+            // Only a new report from the current AAP link can reestablish presence.
+            if age.connected_bud && (!state.connected || state.link_stale
+                || value.is_none() || age.present != Some(true)
+                || age.timestamp_ms.is_none_or(|at| at > now))
+            {
+                age.connected_bud = false;
+                changed = true;
+            }
             any_live |= live;
         }
         any_live
@@ -986,7 +1115,9 @@ mod tests {
             battery_timestamp_ms: Some(1000),
             ..Default::default()
         };
-        assert!(!cache.restore(mac, &mut state, 3000));
+        assert!(cache.restore(mac, &mut state, 3000));
+        assert_eq!(state.battery_source, "aap");
+        assert_eq!(state.battery_timestamp_ms, Some(1000));
         state.link_stale = true;
         state.battery_timestamp_ms = Some(3000);
         assert!(!cache.restore(mac, &mut state, 3000));
@@ -1010,6 +1141,97 @@ mod tests {
             ],
             encryption: [0x18; 16],
         }
+    }
+
+    #[test]
+    fn case_binding_changes_with_either_key_and_selected_pair() {
+        let mut current = keys();
+        let bound = current.case_binding().unwrap();
+        current.irk[0] ^= 1;
+        assert_ne!(current.case_binding().unwrap(), bound);
+        current = keys();
+        current.encryption[0] ^= 1;
+        assert_ne!(current.case_binding().unwrap(), bound);
+        current = keys();
+        current.mac += 1;
+        assert_ne!(current.case_binding().unwrap(), bound);
+    }
+
+    #[test]
+    fn connected_live_control_case_wins_over_a_newer_cached_case_until_it_expires() {
+        let mac = keys().mac;
+        let mut cache = CaseCache::default();
+        cache.observe(mac, case_report(CASE_PLAIN), 2000);
+        let mut state = Snapshot {
+            model: "A3063".into(),
+            connected: true,
+            battery_source: "aap".into(),
+            battery_timestamp_ms: Some(1000),
+            battery: Battery {
+                case: Some(81),
+                case_charging: true,
+                ..Default::default()
+            },
+            battery_freshness: Some(BatteryFreshness {
+                case: BatteryObservation {
+                    timestamp_ms: Some(1000),
+                    connected_bud: false,
+                    live: true,
+                    present: Some(true),
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!cache.restore(mac, &mut state, 3000));
+        assert_eq!(state.battery.case, Some(81));
+        assert!(state.battery.case_charging);
+        assert!(state.battery_freshness.unwrap().case.live);
+        assert_eq!(state.battery_freshness.unwrap().case.timestamp_ms, Some(1000));
+
+        assert!(cache.restore(mac, &mut state, 1000 + FRESH_MS));
+        assert_eq!(state.battery.case, case_report(CASE_PLAIN).battery.case);
+        assert_eq!(state.battery_freshness.unwrap().case.timestamp_ms, Some(2000));
+        assert!(!state.battery_freshness.unwrap().case.live);
+        assert!(!state.battery.case_charging);
+        assert_eq!(state.battery_source, "aap");
+        assert_eq!(state.battery_timestamp_ms, Some(1000));
+    }
+
+    #[test]
+    fn connected_buds_keep_the_selected_pairs_cached_case_with_its_original_age() {
+        let mac = 0x112233445566;
+        let mut cache = CaseCache::default();
+        cache.observe(mac, case_report(CASE_PLAIN), 2000);
+        let mut state = Snapshot {
+            model: "A3063".into(),
+            connected: true,
+            battery_source: "aap".into(),
+            battery_timestamp_ms: Some(3000),
+            ..Default::default()
+        };
+        let late = 3000 + FRESH_MS;
+        assert!(!cache.restore(mac + 1, &mut state, late));
+        assert!(state.battery.case.is_none());
+        assert!(cache.restore(mac, &mut state, late));
+        assert_eq!(state.battery.case, case_report(CASE_PLAIN).battery.case);
+        assert_eq!(
+            state.battery_freshness.unwrap().case.timestamp_ms,
+            Some(2000)
+        );
+        assert!(!state.battery_freshness.unwrap().case.live);
+        assert!(!state.battery.case_charging);
+        assert_eq!(state.battery_timestamp_ms, Some(3000));
+        assert_eq!(state.battery_source, "aap");
+        assert!(!cache.restore(mac, &mut state, late + 1));
+        state.battery.case = Some(81);
+        let age = &mut state.battery_freshness.as_mut().unwrap().case;
+        age.timestamp_ms = Some(late);
+        age.live = true;
+        state.battery.case_charging = true;
+        assert!(!cache.restore(mac, &mut state, late + 2));
+        assert_eq!(state.battery.case, Some(81));
+        assert!(state.battery.case_charging);
     }
 
     #[test]
@@ -1120,16 +1342,69 @@ mod tests {
     #[test]
     fn paired_lid_edges_require_current_bond_and_keep_session_order_across_pairs() {
         let mut lid = PairedLidTransitions::default();
-        assert_eq!(lid.observe(1, Some(false), false), None);
-        assert_eq!(lid.observe(1, None, true), None);
-        assert_eq!(lid.observe(1, Some(false), true), Some((true, 1)));
-        assert_eq!(lid.observe(1, Some(false), true), None);
-        assert_eq!(lid.observe(1, None, true), None);
-        assert_eq!(lid.observe(1, Some(true), true), Some((false, 2)));
-        assert_eq!(lid.observe(1, Some(true), false), None);
-        assert_eq!(lid.observe(1, Some(true), true), Some((false, 3)));
-        assert_eq!(lid.observe(2, Some(false), true), Some((true, 4)));
-        assert_eq!(lid.observe(1, Some(false), true), Some((true, 5)));
+        assert_eq!(lid.observe(1, Some(false), false, 1), None);
+        assert_eq!(lid.observe(1, None, true, 2), None);
+        assert_eq!(lid.observe(1, Some(false), true, 3), Some((true, 1)));
+        assert_eq!(lid.observe(1, Some(false), true, 4), None);
+        assert_eq!(lid.observe(1, None, true, 5), None);
+        assert_eq!(lid.observe(1, Some(true), true, 6), Some((false, 2)));
+        assert_eq!(lid.observe(1, Some(true), false, 7), None);
+        assert_eq!(lid.observe(1, Some(true), true, 8), Some((false, 3)));
+        assert_eq!(lid.observe(2, Some(false), true, 1), Some((true, 4)));
+        assert_eq!(lid.observe(1, Some(false), true, 9), Some((true, 5)));
+    }
+
+    #[test]
+    fn missing_future_or_expired_ble_samples_cannot_refresh_battery_or_lid() {
+        let now = 100_000;
+        for stamp in [
+            None,
+            Some(now + 1),
+            Some(now - FRESH_MS),
+            Some(now - FRESH_MS - 1),
+        ] {
+            assert_eq!(observation_time(stamp, now), None);
+        }
+        let valid = now - FRESH_MS + 1;
+        assert_eq!(observation_time(Some(valid), now), Some(valid));
+    }
+
+    #[test]
+    fn delayed_open_cannot_reverse_a_newer_close_or_replace_either_battery_cache() {
+        let mac = keys().mac;
+        let mut lid = PairedLidTransitions::default();
+        let mut buds = Cache::default();
+        let mut case = CaseCache::default();
+        for (stamp, received, level, closed, event) in [
+            (2_000, 2_100, 60, true, Some((false, 1))),
+            (1_000, 2_200, 55, false, None),
+        ] {
+            let at = observation_time(Some(stamp), received).unwrap();
+            assert_eq!(lid.observe(mac, Some(closed), true, at), event);
+            let mut plain = CASE_PLAIN;
+            plain[3] = level;
+            let report = case_report(plain);
+            buds.observe(report.battery, at);
+            case.observe(mac, report, at);
+        }
+        let mut bud_state = Snapshot::default();
+        let mut case_state = Snapshot {
+            model: "A3063".into(),
+            ..Default::default()
+        };
+        assert!(buds.restore(&mut bud_state, 2_300));
+        assert!(case.restore(mac, &mut case_state, 2_300));
+        for mut state in [bud_state, case_state] {
+            assert_eq!(state.battery.case, Some(60));
+            assert_eq!(state.battery_timestamp_ms, Some(2_000));
+            assert!(state.battery_live);
+            refresh_live(&mut state, 2_000 + FRESH_MS);
+            assert!(!state.battery_live);
+        }
+        assert_eq!(lid.observe(mac, Some(true), true, 3_000), None);
+        assert_eq!(lid.observe(mac, Some(false), true, 2_900), None);
+        assert_eq!(lid.observe(mac, Some(false), true, 3_000), None);
+        assert_eq!(lid.observe(mac, Some(false), true, 3_100), Some((true, 2)));
     }
 
     #[test]
@@ -1398,6 +1673,25 @@ mod tests {
     }
 
     #[test]
+    fn routing_slots_are_pro_three_only_and_never_determine_audio_or_wear() {
+        let k = keys();
+        let mut data = advertisement(0x20, [70, 71, 72]);
+        let mut plain = [0; 16];
+        plain[1..4].copy_from_slice(&[70, 71, 72]);
+        for value in [0x00, 0x9a, 0x37, 0xff] {
+            plain[10] = value;
+            data[11..].copy_from_slice(&aes_block(&k.encryption, &plain, false).unwrap());
+            let report = k.decode(k.mac, 0x5a162b91d1cd, &data).unwrap();
+            assert_eq!(report.routing_slots, Some([value & 15, value >> 4]));
+            assert!(!report.audio_idle());
+            assert_eq!(report.removed(), Some(true));
+            assert!(!report.worn());
+        }
+        data[3] = 0x24;
+        assert!(k.decode(k.mac, 0x5a162b91d1cd, &data).unwrap().routing_slots.is_none());
+    }
+
+    #[test]
     fn encrypted_report_requires_owned_address_and_preserves_exact_levels_and_unknowns() {
         let k = keys();
         let data = advertisement(0x64, [0x80 | 73, 0x80 | 62, 0x80 | 51]);
@@ -1455,6 +1749,59 @@ mod tests {
         let mut duplicate = data.clone();
         duplicate.extend(&data);
         assert!(k.decode(k.mac, 0x5a162b91d1cd, &duplicate).is_none());
+    }
+
+    #[test]
+    fn removal_and_wear_require_the_corresponding_bud_in_this_report() {
+        let k = keys();
+        let charging = 0x80 | 70;
+        for primary in [0x00, 0x20] {
+            for (status, first, second, removed, worn) in [
+                (0x44, 100, 100, Some(false), false),
+                (0x4e, 80, 70, Some(false), false),
+                (0x44, 0xff, 0xff, None, false),
+                (0x00, 80, 70, Some(true), false),
+                (0x10, 80, charging, Some(true), false),
+                (0x12, 80, charging, Some(true), true),
+                (0x18, 80, charging, Some(true), false),
+                (0x50, charging, 70, Some(true), false),
+                (0x52, charging, 70, Some(true), true),
+                (0x58, charging, 70, Some(true), false),
+                (0x08, 0xff, 70, Some(true), true),
+                (0x02, 0xff, 70, Some(true), false),
+                (0x0a, charging, charging, None, false),
+                (0x0a, 0xff, 0x7f, None, false),
+                (0x12, 0, charging, None, false),
+                (0x50, 100, 0xff, None, false),
+                (0x52, charging, 0xff, None, false),
+            ] {
+                let mut data = advertisement(primary | status, [first, second, 60]);
+                data[8] = 0;
+                let report = k.decode(k.mac, 0x5a162b91d1cd, &data).unwrap();
+                assert_eq!(
+                    (report.removed(), report.worn()),
+                    (removed, worn),
+                    "status={:#04x}, levels={first}, {second}",
+                    primary | status
+                );
+            }
+        }
+        let closed = advertisement(0x52, [charging, 70, 60]);
+        let report = k.decode(k.mac, 0x5a162b91d1cd, &closed).unwrap();
+        assert_eq!((report.removed(), report.worn()), (None, false));
+    }
+
+    #[test]
+    fn only_disconnected_and_idle_proximity_states_allow_audio() {
+        let k = keys();
+        let mut data = advertisement(0x22, [80, 70, 0xff]);
+        for connection in 0..=u8::MAX {
+            data[10] = connection;
+            let mut compound = vec![0x10, 1, 0x42];
+            compound.extend(&data);
+            let report = k.decode(k.mac, 0x5a162b91d1cd, &compound).unwrap();
+            assert_eq!(report.audio_idle(), matches!(connection, 0x00 | 0x04));
+        }
     }
 
     #[test]
@@ -1538,6 +1885,7 @@ mod tests {
                     );
                     assert!(report.headset);
                     assert_eq!(report.lid_closed, None);
+                    assert_eq!((report.removed(), report.worn()), (None, false));
                     assert!(k.decode(k.mac + 1, 0x5a162b91d1cd, &data).is_none());
                 }
             }
@@ -1714,6 +2062,7 @@ mod tests {
             state.battery_freshness.unwrap().case,
             BatteryObservation {
                 timestamp_ms: Some(1000),
+                connected_bud: false,
                 live: false,
                 present: Some(false),
             }
@@ -1742,6 +2091,7 @@ mod tests {
                 ] {
                     age.live = false;
                     if bit == part {
+                        age.connected_bud = false;
                         age.present = Some(false);
                     }
                 }
@@ -1816,17 +2166,20 @@ mod tests {
         refresh_live(&mut state, 3000 + FRESH_MS);
         let expired = state.battery_freshness.unwrap();
         assert!(!expired.left.live && !expired.right.live);
+        assert!(expired.left.connected_bud && !expired.right.connected_bud);
         assert_eq!(expired.left.present, Some(true));
         assert_eq!(expired.right.present, Some(false));
 
         invalidate(&mut state);
+        assert!(!state.battery_freshness.unwrap().left.connected_bud);
         assert_eq!(state.battery_freshness.unwrap().left.present, None);
         assert_eq!(state.battery_freshness.unwrap().right.present, None);
         crate::aap::parse_battery(&[4, 0, 4, 0, 4, 0, 1, 2, 1, 82, 5, 1])
             .unwrap()
             .apply_to_state(&mut state, 200_000);
         assert_eq!(state.battery_freshness.unwrap().right.present, Some(true));
-        assert!(state.battery.right_charging);
+        assert_eq!(state.battery.right, Some(82));
+        assert!(!state.battery.right_charging);
     }
 
     #[test]
@@ -1881,6 +2234,7 @@ mod tests {
             state.battery_freshness.unwrap().case,
             BatteryObservation {
                 timestamp_ms: Some(1000),
+                connected_bud: false,
                 live: false,
                 present: Some(false),
             }
@@ -1904,6 +2258,7 @@ mod tests {
             state.battery_freshness.unwrap().case,
             BatteryObservation {
                 timestamp_ms: Some(4000),
+                connected_bud: false,
                 live: false,
                 present: Some(false),
             }
@@ -1925,6 +2280,7 @@ mod tests {
             state.battery_freshness.unwrap().left,
             BatteryObservation {
                 timestamp_ms: Some(5000),
+                connected_bud: false,
                 live: false,
                 present: Some(false),
             }

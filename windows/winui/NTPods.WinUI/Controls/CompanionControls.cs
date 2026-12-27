@@ -20,6 +20,8 @@ internal sealed class CompanionControls
     public bool IsSwitching => Visible && _ready && _status!.Connected && !AwaitingStatus && (Pending.HasValue || Transferring);
     public bool Visible => _status is { Linked: true } && ValidDevice(_device) &&
         string.Equals(_status.DeviceId, _device, StringComparison.OrdinalIgnoreCase);
+    public bool HasPreferences(CompanionPreferences preferences) =>
+        _ready && ValidDevice(_device) && preferences.Matches(_device);
     public bool CanSwitch => Visible && _ready && _status!.Connected && Idle && !Pending.HasValue && !AwaitingStatus && !_busy;
     public string? ErrorKey => Visible && !Pending.HasValue && (_failed || !string.IsNullOrEmpty(_status?.Error))
         ? "Companion.Failed" : null;
@@ -42,16 +44,29 @@ internal sealed class CompanionControls
 
     public void Update(Snapshot snapshot, bool localBusy = false)
     {
-        if (!string.Equals(_device, snapshot.DeviceId, StringComparison.OrdinalIgnoreCase))
+        string device = SelectedDeviceId(snapshot);
+        if (!string.Equals(_device, device, StringComparison.OrdinalIgnoreCase))
         {
             Pending = null;
             AwaitingStatus = false;
             _failed = false;
         }
-        _device = snapshot.DeviceId ?? "";
+        _device = device;
         _busy = localBusy || snapshot.MicCaptureActive || snapshot.MicUplinkActive ||
             snapshot.MicState is "starting" or "capturing" or "stopping" or "recovering" ||
-            snapshot.PlaybackBufferTargetMs.HasValue;
+            snapshot.PlaybackBufferTargetMs.HasValue ||
+            snapshot.Dongle.Pending || snapshot.Dongle.MicrophoneActive;
+    }
+
+    public static string SelectedDeviceId(Snapshot snapshot)
+    {
+        var dongle = snapshot.Dongle;
+        if (!dongle.Attached) return snapshot.DeviceId ?? "";
+        // The daemon binds phone actions to USB while a board is attached.
+        if (snapshot.Connected && !string.Equals(snapshot.DeviceId, dongle.PairedDeviceId, StringComparison.OrdinalIgnoreCase))
+            return "";
+        return dongle.Present && !dongle.Ambiguous && dongle.Session != 0 && dongle.Selected &&
+            ValidDevice(dongle.PairedDeviceId ?? "") ? dongle.PairedDeviceId! : "";
     }
 
     public void Apply(CompanionStatus status, long receivedAtMs = long.MaxValue)

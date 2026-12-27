@@ -15,9 +15,11 @@ public sealed partial class VolumeCard : UserControl
 
     private bool _applying;
     private bool _muted;
+    private ulong _epoch;
+    private string _playbackMode = "";
     private string _deviceId = "";
     private readonly VolumeEditState _edit = new();
-    private readonly DispatcherTimer _timeout = new() { Interval = TimeSpan.FromSeconds(5) };
+    private readonly DispatcherTimer _timeout = new() { Interval = TimeSpan.FromMilliseconds(500) };
 
     public VolumeCard()
     {
@@ -35,15 +37,18 @@ public sealed partial class VolumeCard : UserControl
             Render();
             Client?.RequestState();
         };
-        Unloaded += (_, _) => { _timeout.Stop(); _edit.Cancel(); };
+        Unloaded += (_, _) => { _timeout.Stop(); _edit.EndInteraction(); _edit.Cancel(); };
     }
 
     /// Render the slider / mute state from a daemon Snapshot.
     public void Update(Snapshot s)
     {
-        if (_deviceId != s.DeviceId) { _deviceId = s.DeviceId; _edit.Cancel(); }
+        if (_deviceId != s.DeviceId || _epoch != s.SessionEpoch || _playbackMode != s.PlaybackMode) _edit.RetireRoute();
+        _epoch = s.SessionEpoch;
+        _deviceId = s.DeviceId;
+        _playbackMode = s.PlaybackMode;
         _muted = s.Muted;
-        _edit.Update(s.Volume, s.Connected && Client?.IsReady == true);
+        _edit.Update(s.Volume, s.Connected && Client?.IsReady == true, s.AudioOwned);
         if (_edit.Requested is null) _timeout.Stop();
         Render();
     }
@@ -65,10 +70,10 @@ public sealed partial class VolumeCard : UserControl
 
     private void Volume_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
     {
-        if (_applying) return;
+        if (_applying || !IsEnabled) return;
         byte value = (byte)Math.Clamp(Math.Round(e.NewValue), 0, 100);
-        _edit.Request(value);
-        if (Client?.Send(new SetVolumeCmd { Percent = value }) != true) _edit.Cancel();
+        if (!_edit.Request(value)) { Render(); return; }
+        if (Client?.SetVolume(value, _deviceId, _epoch) != true) _edit.RetireRoute();
         ArmTimeout();
         Render();
     }
@@ -91,5 +96,10 @@ public sealed partial class VolumeCard : UserControl
     private static bool IsVolumeKey(VirtualKey key) => key is VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down
         or VirtualKey.Home or VirtualKey.End or VirtualKey.PageUp or VirtualKey.PageDown;
 
-    private void Mute_Click(object sender, RoutedEventArgs e) => Client?.ToggleMute();
+    private void Mute_Click(object sender, RoutedEventArgs e)
+    {
+        if (IsEnabled) Client?.ToggleMute(_deviceId, _epoch);
+        // Enqueueing the request does not confirm that Windows muted this route.
+        Render();
+    }
 }

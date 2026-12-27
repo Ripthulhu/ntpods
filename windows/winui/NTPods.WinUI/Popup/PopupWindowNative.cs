@@ -2,6 +2,8 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using NTPods.WinUI.Services;
+using Windows.Graphics;
 
 namespace NTPods.WinUI.Popup;
 
@@ -35,8 +37,22 @@ internal static class PopupWindowNative
         SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0037);
     }
 
-    public static double Scale(Window window) =>
-        Math.Max(1, GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(window)) / 96.0);
+    public static (RectInt32 Work, double Scale) Target(Window window, DisplayArea display)
+    {
+        var app = window.AppWindow;
+        var work = WindowDisplay.WorkArea(display);
+        var current = DisplayArea.GetFromWindowId(app.Id, DisplayAreaFallback.Nearest);
+        if (!current.DisplayId.Equals(display.DisplayId))
+        {
+            // Moving just the top-left corner to the cursor can leave most of the
+            // window on a neighboring display and select that monitor's DPI.
+            var size = app.Size;
+            var bounds = WindowSizing.Fit(work.X + (work.Width - size.Width) / 2, work.Y,
+                size.Width, size.Height, work.X, work.Y, work.Width, work.Height);
+            WindowDisplay.Place(app, bounds.X, bounds.Y, bounds.Width, bounds.Height);
+        }
+        return (work, WindowDisplay.Scale(window));
+    }
 
     public static void SetRegion(Window window, int left, int top, int width, int height, int diameter)
     {
@@ -51,8 +67,6 @@ internal static class PopupWindowNative
     private static extern nint GetWindowLongPtr(nint hwnd, int index);
     [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
     private static extern nint SetWindowLongPtr(nint hwnd, int index, nint value);
-    [DllImport("user32.dll")]
-    private static extern uint GetDpiForWindow(nint hwnd);
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetWindowPos(nint hwnd, nint after, int x, int y, int width, int height, uint flags);

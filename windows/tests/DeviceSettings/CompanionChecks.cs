@@ -19,6 +19,38 @@ internal static class CompanionChecks
         check(controls.Visible && controls.CanSwitch && !controls.IsSwitching,
             "A linked current phone can return audio even while PC audio is disconnected and held away.");
 
+        var dongle = new Snapshot { DeviceId = Second, Dongle = new DongleState {
+            Present = true, Selected = true, Session = 1, PairedDeviceId = First } };
+        controls.Update(dongle);
+        check(controls.CanSwitch && controls.Begin("android", 90)?.DeviceId == First,
+            "A companion transfer targets the selected dongle pair without a native PC bond.");
+        dongle.Connected = true;
+        controls.Update(dongle);
+        check(!controls.Visible && controls.Pending is null && controls.Begin("pc", 92) is null &&
+            !controls.HasPreferences(new CompanionPreferences { DeviceId = First }),
+            "A different active native pair must hide the dongle's phone actions and preferences.");
+        controls.Apply(Status(Second));
+        check(!controls.Visible && controls.Begin("android", 93) is null,
+            "A USB-bound daemon cannot switch a different native pair.");
+        dongle.DeviceId = First;
+        controls.Update(dongle);
+        controls.Apply(Status());
+        check(controls.Begin("pc", 94)?.DeviceId == First,
+            "Matching native and USB identities restore controls for the same linked pair.");
+        controls.SendFailed();
+        dongle.DeviceId = Second;
+        dongle.Connected = false;
+        dongle.Dongle.Ambiguous = true;
+        controls.Update(dongle);
+        check(!controls.Visible && controls.Begin("pc", 91) is null,
+            "Ambiguous USB selection cannot fall back to another native pair.");
+        dongle.Dongle.Ambiguous = false;
+        dongle.Dongle.PairedDeviceId = Second;
+        controls.Update(dongle);
+        check(!controls.Visible, "Replacing the dongle pair cannot reuse the older companion status.");
+        controls.Update(snapshot);
+        controls.Apply(Status());
+
         foreach (string invalid in new[] { "", "000000000000", "00:11:22:33:44:55", "00112233445g" })
         {
             controls.Update(new Snapshot { DeviceId = invalid });
